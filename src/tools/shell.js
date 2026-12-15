@@ -27,6 +27,7 @@ function killTree(child) {
 export function createExecuteCommandTool({ config }) {
   return {
     name: "execute_command",
+    parallelSafe: false,
     description:
       "Execute a shell command in the workspace directory. Returns exit code, stdout, and stderr. " +
       "Commands are non-interactive and time out after the configured limit.",

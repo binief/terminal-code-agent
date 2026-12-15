@@ -18,6 +18,28 @@
 export const CHARS_PER_TOKEN = 4;
 export const MESSAGE_OVERHEAD_TOKENS = 4;
 
+// Bounded memo for string token estimates. A message list is re-estimated
+// several times per step (group sizing, budget pass, truncation loop); long
+// tool outputs would otherwise be byte-counted repeatedly.
+const ESTIMATE_CACHE_MAX = 2048;
+const estimateCache = new Map();
+
+function cachedEstimate(text) {
+  const cached = estimateCache.get(text);
+  if (cached !== undefined) {
+    // Refresh recency so frequently re-counted messages stay cached.
+    estimateCache.delete(text);
+    estimateCache.set(text, cached);
+    return cached;
+  }
+  const tokens = Math.ceil(Buffer.byteLength(text, "utf8") / CHARS_PER_TOKEN);
+  if (estimateCache.size >= ESTIMATE_CACHE_MAX) {
+    estimateCache.delete(estimateCache.keys().next().value);
+  }
+  estimateCache.set(text, tokens);
+  return tokens;
+}
+
 /**
  * Estimate the token count of a string (or a JSON-serializable value).
  * @param {unknown} value
@@ -25,7 +47,8 @@ export const MESSAGE_OVERHEAD_TOKENS = 4;
  */
 export function estimateTokens(value) {
   if (value === undefined || value === null) return 0;
-  const text = typeof value === "string" ? value : JSON.stringify(value) ?? "";
+  if (typeof value === "string") return value.length === 0 ? 0 : cachedEstimate(value);
+  const text = JSON.stringify(value) ?? "";
   if (text.length === 0) return 0;
   return Math.ceil(Buffer.byteLength(text, "utf8") / CHARS_PER_TOKEN);
 }

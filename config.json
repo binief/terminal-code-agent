@@ -15,6 +15,7 @@
   "maxSteps": 24,
   "commandTimeoutMs": 30000,
   "maxToolOutputChars": 24000,
+  "parallelToolCalls": true,
   "subagent": {
     "maxDepth": 2,
     "maxSteps": 12

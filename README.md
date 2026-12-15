@@ -135,7 +135,7 @@ agent.reset(); // start a fresh conversation if needed
 
 - **Streaming:** `createAgent({ stream })` overrides `config.llm.stream` (default `true`). Streamed content is emitted as `llm_delta` events (`{ type: "llm_delta", step, text }`) and the completed answer is still returned by `run()`. With `stream: false`, one non-streaming request is made per step and no `llm_delta` events fire. `run(message, { stream, signal })` can override both per call; `signal` is an `AbortSignal` that aborts the request or kills a running `execute_command` process group and rejects with an `AgentError`.
 - **Multi-turn:** `agent.messages` is the persistent conversation history (OpenAI message shape). Each `run(message)` appends the user message and the assistant/tool messages for that turn; `agent.reset()` clears it. A turn that fails before any assistant output is recorded is rolled back, leaving earlier turns intact. Subagents started via `delegate_to_subagent` always get a fresh conversation.
-- `createAgent` also accepts `fetchImpl` (custom `fetch`, e.g. for tests or proxies) and `onEvent` (receiving `llm_request`, `llm_delta`, `llm_response`, `llm_retry`, `tool_call`, `tool_result`, `context_trimmed`, `subagent_start`, `subagent_end`, `assistant`, and `final` events; subagent events carry `agentDepth`).
+- `createAgent` also accepts `fetchImpl` (custom `fetch`, e.g. for tests or proxies) and `onEvent` (receiving `llm_request`, `llm_delta`, `llm_response`, `llm_retry`, `tool_call`, `tool_result`, `context_trimmed`, `subagent_start`, `subagent_end`, `assistant`, and `final` events; `tool_call`/`tool_result` events carry `parallel: true` when the call is part of a concurrent batch, and subagent events carry `agentDepth`). `groupToolCalls(toolCalls, tools, parallelEnabled)` is exported for inspecting how a turn's calls will be batched.
 
 Lower-level pieces are exported too: `resolveConfig`, `trimMessages`, `estimateTokens`, `chatCompletion`, `streamChatCompletion`, `createTools`, and the error classes.
 
@@ -162,6 +162,7 @@ Configuration is a JSON object, supplied as a file (`loadConfig({ configFile })`
 | `maxSteps` | `integer ≥ 1` | no | `24` | Maximum LLM calls for the top-level agent before failing with an agent error. |
 | `commandTimeoutMs` | `integer ≥ 1` | no | `30000` | Default timeout for `execute_command` (a tool call may override it per command, up to 600000 ms). |
 | `maxToolOutputChars` | `integer 100–10000000` | no | `24000` | Maximum characters returned to the model from a single tool result; longer output is truncated with a marker. |
+| `parallelToolCalls` | `boolean` | no | `true` | Run independent tool calls from the same assistant turn concurrently (see [Parallel execution](#parallel-execution)). Set to `false` to force every tool call to run one at a time. |
 | `subagent.maxDepth` | `integer 0–5` | no | `2` | Maximum delegation depth. `0` disables delegation (the tool returns a clear error). |
 | `subagent.maxSteps` | `integer ≥ 1` | no | `12` | Maximum LLM calls for a subagent run. |
 
@@ -223,11 +224,40 @@ and expects a standard chat-completions response: `{"choices":[{"message":{"role
 
 All file paths are validated to stay inside `workspace`; path traversal (`../`) is rejected. Tool failures are returned to the model as `Error: …` results so it can recover.
 
+Each tool also declares `parallelSafe`: `read_file`, `search`, and `delegate_to_subagent` are `true` (read-only or isolated work); `create_or_edit_file` and `execute_command` are `false` (they mutate the workspace). This flag drives [parallel execution](#parallel-execution).
+
 - **`read_file { path, offset?, limit? }`** — reads up to 2 MiB of UTF-8 text. Rejects directories and binary files (NUL byte detected). `offset`/`limit` are 1-based line numbers. Output is capped at `maxToolOutputChars`.
 - **`create_or_edit_file { path, content? , old_text?, new_text?, replace_all? }`** — either write full `content` (creating parent directories, overwriting existing files) or replace `old_text` with `new_text` in an existing file. An edit requires `old_text` to match exactly once unless `replace_all` is `true`; zero matches is an error.
 - **`search { pattern?, path?, glob?, regex?, caseSensitive?, maxResults? }`** — searches files under `path` (default workspace root), skipping `.git`, `node_modules`, `.hg`, `.svn`, binary files, and files over 1 MiB. Literal text by default; set `regex: true` for a JavaScript regular expression. Without `pattern`, lists files matching `glob` (supports `*`, `**`, `?`). Returns `file:line: text` matches, capped at `maxResults` (default 50, max 200).
 - **`execute_command { command, timeoutMs? }`** — runs a shell command with `cwd` set to `workspace` and stdin closed. Returns `exit_code`, plus `stdout`/`stderr` sections and a `timed_out` flag. On timeout the process group is killed. Captured output is capped at `maxToolOutputChars`. The tool does not throw on non-zero exit codes; the code is reported in the result.
 - **`delegate_to_subagent { task }`** — runs a nested agent on `task` with a fresh conversation, the same workspace/tools/config/instructions, and its own step budget (`subagent.maxSteps`). Returns the subagent's final answer. Recursion is bounded by `subagent.maxDepth` (a tool call at or beyond the limit fails with an explanation). Subagent events are tagged with `agentDepth`.
+
+## Parallel execution
+
+When the model requests several tool calls in one assistant turn, the agent schedules them in **batches** instead of running every call strictly one after another:
+
+- **Consecutive `parallelSafe` calls run concurrently.** For example `read_file` + `read_file` + `search`, or several `delegate_to_subagent` tasks, start at the same time (`Promise.all`), so independent reads and subagents overlap instead of adding up.
+- **Writes and commands always run alone, in order.** `create_or_edit_file` and `execute_command` are never started concurrently with anything else, and they act as barriers: calls before them finish first, calls after them wait.
+- **Results are recorded in the model's requested order** regardless of which parallel call finishes first, so the conversation history sent to the LLM is deterministic and `tool_call_id` pairing is preserved.
+- **Progress output** announces every call in a parallel batch before any of them completes (`tool_call` events in the batch carry `parallel: true`; the CLI prints the summaries back-to-back).
+- **Aborts** still work: on Ctrl-C the signal is forwarded to every running call and all tool calls get paired results.
+
+Example: the model asks for `read_file(a)`, `search("TODO")`, `create_or_edit_file(x)`, `execute_command("npm test")`, `read_file(b)`:
+
+```text
+batch 1 (parallel):   read_file(a) + search("TODO")
+batch 2 (sequential): create_or_edit_file(x)
+batch 3 (sequential): execute_command("npm test")
+batch 4 (alone):      read_file(b)
+```
+
+Other speedups in the core:
+
+- **`search`** scans files with a small worker batch (16 files at a time, `Promise.all`) instead of one file per event-loop turn, while still returning matches in deterministic walk order and stopping early once enough matches exist.
+- **Instruction files** are read concurrently at config load (`Promise.allSettled`); array order and the lowest-index error are preserved.
+- **Token estimation** for context budgeting avoids re-encoding the same strings where possible, and large contexts are only re-estimated incrementally per step.
+
+Set `parallelToolCalls: false` (or `createAgent({ config })` with that key) to disable batching and run every call sequentially in the model's order.
 
 ## Validation and errors
 
@@ -240,7 +270,7 @@ Configuration problems throw `ConfigError` (CLI exit code 2) with a specific mes
 - `instructions` not an array, non-string entries;
 - missing instruction file, instruction path is a directory, permission denied;
 - `llm.apiKeyEnv` referencing an unset/empty variable; both `apiKey` and `apiKeyEnv` set;
-- `llm.stream` not a boolean;
+- `llm.stream` not a boolean; `parallelToolCalls` not a boolean;
 - `workspace` not existing or not a directory;
 - instructions larger than `contextLimit`.
 
@@ -252,7 +282,7 @@ Runtime errors use `LlmError` (network failure, timeout, non-2xx response, inval
 npm test
 ```
 
-The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, error recovery, `--once`/`--chat`).
+The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, error recovery, `--once`/`--chat`), plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`).
 
 ## Project layout
 

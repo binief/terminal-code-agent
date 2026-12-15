@@ -13,6 +13,7 @@ export function createDelegateTool({ config, depth, runSubagent }) {
   const maxDepth = config.subagent.maxDepth;
   return {
     name: "delegate_to_subagent",
+    parallelSafe: true,
     description:
       "Delegate a self-contained task to a subagent that has the same workspace tools (read, edit, search, execute commands). " +
       "The subagent runs independently until it finishes and returns a concise report. " +
