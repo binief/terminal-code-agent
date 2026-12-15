@@ -97,7 +97,29 @@ While the agent works, each tool call prints a one-line summary to stderr so you
   ✗ File not found: missing.txt          ← shown indented under a failed tool call
 ```
 
-`--verbose` replaces these with the full `[tool] …` events (including arguments, output sizes, LLM requests, and context trims). Subagent tool calls are indented by delegation depth. The summaries are produced by `summarizeToolCall(name, args)` from `src/format.js`, which is also exported for programmatic use.
+When work is delegated to subagents, each subagent gets an id (`sub-1`, `sub-2`, …) and lines show its lifecycle — queued (waiting for a concurrency slot), started, and finished with duration — and its nested tool calls are attributed to it behind a `│` rail:
+
+```text
+· delegate_to_subagent: 4 subagents: INVESTIGATE auth | INVESTIGATE db | INVESTIGATE ui | INVESTIGATE api
+▶ sub-1 (1/4) started (1 running): INVESTIGATE auth
+▶ sub-2 (2/4) started (2 running): INVESTIGATE db
+… sub-3 (3/4) queued: INVESTIGATE ui (waiting for a free slot, max 2)
+… sub-4 (4/4) queued: INVESTIGATE api (waiting for a free slot, max 2)
+    │ sub-1 · search: "auth"
+    │ sub-2 · search: "db"
+✓ sub-1 (1/4) finished in 819ms: INVESTIGATE auth
+▶ sub-3 (3/4) started (2 running): INVESTIGATE ui
+✓ sub-2 (2/4) finished in 822ms: INVESTIGATE db
+▶ sub-4 (4/4) started (2 running): INVESTIGATE api
+    │ sub-3 · search: "ui"
+    │ sub-4 · search: "api"
+✓ sub-3 (3/4) finished in 810ms: INVESTIGATE ui
+✓ sub-4 (4/4) finished in 810ms: INVESTIGATE api
+```
+
+The `(i/n)` is the task's position in the `tasks` list, `running` is how many subagents are active at that moment, and `queued` lines appear only when a task has to wait for `subagent.maxConcurrency`. Tasks run **in parallel** up to the concurrency limit and start in order as slots free up; with `parallel: false` (or single `task`) the lifecycle lines appear one after another (`▶ sub-1 started` → `✓ sub-1 finished` → `▶ sub-2 started` …), and the delegation summary reads `N subagents (sequential): …`. Single delegations (`task`) show `▶ sub-1 started (1 running): …` / `✓ sub-1 finished in 10ms: …`. A failed subagent shows `✗ sub-2 failed: <reason> …`.
+
+`--verbose` replaces these with the full bracketed events, tagged with the subagent id when emitted from a subagent: `[subagent] sub-1 start (depth 1, 1 running): …`, `[tool] [sub-1] read_file {…}`, `[llm] [sub-1] request …`, `[context] [sub-1] trimmed …`. The summaries are produced by `summarizeToolCall(name, args)` from `src/format.js`, which is also exported for programmatic use.
 
 ## Programmatic use
 
@@ -135,7 +157,7 @@ agent.reset(); // start a fresh conversation if needed
 
 - **Streaming:** `createAgent({ stream })` overrides `config.llm.stream` (default `true`). Streamed content is emitted as `llm_delta` events (`{ type: "llm_delta", step, text }`) and the completed answer is still returned by `run()`. With `stream: false`, one non-streaming request is made per step and no `llm_delta` events fire. `run(message, { stream, signal })` can override both per call; `signal` is an `AbortSignal` that aborts the request or kills a running `execute_command` process group and rejects with an `AgentError`.
 - **Multi-turn:** `agent.messages` is the persistent conversation history (OpenAI message shape). Each `run(message)` appends the user message and the assistant/tool messages for that turn; `agent.reset()` clears it. A turn that fails before any assistant output is recorded is rolled back, leaving earlier turns intact. Subagents started via `delegate_to_subagent` always get a fresh conversation.
-- `createAgent` also accepts `fetchImpl` (custom `fetch`, e.g. for tests or proxies) and `onEvent` (receiving `llm_request`, `llm_delta`, `llm_response`, `llm_retry`, `tool_call`, `tool_result`, `context_trimmed`, `subagent_start`, `subagent_end`, `assistant`, and `final` events; `tool_call`/`tool_result` events carry `parallel: true` when the call is part of a concurrent batch, and subagent events carry `agentDepth`). `groupToolCalls(toolCalls, tools, parallelEnabled)` is exported for inspecting how a turn's calls will be batched.
+- `createAgent` also accepts `fetchImpl` (custom `fetch`, e.g. for tests or proxies) and `onEvent` (receiving `llm_request`, `llm_delta`, `llm_response`, `llm_retry`, `tool_call`, `tool_result`, `context_trimmed`, `subagent_queued`, `subagent_start`, `subagent_end`, `assistant`, and `final` events; `tool_call`/`tool_result` events carry `parallel: true` when the call is part of a concurrent batch, and every event emitted from inside a subagent carries `agentDepth` and a `subagentId` such as `sub-1`). `subagent_queued`/`subagent_start`/`subagent_end` also carry `subagentId`, `depth`, `task`, `index`/`total` (position in a `tasks` fan-out), and `subagent_start` carries `running` (active subagent count); `subagent_end` carries `ok`, `durationMs`, and `reportChars` or `error`. `groupToolCalls(toolCalls, tools, parallelEnabled)` is exported for inspecting how a turn's calls will be batched.
 
 Subagents are controlled by the `subagent` config section: `agent.runSubagent(task, depth)` runs one, and `agent.runSubagents(tasks, depth)` fans out several through the concurrency limiter (`subagent.maxConcurrency`). With `subagent.enabled: false` both reject and `delegate_to_subagent` is absent from `agent.tools`.
 
@@ -241,7 +263,7 @@ Each tool also declares `parallelSafe`: `read_file`, `search`, and `delegate_to_
   - `task`: one subagent on a self-contained task.
   - `tasks`: an array of 1–8 tasks fanned out to **parallel subagents** (bounded by `subagent.maxConcurrency`). Set `parallel: false` to run them one after another. Each subagent's report is capped to `subagent.maxReportChars`; the combined output lists `## Subagent i/n (ok|failed)` sections with the task and report, and a failed subagent does not discard the others.
   - Each subagent gets a **fresh conversation** with its own context budget (`subagent.contextLimit`, defaulting to `contextLimit`), its own instructions (`subagent.instructions` when configured, else the top-level instructions), the same workspace/tools/LLM settings, and its own step budget (`subagent.maxSteps`). The parent's history is untouched by subagent tool output — only the capped report comes back.
-  - Recursion is bounded by `subagent.maxDepth` (a call at or beyond the limit fails with an explanation). Subagent events are tagged with `agentDepth`.
+  - Recursion is bounded by `subagent.maxDepth` (a call at or beyond the limit fails with an explanation). Subagent events are tagged with `agentDepth` and a `subagentId`, and the CLI shows queued/started/finished lines for each subagent (see [Status output](#modes-chat-vs-single-run)).
   - When `subagent.enabled` is `false` this tool is not exposed at all.
 
 ## Parallel execution
@@ -295,7 +317,7 @@ Runtime errors use `LlmError` (network failure, timeout, non-2xx response, inval
 npm test
 ```
 
-The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, error recovery, `--once`/`--chat`), plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures).
+The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, error recovery, `--once`/`--chat`), plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures, subagent lifecycle events with ids/queueing/timings, CLI subagent status lines).
 
 ## Project layout
 

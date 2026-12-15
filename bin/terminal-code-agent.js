@@ -132,22 +132,34 @@ function createOutput() {
   };
 }
 
+function formatDuration(ms) {
+  if (!Number.isFinite(ms)) return "";
+  return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(2)}s`;
+}
+
+function subagentProgress(event) {
+  return Number.isInteger(event.index) && Number.isInteger(event.total) ? ` (${event.index}/${event.total})` : "";
+}
+
 function formatEvent(event) {
+  const tag = event.subagentId ? ` [${event.subagentId}]` : "";
   switch (event.type) {
     case "context_trimmed":
-      return `[context] trimmed ${event.dropped} message(s)${event.truncated ? " and truncated content" : ""}; ~${event.tokens}/${event.contextLimit} tokens`;
+      return `[context]${tag} trimmed ${event.dropped} message(s)${event.truncated ? " and truncated content" : ""}; ~${event.tokens}/${event.contextLimit} tokens`;
     case "llm_request":
-      return `[llm] request (step ${event.step}/${event.maxSteps}, ~${event.tokens} tokens${event.stream ? ", streaming" : ""})`;
+      return `[llm]${tag} request (step ${event.step}/${event.maxSteps}, ~${event.tokens} tokens${event.stream ? ", streaming" : ""})`;
     case "llm_retry":
-      return `[llm] retry ${event.attempt} in ${event.delayMs}ms: ${event.reason}`;
+      return `[llm]${tag} retry ${event.attempt} in ${event.delayMs}ms: ${event.reason}`;
     case "tool_call":
-      return `[tool] ${event.name} ${JSON.stringify(event.arguments)}`;
+      return `[tool]${tag} ${event.name} ${JSON.stringify(event.arguments)}`;
     case "tool_result":
-      return `[tool] ${event.name} ${event.ok ? "ok" : "error"} (${event.output.length} chars)`;
+      return `[tool]${tag} ${event.name} ${event.ok ? "ok" : "error"} (${event.output.length} chars)`;
+    case "subagent_queued":
+      return `[subagent] ${event.subagentId}${subagentProgress(event)} queued (depth ${event.depth}, max concurrency ${event.maxConcurrency}): ${event.task}`;
     case "subagent_start":
-      return `[subagent] start (depth ${event.depth}): ${event.task}`;
+      return `[subagent] ${event.subagentId}${subagentProgress(event)} start (depth ${event.depth}, ${event.running ?? 1} running): ${event.task}`;
     case "subagent_end":
-      return `[subagent] end (depth ${event.depth}, ${event.ok ? "ok" : "failed"})`;
+      return `[subagent] ${event.subagentId}${subagentProgress(event)} end (depth ${event.depth}, ${event.ok ? "ok" : "failed"}${Number.isFinite(event.durationMs) ? `, ${formatDuration(event.durationMs)}` : ""})${event.task ? `: ${event.task}` : ""}`;
     default:
       return null;
   }
@@ -168,13 +180,50 @@ function handleEvent(event, { verbose, output, session }) {
     if (line) output.statusLine(line);
     return;
   }
-  const indent = "  ".repeat(event.agentDepth ?? 0);
-  if (event.type === "tool_call") {
-    const detail = summarizeToolCall(event.name, event.arguments);
-    output.statusLine(`${indent}· ${event.name}${detail ? `: ${detail}` : ""}`);
-  } else if (event.type === "tool_result" && !event.ok) {
-    output.statusLine(`${indent}  ✗ ${summarizeToolError(event.output)}`);
+
+  const depth = event.agentDepth ?? 0;
+  // Lines produced inside a subagent are prefixed with a "│" rail and the
+  // subagent id so it is obvious which delegated task they belong to.
+  const sub = depth > 0;
+  const subTag = sub && event.subagentId ? `${event.subagentId} ` : "";
+  const rail = sub ? "  │ " : "";
+  const indent = "  ".repeat(Math.max(0, depth - 1));
+  const subIndent = sub ? `${indent}  ` : "";
+
+  switch (event.type) {
+    case "tool_call": {
+      const detail = summarizeToolCall(event.name, event.arguments);
+      output.statusLine(`${subIndent}${rail}${subTag}· ${event.name}${detail ? `: ${detail}` : ""}`);
+      break;
+    }
+    case "tool_result":
+      if (!event.ok) {
+        output.statusLine(`${subIndent}${rail}  ✗ ${summarizeToolError(event.output)}`);
+      }
+      break;
+    case "subagent_queued":
+      output.statusLine(
+        `${subIndent}… ${event.subagentId}${subagentProgress(event)} queued: ${clip(event.task, 60)} (waiting for a free slot, max ${event.maxConcurrency})`,
+      );
+      break;
+    case "subagent_start":
+      output.statusLine(
+        `${subIndent}▶ ${event.subagentId}${subagentProgress(event)} started${Number.isInteger(event.running) ? ` (${event.running} running)` : ""}: ${clip(event.task, 80)}`,
+      );
+      break;
+    case "subagent_end":
+      output.statusLine(
+        `${subIndent}${event.ok ? "✓" : "✗"} ${event.subagentId}${subagentProgress(event)} ${event.ok ? "finished" : `failed: ${clip(event.error, 120)}`}${Number.isFinite(event.durationMs) ? ` in ${formatDuration(event.durationMs)}` : ""}: ${clip(event.task, 60)}`,
+      );
+      break;
+    default:
+      break;
   }
+}
+
+function clip(text, max = 80) {
+  const clean = String(text ?? "").replace(/\s+/g, " ").trim();
+  return clean.length <= max ? clean : `${clean.slice(0, max - 1)}…`;
 }
 
 function exitCodeForError(error) {
