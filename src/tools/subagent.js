@@ -63,21 +63,28 @@ export function createDelegateTool({ config, depth, runSubagent, runSubagents })
     name: "delegate_to_subagent",
     parallelSafe: true,
     description:
-      "Delegate self-contained tasks to subagents that have the same workspace tools (read, edit, search, execute commands). " +
-      "Each subagent runs independently in a fresh context until it finishes and returns a concise report. " +
-      "Pass `task` for one subagent, or `tasks` (an array) to run several subagents in parallel (bounded by subagent.maxConcurrency); " +
-      "use this for parallelizable investigations or independent subtasks.",
+      "Delegate work to subagents: independent coding agents with the same workspace tools (read_file, create_or_edit_file, search, execute_command). " +
+      "Each subagent starts with a fresh context, works until done, and returns a concise report; only the report enters your context. " +
+      "USE THIS TOOL whenever a task splits into independent parts, for example: investigating or summarizing several files/modules/directories, " +
+      "making the same kind of change in several places, running tests or builds while you keep working, or any exploration that would otherwise " +
+      "take many read_file/search calls. Prefer one call with `tasks` (an array of 2-8 self-contained task strings) so the subagents run in parallel; " +
+      "use `task` (a single string) for one subagent. Write every task so it can be done without your conversation: name the files or directories, " +
+      "say what to do, and say what to report back. Example: " +
+      '{"tasks": ["Read src/db/ and report every public function with a one-line purpose", "Run `npm test` and report failing tests with their error messages"]}.' +
+      " Do not delegate trivial single-file edits or a single quick read.",
     parameters: {
       type: "object",
       properties: {
         task: {
           type: "string",
-          description: "A clear, self-contained description of the work for one subagent, including expected output.",
+          description: "One self-contained task for a single subagent: which files/directories, what to do, and what to report back.",
         },
         tasks: {
           type: "array",
           items: { type: "string" },
-          description: `Several self-contained tasks to run as parallel subagents (1-${MAX_PARALLEL_TASKS}).`,
+          minItems: 1,
+          maxItems: MAX_PARALLEL_TASKS,
+          description: `Several self-contained tasks (1-${MAX_PARALLEL_TASKS}), one per subagent, run in parallel. Preferred form when the work has independent parts.`,
         },
         parallel: {
           type: "boolean",

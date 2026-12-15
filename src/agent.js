@@ -3,6 +3,27 @@ import { chatCompletion, streamChatCompletion } from "./llm.js";
 import { trimMessages } from "./context.js";
 import { createTools, runTool, toOpenAiTools } from "./tools/index.js";
 
+/**
+ * Validate the `delegate` option of `run()`: `true` is not allowed (tasks are
+ * required), a string is one task, an array is several.
+ * @returns {string[] | null}
+ */
+function normalizeDelegateOption(value) {
+  if (value === undefined || value === null || value === false) return null;
+  const list = typeof value === "string" ? [value] : value;
+  if (!Array.isArray(list) || list.length === 0) {
+    throw new AgentError("run() option `delegate` must be a non-empty task string or an array of task strings.");
+  }
+  if (list.length > 8) {
+    throw new AgentError(`run() option \`delegate\` accepts at most 8 tasks (received ${list.length}).`);
+  }
+  const tasks = list.map((task) => (typeof task === "string" ? task.trim() : ""));
+  if (tasks.some((task) => task.length === 0)) {
+    throw new AgentError("run() option `delegate` must contain only non-empty task strings.");
+  }
+  return tasks;
+}
+
 function normalizeRawArguments(rawArguments, args) {
   if (typeof rawArguments === "string" && rawArguments.trim().length > 0) {
     try {
@@ -212,7 +233,12 @@ export class Agent {
    * so calling `run()` again continues the same conversation.
    *
    * @param {string} task
-   * @param {{ stream?: boolean, signal?: AbortSignal }} [options]
+   * @param {{ stream?: boolean, signal?: AbortSignal, delegate?: string[] }} [options]
+   *   `delegate`: explicitly fan the listed tasks out to subagents *before* the
+   *   model is consulted (as if it had called `delegate_to_subagent` with
+   *   them). The reports are added to the history and the model then
+   *   continues normally. Use this when the model should not get to choose
+   *   whether to delegate.
    * @returns {Promise<string>}
    */
   async run(task, options = {}) {
@@ -221,6 +247,10 @@ export class Agent {
     }
     const signal = options.signal;
     const stream = typeof options.stream === "boolean" ? options.stream : this.stream;
+    const delegate = normalizeDelegateOption(options.delegate);
+    if (delegate && !this.tools.some((tool) => tool.name === "delegate_to_subagent")) {
+      throw new AgentError("Cannot delegate: subagents are disabled by configuration (subagent.enabled is false).");
+    }
 
     const startIndex = this.messages.length;
     const wasInitialized = this._initialized;
@@ -235,7 +265,7 @@ export class Agent {
     this.messages.push({ role: "user", content: task });
 
     try {
-      return await this._runLoop({ stream, signal });
+      return await this._runLoop({ stream, signal, delegate });
     } catch (error) {
       // If the turn failed before any assistant response was recorded, drop
       // the unanswered user message so history stays valid for follow-ups.
@@ -259,9 +289,13 @@ export class Agent {
     return this.depth === 0 ? this.config.contextLimit : this.config.subagent.contextLimit ?? this.config.contextLimit;
   }
 
-  async _runLoop({ stream, signal }) {
+  async _runLoop({ stream, signal, delegate = null }) {
     const maxSteps = this.depth === 0 ? this.config.maxSteps : this.config.subagent.maxSteps;
     const contextLimit = this._effectiveContextLimit();
+
+    if (delegate) {
+      await this._delegateExplicitly(delegate, { signal });
+    }
 
     for (let step = 0; step < maxSteps; step++) {
       if (signal?.aborted) {
@@ -291,7 +325,15 @@ export class Agent {
             },
           ]
         : trimmed.messages;
-      this.emit({ type: "llm_request", step: step + 1, maxSteps, messages: trimmed.messages.length, tokens: trimmed.tokens, stream });
+      this.emit({
+        type: "llm_request",
+        step: step + 1,
+        maxSteps,
+        messages: trimmed.messages.length,
+        tokens: trimmed.tokens,
+        stream,
+        tools: this.openAiTools.map((tool) => tool.function.name),
+      });
       const onRetry = (info) => this.emit({ type: "llm_retry", ...info });
       let response;
       if (stream) {
@@ -364,6 +406,32 @@ export class Agent {
       `Agent exceeded maxSteps (${maxSteps}) without producing a final answer. ` +
         `Increase ${this.depth === 0 ? "maxSteps" : "subagent.maxSteps"} or narrow the task.`,
     );
+  }
+
+  /**
+   * Run `delegate_to_subagent` for the given tasks without asking the model
+   * first. The call and its result are recorded in the history exactly as a
+   * model-initiated call would be, so the model picks up from the reports.
+   *
+   * @param {string[]} tasks
+   * @param {{ signal?: AbortSignal }} options
+   */
+  async _delegateExplicitly(tasks, { signal }) {
+    const args = tasks.length === 1 ? { task: tasks[0] } : { tasks };
+    const call = { id: `delegate_${Date.now().toString(36)}_${this._subagentIds.next}`, name: "delegate_to_subagent", arguments: args };
+    this.messages.push({
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: call.id, type: "function", function: { name: call.name, arguments: JSON.stringify(args) } }],
+    });
+    this.emit({ type: "delegate_explicit", tasks: [...tasks] });
+    const { results, aborted } = await this._executeToolCalls([call], { step: 0, signal });
+    for (const { call: done, output } of results) {
+      this.messages.push({ role: "tool", tool_call_id: done.id, name: done.name, content: output });
+    }
+    if (aborted) {
+      throw new AgentError("Agent run was aborted.");
+    }
   }
 
   /**

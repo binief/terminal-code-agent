@@ -14,6 +14,8 @@ const CHAT_HELP = `Commands:
   /help            Show this help
   /new             Start a new conversation (clears history; also /reset, /clear)
   /continue        Resume the last interrupted or failed task from where it stopped
+  /delegate <task> Run the task through subagents explicitly; separate parallel tasks with " | "
+  /tools           List the tools offered to the model (shows whether subagents are enabled)
   /stream [on|off] Show or set streaming mode
   /exit            Leave the chat (also /quit; Ctrl-D also exits)
 Ctrl-C interrupts a running task; at an idle prompt it exits the chat.
@@ -34,6 +36,7 @@ function printUsage(stream) {
       "      --no-stream        Wait for the full response instead of streaming",
       "      --once             Single-run mode: run the task (or piped stdin) once, print the answer, and exit",
       "      --chat             Stay in chat mode after the task even when stdin is not a TTY",
+      "      --delegate         Run the task through subagents explicitly (split parallel tasks with \" | \")",
       "  -h, --help             Show this help",
       "  -V, --version          Show the version",
       "",
@@ -60,6 +63,7 @@ function parseArgv(argv) {
     stream: undefined,
     once: false,
     chat: false,
+    delegate: false,
   };
   const positionals = [];
   for (let i = 0; i < argv.length; i++) {
@@ -71,6 +75,7 @@ function parseArgv(argv) {
     else if (arg === "--no-stream") options.stream = false;
     else if (arg === "--once") options.once = true;
     else if (arg === "--chat") options.chat = true;
+    else if (arg === "--delegate") options.delegate = true;
     else if (arg === "--config" || arg === "-c") {
       const value = argv[++i];
       if (value === undefined) throw new ConfigError(`Option ${arg} requires a file path.`);
@@ -149,7 +154,9 @@ function formatEvent(event) {
     case "context_trimmed":
       return `[context]${tag} trimmed ${event.dropped} message(s)${event.truncated ? " and truncated content" : ""}; ~${event.tokens}/${event.contextLimit} tokens`;
     case "llm_request":
-      return `[llm]${tag} request (step ${event.step}/${event.maxSteps}, ~${event.tokens} tokens${event.stream ? ", streaming" : ""})`;
+      return `[llm]${tag} request (step ${event.step}/${event.maxSteps}, ~${event.tokens} tokens${event.stream ? ", streaming" : ""}${Array.isArray(event.tools) ? `, tools: ${event.tools.join(", ")}` : ""})`;
+    case "delegate_explicit":
+      return `[subagent] explicit delegation of ${event.tasks.length} task(s): ${event.tasks.join(" | ")}`;
     case "llm_retry":
       return `[llm]${tag} retry ${event.attempt} in ${event.delayMs}ms: ${event.reason}`;
     case "tool_call":
@@ -247,12 +254,13 @@ function describeError(error) {
  * arrives. Errors are reported to stderr and returned (never thrown), so the
  * chat loop can continue afterwards.
  */
-async function executeTurn(agent, text, { session, output }) {
+async function executeTurn(agent, text, { session, output, delegate = null }) {
   session.streamed = false;
   const controller = new AbortController();
   session.activeAbort = controller;
   try {
     const runOptions = { stream: session.stream, signal: controller.signal };
+    if (delegate) runOptions.delegate = delegate;
     // `text === null` resumes the previous interrupted/failed run (/continue).
     const answer = text === null ? await agent.continueRun(runOptions) : await agent.run(text, runOptions);
     if (session.streamed) {
@@ -275,6 +283,26 @@ async function executeTurn(agent, text, { session, output }) {
   }
 }
 
+/**
+ * Split "/delegate a | b | c" style input into subagent tasks. A pipe with
+ * whitespace on both sides separates tasks; a lone task is returned as-is.
+ */
+function splitDelegateTasks(text) {
+  return text
+    .split(/\s+\|\s+/)
+    .map((task) => task.trim())
+    .filter((task) => task.length > 0);
+}
+
+function describeTools(agent) {
+  const names = agent.tools.map((tool) => tool.name);
+  const subagent = agent.config.subagent ?? {};
+  const delegation = names.includes("delegate_to_subagent")
+    ? `subagents enabled (maxDepth ${subagent.maxDepth}, maxConcurrency ${subagent.maxConcurrency}, maxSteps ${subagent.maxSteps})`
+    : "subagents disabled (subagent.enabled is false)";
+  return `Tools: ${names.join(", ")} — ${delegation}.`;
+}
+
 function handleCommand(input, { agent, session, output }) {
   const [rawCmd, ...args] = input.slice(1).split(/\s+/);
   const cmd = (rawCmd ?? "").toLowerCase();
@@ -292,6 +320,22 @@ function handleCommand(input, { agent, session, output }) {
         return "continue";
       }
       return "resume";
+    case "tools":
+      output.statusLine(describeTools(agent));
+      return "continue";
+    case "delegate": {
+      const rest = input.slice(1 + rawCmd.length).trim();
+      const tasks = splitDelegateTasks(rest);
+      if (tasks.length === 0) {
+        output.statusLine('Usage: /delegate <task> [ | <task> ...]  — e.g. /delegate Summarize src/db/ | Run npm test and report failures');
+        return "continue";
+      }
+      if (!agent.tools.some((tool) => tool.name === "delegate_to_subagent")) {
+        output.statusLine("Cannot delegate: subagents are disabled (subagent.enabled is false).");
+        return "continue";
+      }
+      return { action: "delegate", text: rest, tasks };
+    }
     case "new":
     case "reset":
     case "clear":
@@ -361,10 +405,15 @@ async function runChat({ agent, options, session, output, initialTask }) {
     output.statusLine(
       `terminal-code-agent ${VERSION} — chat mode (streaming ${session.stream ? "on" : "off"}). /help for commands, /exit or Ctrl-D to quit.`,
     );
+    output.statusLine(describeTools(agent));
   }
 
   if (initialTask) {
-    await executeTurn(agent, initialTask, { session, output });
+    await executeTurn(agent, initialTask, {
+      session,
+      output,
+      delegate: options.delegate ? splitDelegateTasks(initialTask) : null,
+    });
   }
 
   while (true) {
@@ -381,6 +430,8 @@ async function runChat({ agent, options, session, output, initialTask }) {
       }
       if (action === "resume") {
         await executeTurn(agent, null, { session, output });
+      } else if (action?.action === "delegate") {
+        await executeTurn(agent, action.text, { session, output, delegate: action.tasks });
       }
       continue;
     }
@@ -460,7 +511,11 @@ async function main() {
     return;
   }
 
-  const result = await executeTurn(agent, task, { session, output });
+  const result = await executeTurn(agent, task, {
+    session,
+    output,
+    delegate: options.delegate ? splitDelegateTasks(task) : null,
+  });
   if (!result.ok) {
     process.exitCode = result.aborted ? 130 : exitCodeForError(result.error);
   }
