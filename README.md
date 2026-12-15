@@ -61,7 +61,7 @@ node bin/terminal-code-agent.js "Summarize README.md"
 | --- | --- |
 | `-c, --config <file>` | Path to a JSON configuration file (default: `config.json`). |
 | `-w, --workspace <dir>` | Override `workspace` from the config file (resolved against the current directory). |
-| `-v, --verbose` | Print LLM requests, context trimming, tool calls and results to stderr. |
+| `-v, --verbose` | Print LLM requests, context trimming, full tool-call arguments and results to stderr (instead of the short per-tool summaries). |
 | `-s, --stream` / `--no-stream` | Force streaming on/off for this run (default comes from `llm.stream`, which defaults to `true`). |
 | `--once` | Single-run mode: run the task (or piped stdin) once, print the answer, and exit — even on a terminal. |
 | `--chat` | Stay in chat mode after the task even when stdin is not a terminal (useful for scripted multi-turn tests). |
@@ -84,6 +84,20 @@ Chat commands (in chat mode):
 | `/exit` (also `/quit`) | Leave the chat. Ctrl-D also exits. |
 
 Structured output (streamed content, final answers) goes to stdout; tool-call notices, errors, and (with `--verbose`) progress events go to stderr. In chat mode an error on one turn (LLM failure, step limit, etc.) is printed and the session continues with the next message.
+
+While the agent works, each tool call prints a one-line summary to stderr so you can see what is happening without `--verbose`:
+
+```text
+· read_file: src/agent.js (lines 1-80)
+· search: "TODO" in src glob=*.js
+· create_or_edit_file: note.txt (write, 128 chars)
+· create_or_edit_file: src/app.js (replace "oldFn")
+· execute_command: npm test
+· delegate_to_subagent: inspect the failing tests
+  ✗ File not found: missing.txt          ← shown indented under a failed tool call
+```
+
+`--verbose` replaces these with the full `[tool] …` events (including arguments, output sizes, LLM requests, and context trims). Subagent tool calls are indented by delegation depth. The summaries are produced by `summarizeToolCall(name, args)` from `src/format.js`, which is also exported for programmatic use.
 
 ## Programmatic use
 
