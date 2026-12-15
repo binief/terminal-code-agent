@@ -490,6 +490,57 @@ test("CLI shows queued/started/finished lines for parallel subagent fan-out", as
   assert.equal(result.stdout, "all done\n");
 });
 
+test("CLI /delegate, --delegate and /tools make subagent use explicit and visible", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body) => {
+    const userMessage = body.messages.find((m) => m.role === "user")?.content ?? "";
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    // Subagent requests carry exactly one task and no tool history yet.
+    if (/^SUB \w+$/.test(userMessage) && toolMessages.length === 0) return textResponse(`report ${userMessage}`);
+    return textResponse(toolMessages.length > 0 ? `summary of ${toolMessages.at(-1).content.match(/report SUB \w+/g).join(",")}` : "plain answer");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { maxSteps: 3, maxConcurrency: 4 } }),
+    "utf8",
+  );
+
+  const input = ["/tools", "/delegate", "/delegate SUB one | SUB two", "/delegate SUB three", "/exit"].join("\n") + "\n";
+  const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /Tools: read_file, create_or_edit_file, search, execute_command, delegate_to_subagent — subagents enabled \(maxDepth 2, maxConcurrency 4, maxSteps 3\)\./);
+  assert.match(result.stderr, /Usage: \/delegate <task>/);
+  assert.match(result.stderr, /· delegate_to_subagent: 2 tasks in parallel|· delegate_to_subagent: .*SUB one/);
+  assert.match(result.stderr, /▶ sub-1 \(1\/2\) started .*: SUB one/);
+  assert.match(result.stderr, /▶ sub-2 \(2\/2\) started .*: SUB two/);
+  assert.match(result.stderr, /▶ sub-3 started .*: SUB three/);
+  assert.match(result.stdout, /summary of report SUB one,report SUB two/);
+  assert.match(result.stdout, /summary of report SUB three/);
+  // The main model was never asked whether to delegate: the history it saw
+  // already contained the delegation call and reports.
+  const mainRequests = server.requests.filter((r) => r.body.messages.some((m) => m.role === "tool"));
+  assert.equal(mainRequests.length, 2);
+  assert.equal(mainRequests[0].body.messages[0].content, "SUB one | SUB two");
+  assert.equal(mainRequests[0].body.messages[1].tool_calls[0].function.name, "delegate_to_subagent");
+
+  // --delegate in single-run mode.
+  const once = await runCli(["--once", "--no-stream", "--delegate", "SUB four | SUB five"], { cwd: dir });
+  assert.equal(once.code, 0, once.stderr);
+  assert.match(once.stdout, /summary of report SUB four,report SUB five/);
+
+  // With subagents disabled the command explains why it cannot run, and /tools says so.
+  await fs.writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { enabled: false } }),
+    "utf8",
+  );
+  const disabled = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "/tools\n/delegate SUB x\n/exit\n" });
+  assert.equal(disabled.code, 0, disabled.stderr);
+  assert.match(disabled.stderr, /Tools: read_file, create_or_edit_file, search, execute_command — subagents disabled/);
+  assert.match(disabled.stderr, /Cannot delegate: subagents are disabled/);
+});
+
 test("CLI --verbose includes subagent ids in bracketed events", async (t) => {
   const dir = await makeTempDir(t);
   const server = await startMockLlm((body) => {

@@ -65,6 +65,7 @@ node bin/terminal-code-agent.js "Summarize README.md"
 | `-s, --stream` / `--no-stream` | Force streaming on/off for this run (default comes from `llm.stream`, which defaults to `true`). |
 | `--once` | Single-run mode: run the task (or piped stdin) once, print the answer, and exit — even on a terminal. |
 | `--chat` | Stay in chat mode after the task even when stdin is not a terminal (useful for scripted multi-turn tests). |
+| `--delegate` | Run the task through subagents explicitly instead of letting the model decide: `terminal-code-agent --delegate "Summarize src/db/ | Run npm test and report failures"` fans out one subagent per ` \| `-separated part, then the model integrates the reports. See [Making the model delegate](#making-the-model-delegate). |
 | `-h, --help` / `-V, --version` | Help / version. |
 
 Exit codes: `2` configuration error, `3` LLM error, `4` agent error (e.g. step limit reached), `1` unexpected, `130` interrupted.
@@ -81,6 +82,8 @@ Chat commands (in chat mode):
 | `/help` | Show chat command help. |
 | `/new` (also `/reset`, `/clear`) | Start a new conversation; history is cleared and the next message begins fresh with your configured instructions. |
 | `/continue` (also `/resume`) | Resume the last interrupted or failed task from where it stopped (see [Continuing after an interruption](#continuing-after-an-interruption)). |
+| `/delegate <task> [ \| <task> …]` | Run the task(s) through subagents explicitly — one subagent per ` \| `-separated part, in parallel — and let the model integrate the reports (see [Making the model delegate](#making-the-model-delegate)). |
+| `/tools` | List the tools offered to the model and whether subagents are enabled (also printed in the chat banner). |
 | `/stream [on\|off]` | Show or toggle streaming for subsequent requests. |
 | `/exit` (also `/quit`) | Leave the chat. Ctrl-D also exits. |
 
@@ -161,7 +164,7 @@ agent.reset(); // start a fresh conversation if needed
 - **Continuing after an interruption:** when a `run()` is aborted or fails after it made progress, `agent.canContinue` becomes `true` and `agent.continueRun({ stream, signal, message })` resumes it (default message: `Continue the interrupted work from where it stopped.`; rejects with `AgentError` when there is nothing to continue). Details in [Continuing after an interruption](#continuing-after-an-interruption).
 - `createAgent` also accepts `fetchImpl` (custom `fetch`, e.g. for tests or proxies) and `onEvent` (receiving `llm_request`, `llm_delta`, `llm_response`, `llm_retry`, `tool_call`, `tool_result`, `context_trimmed`, `subagent_queued`, `subagent_start`, `subagent_end`, `assistant`, and `final` events; `tool_call`/`tool_result` events carry `parallel: true` when the call is part of a concurrent batch, and every event emitted from inside a subagent carries `agentDepth` and a `subagentId` such as `sub-1`). `subagent_queued`/`subagent_start`/`subagent_end` also carry `subagentId`, `depth`, `task`, `index`/`total` (position in a `tasks` fan-out), and `subagent_start` carries `running` (active subagent count); `subagent_end` carries `ok`, `durationMs`, and `reportChars` or `error`. `groupToolCalls(toolCalls, tools, parallelEnabled)` is exported for inspecting how a turn's calls will be batched.
 
-Subagents are controlled by the `subagent` config section: `agent.runSubagent(task, depth)` runs one, and `agent.runSubagents(tasks, depth)` fans out several through the concurrency limiter (`subagent.maxConcurrency`). With `subagent.enabled: false` both reject and `delegate_to_subagent` is absent from `agent.tools`.
+Subagents are controlled by the `subagent` config section: `agent.runSubagent(task, depth)` runs one, and `agent.runSubagents(tasks, depth)` fans out several through the concurrency limiter (`subagent.maxConcurrency`). With `subagent.enabled: false` both reject and `delegate_to_subagent` is absent from `agent.tools`. To delegate **without** relying on the model to choose it, pass `run(message, { delegate: ["task A", "task B"] })` (or a single string): the agent records a `delegate_to_subagent` call with those tasks, runs the subagents first, and only then asks the model, which continues from the reports (a `delegate_explicit` event is emitted; `AgentError` if subagents are disabled, more than 8 tasks, or an empty task). `llm_request` events carry `tools` (the tool names offered), so you can verify `delegate_to_subagent` is being sent.
 
 Lower-level pieces are exported too: `resolveConfig`, `trimMessages`, `estimateTokens`, `chatCompletion`, `streamChatCompletion`, `createTools`, and the error classes.
 
@@ -261,7 +264,7 @@ Each tool also declares `parallelSafe`: `read_file`, `search`, and `delegate_to_
 - **`create_or_edit_file { path, content? , old_text?, new_text?, replace_all? }`** — either write full `content` (creating parent directories, overwriting existing files) or replace `old_text` with `new_text` in an existing file. An edit requires `old_text` to match exactly once unless `replace_all` is `true`; zero matches is an error.
 - **`search { pattern?, path?, glob?, regex?, caseSensitive?, maxResults? }`** — searches files under `path` (default workspace root), skipping `.git`, `node_modules`, `.hg`, `.svn`, binary files, and files over 1 MiB. Literal text by default; set `regex: true` for a JavaScript regular expression. Without `pattern`, lists files matching `glob` (supports `*`, `**`, `?`). Returns `file:line: text` matches, capped at `maxResults` (default 50, max 200).
 - **`execute_command { command, timeoutMs? }`** — runs a shell command with `cwd` set to `workspace` and stdin closed. Returns `exit_code`, plus `stdout`/`stderr` sections and a `timed_out` flag. On timeout the process group is killed. Captured output is capped at `maxToolOutputChars`. The tool does not throw on non-zero exit codes; the code is reported in the result.
-- **`delegate_to_subagent { task?, tasks?, parallel? }`** — runs nested agents and returns their reports.
+- **`delegate_to_subagent { task?, tasks?, parallel? }`** — runs nested agents and returns their reports. Its description tells the model concretely when to delegate (several files/modules to inspect, repeated changes, tests to run while editing, long investigations) and prefers the parallel `tasks` form; see [Making the model delegate](#making-the-model-delegate) for why a small model may still not call it and how to delegate explicitly.
   - `task`: one subagent on a self-contained task.
   - `tasks`: an array of 1–8 tasks fanned out to **parallel subagents** (bounded by `subagent.maxConcurrency`). Set `parallel: false` to run them one after another. Each subagent's report is capped to `subagent.maxReportChars`; the combined output lists `## Subagent i/n (ok|failed)` sections with the task and report, and a failed subagent does not discard the others.
   - Each subagent gets a **fresh conversation** with its own context budget (`subagent.contextLimit`, defaulting to `contextLimit`), its own instructions (`subagent.instructions` when configured, else the top-level instructions), the same workspace/tools/LLM settings, and its own step budget (`subagent.maxSteps`). The parent's history is untouched by subagent tool output — only the capped report comes back.
@@ -294,6 +297,16 @@ Other speedups in the core:
 - **Token estimation** for context budgeting avoids re-encoding the same strings where possible, and large contexts are only re-estimated incrementally per step.
 
 Set `parallelToolCalls: false` (or `createAgent({ config })` with that key) to disable batching and run every call sequentially in the model's order.
+
+## Making the model delegate
+
+Whether subagents get used at all is a **model decision**: `delegate_to_subagent` is offered on every request (check with `/tools`, the chat banner, or `--verbose`, whose `[llm] request (…, tools: …)` line lists the tools sent), but the model has to choose to call it. Small local models — e.g. `qwen2.5-coder:7b` — very rarely delegate on their own, even with a good tool description, and the OpenAI-compatible `tool_choice` field that could force it is **not supported by Ollama**, so the agent cannot force delegation at the API level. Three things help, in increasing order of certainty:
+
+1. **Tool description.** The built-in description of `delegate_to_subagent` is prescriptive: it says when to use it (several files/modules to inspect, the same change in several places, tests to run while editing, long investigations), prefers the parallel `tasks` form, and includes an example call.
+2. **Instructions.** Delegation rules live in *your* instruction files (there is still no hidden prompt). The shipped `instructions/base.md` contains a "Delegation" section that tells the model to split a task into independent parts first and to make `delegate_to_subagent` with a `tasks` array its first tool call when there are two or more. Small models follow concrete rules like this far better than "delegate when useful"; tailor the triggers to your project (e.g. name the directories that should always be explored by subagents).
+3. **Explicit delegation.** When it must happen, don't ask — tell: `/delegate Summarize src/db/ | Run npm test and report failures` in chat, `--delegate "…"` on the command line, or `run(msg, { delegate: [...] })` programmatically. The subagents run immediately (in parallel, bounded by `subagent.maxConcurrency`), their reports go into the conversation as the result of a real `delegate_to_subagent` call, and the model then continues from those reports — so follow-up messages can refer to them.
+
+Also check `maxSteps`/`subagent.maxSteps`: if a subagent hits its step limit its section reports `failed: Agent exceeded maxSteps …`, which can look as if "nothing happened".
 
 ## Continuing after an interruption
 
@@ -328,7 +341,7 @@ Runtime errors use `LlmError` (network failure, timeout, non-2xx response, inval
 npm test
 ```
 
-The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, `/continue` after an interruption, error recovery, `--once`/`--chat`), whole-file reads, gap-free `read_file` continuation and overlap rejection, resumable runs, plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures, subagent lifecycle events with ids/queueing/timings, CLI subagent status lines).
+The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, `/continue` after an interruption, error recovery, `--once`/`--chat`), whole-file reads, gap-free `read_file` continuation and overlap rejection, resumable runs, plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, explicit delegation via `run(msg, { delegate })`, `/delegate`, `--delegate`, `/tools`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures, subagent lifecycle events with ids/queueing/timings, CLI subagent status lines).
 
 ## Project layout
 

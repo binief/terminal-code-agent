@@ -258,6 +258,57 @@ test("delegation runs a subagent with its own step budget and shares the workspa
   assert.ok(subagentRequest.body.tools.some((tool) => tool.function.name === "delegate_to_subagent"));
 });
 
+test("run() with the delegate option fans tasks out to subagents before consulting the model", async (t) => {
+  const server = await startMockLlm((body) => {
+    const userMessage = body.messages.find((m) => m.role === "user")?.content ?? "";
+    if (userMessage.startsWith("PART")) return textResponse(`report for ${userMessage}`);
+    return textResponse("integrated");
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { subagent: { maxSteps: 3, maxConcurrency: 2 } });
+  const events = [];
+  const agent = createAgent({ config, onEvent: (e) => events.push(e) });
+  assert.equal(await agent.run("do both parts", { delegate: ["PART A", "PART B"] }), "integrated");
+
+  // Two subagent requests ran first; the main model was consulted once, with
+  // the delegation call and its reports already in the history.
+  const mainRequests = server.requests.filter((r) => r.body.messages.some((m) => m.role === "tool"));
+  assert.equal(mainRequests.length, 1);
+  assert.equal(server.requests.length, 3);
+  const sent = mainRequests[0].body.messages;
+  assert.deepEqual(
+    sent.map((m) => m.role),
+    ["user", "assistant", "tool"],
+  );
+  assert.equal(sent[0].content, "do both parts");
+  assert.equal(sent[1].tool_calls[0].function.name, "delegate_to_subagent");
+  assert.deepEqual(JSON.parse(sent[1].tool_calls[0].function.arguments), { tasks: ["PART A", "PART B"] });
+  assert.equal(sent[2].tool_call_id, sent[1].tool_calls[0].id);
+  assert.match(sent[2].content, /## Subagent 1\/2 \(ok\)\nTask: PART A\n\nreport for PART A/);
+  assert.match(sent[2].content, /## Subagent 2\/2 \(ok\)\nTask: PART B\n\nreport for PART B/);
+
+  // Events: explicit-delegation marker, the usual tool_call/tool_result pair, and subagent lifecycle.
+  assert.deepEqual(events.find((e) => e.type === "delegate_explicit")?.tasks, ["PART A", "PART B"]);
+  assert.ok(events.some((e) => e.type === "tool_call" && e.name === "delegate_to_subagent" && e.agentDepth === undefined));
+  assert.equal(events.filter((e) => e.type === "subagent_end" && e.ok).length, 2);
+  // The llm_request event lists the tools offered, so users can verify delegation is available.
+  const request = events.find((e) => e.type === "llm_request" && e.agentDepth === undefined);
+  assert.ok(request.tools.includes("delegate_to_subagent"));
+
+  // A single string delegates one task via `task`.
+  assert.equal(await agent.run("one part", { delegate: "PART C" }), "integrated");
+  const single = server.requests.at(-1).body.messages.filter((m) => m.role === "assistant" && m.tool_calls).at(-1);
+  assert.deepEqual(JSON.parse(single.tool_calls[0].function.arguments), { task: "PART C" });
+
+  // Validation.
+  await assert.rejects(() => agent.run("x", { delegate: [] }), /non-empty task string or an array/);
+  await assert.rejects(() => agent.run("x", { delegate: ["ok", "  "] }), /only non-empty task strings/);
+  await assert.rejects(() => agent.run("x", { delegate: Array.from({ length: 9 }, (_, i) => `t${i}`) }), /at most 8 tasks/);
+  const disabled = createAgent({ config: await makeConfig(t, server.url, { subagent: { enabled: false } }) });
+  await assert.rejects(() => disabled.run("x", { delegate: ["a"] }), /subagents are disabled/);
+});
+
 test("subagent maxDepth 0 disables further delegation with a clear tool error", async (t) => {
   const server = await startMockLlm((body, index) => {
     const toolMessages = body.messages.filter((m) => m.role === "tool");
