@@ -14,6 +14,8 @@ export {
   streamChatCompletion,
   parseChatCompletion,
   normalizeAssistantMessage,
+  createThinkTagSplitter,
+  splitThinkTags,
 } from "./llm.js";
 export { createTools, toOpenAiTools, runTool } from "./tools/index.js";
 export { DEFAULT_READ_PROMPT, createDelegatedReadFileTool, chunkLines } from "./tools/read-delegated.js";

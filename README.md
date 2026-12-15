@@ -63,6 +63,7 @@ node bin/terminal-code-agent.js "Summarize README.md"
 | `-w, --workspace <dir>` | Override `workspace` from the config file (resolved against the current directory). |
 | `-v, --verbose` | Print LLM requests, context trimming, full tool-call arguments and results to stderr (instead of the short per-tool summaries). |
 | `-s, --stream` / `--no-stream` | Force streaming on/off for this run (default comes from `llm.stream`, which defaults to `true`). |
+| `--no-thinking` | Hide the model's thinking (reasoning) blocks; they are shown by default. See [Thinking and answer blocks](#thinking-and-answer-blocks). |
 | `--once` | Single-run mode: run the task (or piped stdin) once, print the answer, and exit — even on a terminal. |
 | `--chat` | Stay in chat mode after the task even when stdin is not a terminal (useful for scripted multi-turn tests). |
 | `--delegate` | Run the task through subagents explicitly instead of letting the model decide: `terminal-code-agent --delegate "Summarize src/db/ | Run npm test and report failures"` fans out one subagent per ` \| `-separated part, then the model integrates the reports. See [Making the model delegate](#making-the-model-delegate). |
@@ -85,9 +86,10 @@ Chat commands (in chat mode):
 | `/delegate <task> [ \| <task> …]` | Run the task(s) through subagents explicitly — one subagent per ` \| `-separated part, in parallel — and let the model integrate the reports (see [Making the model delegate](#making-the-model-delegate)). |
 | `/tools` | List the tools offered to the model and whether subagents are enabled (also printed in the chat banner). |
 | `/stream [on\|off]` | Show or toggle streaming for subsequent requests. |
+| `/thinking [on\|off]` | Show or hide the model's thinking blocks (also `/think`). |
 | `/exit` (also `/quit`) | Leave the chat. Ctrl-D also exits. |
 
-Structured output (streamed content, final answers) goes to stdout; tool-call notices, errors, and (with `--verbose`) progress events go to stderr. In chat mode an error on one turn (LLM failure, step limit, etc.) is printed and the session continues with the next message.
+Structured output (streamed content, final answers, and the text a model says alongside its tool calls) goes to stdout; thinking blocks, tool-call notices, errors, and (with `--verbose`) progress events go to stderr. In chat mode an error on one turn (LLM failure, step limit, etc.) is printed and the session continues with the next message.
 
 While the agent works, each tool call prints a one-line summary to stderr so you can see what is happening without `--verbose`:
 
@@ -159,10 +161,10 @@ const followUp = await agent.run("Now turn those into a checklist in TODO.md");
 agent.reset(); // start a fresh conversation if needed
 ```
 
-- **Streaming:** `createAgent({ stream })` overrides `config.llm.stream` (default `true`). Streamed content is emitted as `llm_delta` events (`{ type: "llm_delta", step, text }`) and the completed answer is still returned by `run()`. With `stream: false`, one non-streaming request is made per step and no `llm_delta` events fire. `run(message, { stream, signal })` can override both per call; `signal` is an `AbortSignal` that aborts the request or kills a running `execute_command` process group and rejects with an `AgentError`.
+- **Streaming:** `createAgent({ stream })` overrides `config.llm.stream` (default `true`). Streamed content is emitted as `llm_delta` events (`{ type: "llm_delta", step, text }`) and the completed answer is still returned by `run()`. Streamed reasoning arrives as `llm_thinking_delta` events, and every step with reasoning also emits one `llm_thinking` event (`{ step, content, streamed }`) after the response — see [Thinking and answer blocks](#thinking-and-answer-blocks). With `stream: false`, one non-streaming request is made per step and no `llm_delta` events fire. `run(message, { stream, signal })` can override both per call; `signal` is an `AbortSignal` that aborts the request or kills a running `execute_command` process group and rejects with an `AgentError`.
 - **Multi-turn:** `agent.messages` is the persistent conversation history (OpenAI message shape). Each `run(message)` appends the user message and the assistant/tool messages for that turn; `agent.reset()` clears it. A turn that fails before any assistant output is recorded is rolled back, leaving earlier turns intact. Subagents started via `delegate_to_subagent` always get a fresh conversation.
 - **Continuing after an interruption:** when a `run()` is aborted or fails after it made progress, `agent.canContinue` becomes `true` and `agent.continueRun({ stream, signal, message })` resumes it (default message: `Continue the interrupted work from where it stopped.`; rejects with `AgentError` when there is nothing to continue). Details in [Continuing after an interruption](#continuing-after-an-interruption).
-- `createAgent` also accepts `fetchImpl` (custom `fetch`, e.g. for tests or proxies) and `onEvent` (receiving `llm_request`, `llm_delta`, `llm_response`, `llm_retry`, `tool_call`, `tool_result`, `context_trimmed`, `subagent_queued`, `subagent_start`, `subagent_end`, `assistant`, and `final` events; `tool_call`/`tool_result` events carry `parallel: true` when the call is part of a concurrent batch, and every event emitted from inside a subagent carries `agentDepth` and a `subagentId` such as `sub-1`). `subagent_queued`/`subagent_start`/`subagent_end` also carry `subagentId`, `depth`, `task`, `index`/`total` (position in a `tasks` fan-out), and `subagent_start` carries `running` (active subagent count); `subagent_end` carries `ok`, `durationMs`, and `reportChars` or `error`. `groupToolCalls(toolCalls, tools, parallelEnabled)` is exported for inspecting how a turn's calls will be batched.
+- `createAgent` also accepts `fetchImpl` (custom `fetch`, e.g. for tests or proxies) and `onEvent` (receiving `llm_request`, `llm_delta`, `llm_thinking_delta`, `llm_thinking`, `llm_response`, `llm_retry`, `tool_call`, `tool_result`, `context_trimmed`, `subagent_queued`, `subagent_start`, `subagent_end`, `assistant`, and `final` events; `tool_call`/`tool_result` events carry `parallel: true` when the call is part of a concurrent batch, and every event emitted from inside a subagent carries `agentDepth` and a `subagentId` such as `sub-1`). `subagent_queued`/`subagent_start`/`subagent_end` also carry `subagentId`, `depth`, `task`, `index`/`total` (position in a `tasks` fan-out), and `subagent_start` carries `running` (active subagent count); `subagent_end` carries `ok`, `durationMs`, and `reportChars` or `error`. `groupToolCalls(toolCalls, tools, parallelEnabled)` is exported for inspecting how a turn's calls will be batched.
 
 Subagents are controlled by the `subagent` config section: `agent.runSubagent(task, depth)` runs one, and `agent.runSubagents(tasks, depth)` fans out several through the concurrency limiter (`subagent.maxConcurrency`). With `subagent.enabled: false` both reject and `delegate_to_subagent` is absent from `agent.tools`. To delegate **without** relying on the model to choose it, pass `run(message, { delegate: ["task A", "task B"] })` (or a single string): the agent records a `delegate_to_subagent` call with those tasks, runs the subagents first, and only then asks the model, which continues from the reports (a `delegate_explicit` event is emitted; `AgentError` if subagents are disabled, more than 8 tasks, or an empty task). `llm_request` events carry `tools` (the tool names offered), so you can verify `delegate_to_subagent` is being sent.
 
@@ -186,6 +188,7 @@ Configuration is a JSON object, supplied as a file (`loadConfig({ configFile })`
 | `llm.timeoutMs` | `integer ≥ 1` | no | `120000` | Per-request timeout in milliseconds. |
 | `llm.maxRetries` | `integer 0–10` | no | `0` | Retries for network errors and retryable HTTP statuses (408, 409, 425, 429, 5xx) with exponential backoff. |
 | `llm.stream` | `boolean` | no | `true` | Stream responses with `"stream": true` and Server-Sent Events. Set to `false` to wait for the full JSON response. The CLI `--stream`/`--no-stream` flags and `createAgent({ stream })` override this. |
+| `llm.extraBody` | `object` | no | — | Extra JSON fields merged into every chat-completions request body, for server-specific options such as Ollama's `think`/`options` or `reasoning_effort`. May not set `messages`, `model`, `stream`, `tools`, or `tool_choice`. |
 | `contextLimit` | `integer ≥ 1` | no | `128000` | Context budget in **tokens** (see [Context limit](#context-limit)). |
 | `workspace` | `string` | no | `"."` | Directory the tools operate in and `execute_command` runs in. Relative to the config file's directory (or `baseDir`). Must exist. |
 | `maxSteps` | `integer ≥ 1` | no | `24` | Maximum LLM calls for the top-level agent before failing with an agent error. |
@@ -241,6 +244,39 @@ Configuration is a JSON object, supplied as a file (`loadConfig({ configFile })`
 and expects a standard chat-completions response: `{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[…]}}]}`. Both string `content` and content-part arrays are accepted; tool arguments may be a JSON string or object.
 
 **Streaming:** with `llm.stream: true` (the default) requests set `"stream": true` and the client reads `text/event-stream` Server-Sent Events — `data: {"choices":[{"delta":{…}}]}` chunks terminated by `data: [DONE]`. Content deltas are emitted as they arrive; tool-call fragments are reassembled per index into complete tool calls (`id`, `name`, `arguments`). Comments (`: keep-alive`), `event:`/`id:` lines, and missing `[DONE]` markers are tolerated. If a server ignores `stream: true` and answers with a plain JSON completion, that response is accepted and emitted as a single delta. With `stream: false`, requests send `"stream": false` and expect a single JSON body. `llm.timeoutMs` bounds the whole request when non-streaming and the connection setup plus inactivity between chunks when streaming. Tests can pass any `fetchImpl` to `chatCompletion`/`streamChatCompletion`/`createAgent`.
+
+## Thinking and answer blocks
+
+Reasoning models ("thinking" models such as Qwen3, DeepSeek-R1, gpt-oss, or any model that emits `<think>` tags) return their reasoning separately from the answer. The agent understands all the common shapes:
+
+- a `reasoning`, `reasoning_content`, or `thinking` field on the message (non-streaming) or on each delta (streaming) — Ollama, DeepSeek, vLLM, llama.cpp, LM Studio;
+- inline `<think>…</think>` blocks in the content, including when a tag is split across streamed chunks. They are removed from the content, so the answer and the conversation history never contain the tags.
+
+Reasoning is **never sent back to the model**: `agent.messages` holds only the answer content (and tool calls), exactly as before.
+
+**CLI.** Thinking is shown by default as a dimmed rail block on stderr, streamed live when streaming is on, followed by the answer on stdout:
+
+```text
+┌ thinking
+│ The user wants the connect() signature. I should read db.py
+│ with a precise purpose rather than guessing.
+└ thought for 4.2s
+· read_file: db.py — exact signature of connect()
+┌ thinking
+│ I have what I need; answer concisely.
+└ thought for 1.1s
+connect(url: str, *, timeout: float = 5.0) -> Driver
+```
+
+The text a model says *alongside* its tool calls ("Let me check the file first.") is part of the answer and is printed on stdout as well — streamed as it arrives, or as a block per step with `--no-stream` (previously it was dropped in non-streaming mode). `--no-thinking` (or `/thinking off` in chat) hides the thinking blocks; `--verbose` adds a `[llm] thinking (N chars): …` summary per step, including for subagents (`[llm] [sub-2] thinking …`), whose reasoning is otherwise not displayed. Because thinking goes to stderr, `terminal-code-agent "…" > answer.txt` still captures only the answer.
+
+**Programmatic.** `llm_thinking_delta` (`{ step, text }`) fires as reasoning streams; `llm_thinking` (`{ step, content, streamed }`) fires once per step with the complete reasoning, after `llm_response` and before that step's `tool_call` events. `streamChatCompletion` accepts `onReasoning(text)` next to `onDelta(text)`, and both `chatCompletion` and `streamChatCompletion` return `reasoning` next to `content`. `createThinkTagSplitter()` / `splitThinkTags()` are exported.
+
+**Enabling thinking on the server.** Some servers need a flag: Ollama's `think` or `reasoning_effort`, OpenAI's `reasoning_effort`, vLLM/llama.cpp `chat_template_kwargs`. Use `llm.extraBody` to pass such fields verbatim, e.g.
+
+```json
+"llm": { "url": "http://localhost:11434/v1/chat/completions", "model": "qwen3:8b", "extraBody": { "think": true } }
+```
 
 ## Context limit
 
@@ -359,7 +395,7 @@ Configuration problems throw `ConfigError` (CLI exit code 2) with a specific mes
 - missing instruction file, instruction path is a directory, permission denied;
 - `llm.apiKeyEnv` referencing an unset/empty variable; both `apiKey` and `apiKeyEnv` set;
 - `llm.stream` not a boolean; `parallelToolCalls` not a boolean;
-- `subagent.enabled` / `subagent.delegateReads` not a boolean; `subagent.readPrompt` empty or missing `{purpose}`; `subagent.maxConcurrency` out of range; `subagent.contextLimit` / `subagent.maxReportChars` invalid; subagent instruction files missing or larger than `subagent.contextLimit`;
+- `llm.extraBody` not an object or setting a reserved field; `subagent.enabled` / `subagent.delegateReads` not a boolean; `subagent.readPrompt` empty or missing `{purpose}`; `subagent.maxConcurrency` out of range; `subagent.contextLimit` / `subagent.maxReportChars` invalid; subagent instruction files missing or larger than `subagent.contextLimit`;
 - `workspace` not existing or not a directory;
 - instructions larger than `contextLimit`.
 
@@ -371,7 +407,7 @@ Runtime errors use `LlmError` (network failure, timeout, non-2xx response, inval
 npm test
 ```
 
-The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, `/continue` after an interruption, error recovery, `--once`/`--chat`), whole-file reads, gap-free `read_file` continuation and overlap rejection, delegated reads (reader subagents, chunking, duplicate rejection, `paths`, `readPrompt`), resumable runs, plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, explicit delegation via `run(msg, { delegate })`, `/delegate`, `--delegate`, `/tools`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures, subagent lifecycle events with ids/queueing/timings, CLI subagent status lines).
+The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), thinking/reasoning (fields, split `<think>` tags, events, CLI blocks, `/thinking`, `--no-thinking`, `llm.extraBody`), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, `/continue` after an interruption, error recovery, `--once`/`--chat`), whole-file reads, gap-free `read_file` continuation and overlap rejection, delegated reads (reader subagents, chunking, duplicate rejection, `paths`, `readPrompt`), resumable runs, plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, explicit delegation via `run(msg, { delegate })`, `/delegate`, `--delegate`, `/tools`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures, subagent lifecycle events with ids/queueing/timings, CLI subagent status lines).
 
 ## Project layout
 

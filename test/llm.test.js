@@ -365,3 +365,96 @@ test("streamChatCompletion does not retry after deltas were already emitted", as
   assert.equal(result.content, "partial");
   assert.equal(server.requests.length, 1);
 });
+
+// ---------------------------------------------------------------------------
+// Thinking / reasoning
+// ---------------------------------------------------------------------------
+
+import { createThinkTagSplitter, splitThinkTags } from "../src/llm.js";
+
+test("createThinkTagSplitter separates <think> blocks even when tags are split across chunks", () => {
+  const splitter = createThinkTagSplitter();
+  const pieces = [];
+  for (const chunk of ["<thi", "nk>I sho", "uld plan</th", "ink>\n\nAnswer <b> 1 < 2 ", "<think>more</think>!", " tail <"]) {
+    pieces.push(...splitter.push(chunk));
+  }
+  pieces.push(...splitter.flush());
+  const joined = (kind) => pieces.filter((p) => p.kind === kind).map((p) => p.text).join("");
+  assert.equal(joined("reasoning"), "I should planmore");
+  assert.equal(joined("content"), "\n\nAnswer <b> 1 < 2 ! tail <");
+  // Content pieces are never emitted before the tag is resolved.
+  assert.ok(pieces.every((p) => !p.text.includes("<think>") && !p.text.includes("</think>")));
+
+  assert.deepEqual(splitThinkTags("<think>hmm</think>\nhello"), { content: "\nhello", reasoning: "hmm" });
+  assert.deepEqual(splitThinkTags("plain"), { content: "plain", reasoning: "" });
+  // An unterminated block is treated as reasoning (the model was cut off).
+  assert.deepEqual(splitThinkTags("<think>still going"), { content: "", reasoning: "still going" });
+});
+
+test("normalizeAssistantMessage returns reasoning from reasoning/reasoning_content/thinking fields and inline tags", () => {
+  assert.equal(normalizeAssistantMessage({ content: "a", reasoning: "r1" }).reasoning, "r1");
+  assert.equal(normalizeAssistantMessage({ content: "a", reasoning_content: "r2" }).reasoning, "r2");
+  assert.equal(normalizeAssistantMessage({ content: "a", thinking: "r3" }).reasoning, "r3");
+  const inline = normalizeAssistantMessage({ content: "<think>why</think>\n\nbecause" });
+  assert.equal(inline.reasoning, "why");
+  assert.equal(inline.content, "\n\nbecause");
+  // Both at once: field first, then inline.
+  const both = normalizeAssistantMessage({ content: "<think>b</think>x", reasoning: "a" });
+  assert.equal(both.reasoning, "ab");
+  assert.equal(both.content, "x");
+  assert.equal(normalizeAssistantMessage({ content: "plain" }).reasoning, "");
+  // Reasoning with tool calls only.
+  const tools = normalizeAssistantMessage({
+    content: null,
+    reasoning: "plan",
+    tool_calls: [{ id: "1", function: { name: "search", arguments: "{}" } }],
+  });
+  assert.equal(tools.reasoning, "plan");
+  assert.equal(tools.toolCalls[0].name, "search");
+});
+
+test("chatCompletion and streamChatCompletion surface reasoning and send llm.extraBody", async (t) => {
+  const event = (delta, finish = null) => ({ choices: [{ index: 0, delta, finish_reason: finish }] });
+  const server = await startMockLlm((body) => {
+    if (!body.stream) {
+      return {
+        status: 200,
+        body: { choices: [{ index: 0, message: { role: "assistant", content: "<think>inline</think>\nAnswer", reasoning: "field" }, finish_reason: "stop" }] },
+      };
+    }
+    return {
+      sse: [
+        event({ reasoning: "step one. " }),
+        event({ reasoning_content: "step two." }),
+        event({ content: "<thi" }),
+        event({ content: "nk>inline</think>\n\nAns" }),
+        event({ content: "wer" }),
+        event({}, "stop"),
+      ],
+    };
+  });
+  t.after(() => server.close());
+  const llm = { ...llmFor(server.url), extraBody: { think: true, reasoning_effort: "low", stream: "ignored" } };
+
+  const plain = await chatCompletion({ llm, messages: [{ role: "user", content: "hi" }] });
+  assert.equal(plain.reasoning, "fieldinline");
+  assert.equal(plain.content, "\nAnswer");
+  assert.equal(server.requests[0].body.think, true);
+  assert.equal(server.requests[0].body.reasoning_effort, "low");
+  assert.equal(server.requests[0].body.stream, false, "extraBody cannot override core fields");
+
+  const reasoning = [];
+  const content = [];
+  const streamed = await streamChatCompletion({
+    llm,
+    messages: [{ role: "user", content: "hi" }],
+    onDelta: (text) => content.push(text),
+    onReasoning: (text) => reasoning.push(text),
+  });
+  assert.equal(streamed.reasoning, "step one. step two.inline");
+  assert.equal(streamed.content, "\n\nAnswer");
+  assert.equal(reasoning.join(""), "step one. step two.inline");
+  assert.equal(content.join(""), "\n\nAnswer");
+  assert.equal(server.requests[1].body.think, true);
+  assert.equal(server.requests[1].body.stream, true);
+});

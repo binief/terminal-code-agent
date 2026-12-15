@@ -36,7 +36,7 @@ const TOP_LEVEL_KEYS = new Set([
   "subagent",
 ]);
 
-const LLM_KEYS = new Set(["url", "model", "apiKey", "apiKeyEnv", "headers", "timeoutMs", "maxRetries", "stream"]);
+const LLM_KEYS = new Set(["url", "model", "apiKey", "apiKeyEnv", "headers", "timeoutMs", "maxRetries", "stream", "extraBody"]);
 const SUBAGENT_KEYS = new Set([
   "enabled",
   "maxDepth",
@@ -183,6 +183,20 @@ function normalizeLlm(rawLlm, env, sourceLabel) {
     stream = rawLlm.stream;
   }
 
+  let extraBody = null;
+  if (rawLlm.extraBody !== undefined && rawLlm.extraBody !== null) {
+    if (!isPlainObject(rawLlm.extraBody)) {
+      throw new ConfigError("Invalid configuration: llm.extraBody must be an object of extra JSON fields for the request body.");
+    }
+    const reserved = ["messages", "model", "stream", "tools", "tool_choice"].filter((key) => key in rawLlm.extraBody);
+    if (reserved.length > 0) {
+      throw new ConfigError(
+        `Invalid configuration: llm.extraBody must not set ${reserved.join(", ")}; these are controlled by the agent.`,
+      );
+    }
+    extraBody = { ...rawLlm.extraBody };
+  }
+
   return {
     url: rawLlm.url,
     model,
@@ -191,6 +205,7 @@ function normalizeLlm(rawLlm, env, sourceLabel) {
     timeoutMs,
     maxRetries,
     stream,
+    extraBody,
   };
 }
 

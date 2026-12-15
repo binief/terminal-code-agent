@@ -569,6 +569,70 @@ test("CLI shows delegated reads as reader subagents with the stated purpose", as
   assert.match(result.stdout, /final: handle\(req\) at line 1 returns 200 \(line 2\)\. \/ Error: Duplicate read/);
 });
 
+test("CLI shows thinking blocks on stderr and answer text on stdout, streaming and not", async (t) => {
+  const dir = await makeTempDir(t);
+  const event = (delta, finish = null) => ({ choices: [{ index: 0, delta, finish_reason: finish }] });
+  const server = await startMockLlm((body) => {
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    if (!body.stream) {
+      if (toolMessages.length === 0) {
+        return {
+          status: 200,
+          body: {
+            choices: [{ index: 0, message: { role: "assistant", content: "Let me check.", reasoning: "The user wants X.\nI should run a command.", tool_calls: [{ id: "c1", type: "function", function: { name: "execute_command", arguments: JSON.stringify({ command: "echo hi" }) } }] }, finish_reason: "tool_calls" }],
+          },
+        };
+      }
+      return { status: 200, body: { choices: [{ index: 0, message: { role: "assistant", content: "<think>Summarize.</think>\n\nDone: hi" }, finish_reason: "stop" }] } };
+    }
+    if (toolMessages.length === 0) {
+      return {
+        sse: [
+          event({ reasoning: "The user wants X.\n" }),
+          event({ reasoning: "I should run a command." }),
+          event({ content: "Let me check." }),
+          event({ tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "execute_command", arguments: JSON.stringify({ command: "echo hi" }) } }] }),
+          event({}, "tool_calls"),
+        ],
+      };
+    }
+    return { sse: [event({ content: "<thi" }), event({ content: "nk>Summarize.</think>\n\nDone: " }), event({ content: "hi" }), event({}, "stop")] };
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m" } }), "utf8");
+
+  // Streaming: reasoning streams into a rail block, answer text goes to stdout without the think tags.
+  const streamed = await runCli(["--once", "go"], { cwd: dir });
+  assert.equal(streamed.code, 0, streamed.stderr);
+  assert.equal(streamed.stdout, "Let me check.\nDone: hi\n");
+  assert.match(streamed.stderr, /┌ thinking\n│ The user wants X\.\n│ I should run a command\.\n└ thought for \d+m?s\n· execute_command: echo hi\n┌ thinking\n│ Summarize\.\n└ thought for /);
+
+  // Non-streaming: the complete block is printed per step, and the answer text
+  // that accompanied the tool call ("answering block") is shown too.
+  const plain = await runCli(["--once", "--no-stream", "go"], { cwd: dir });
+  assert.equal(plain.code, 0, plain.stderr);
+  assert.equal(plain.stdout, "Let me check.\nDone: hi\n");
+  assert.match(plain.stderr, /┌ thinking\n│ The user wants X\.\n│ I should run a command\.\n└\n· execute_command: echo hi\n┌ thinking\n│ Summarize\.\n└\n/);
+
+  // --no-thinking hides the blocks; stdout is unchanged (no stray blank lines).
+  const hidden = await runCli(["--once", "--no-thinking", "go"], { cwd: dir });
+  assert.equal(hidden.code, 0, hidden.stderr);
+  assert.equal(hidden.stdout, "Let me check.\nDone: hi\n");
+  assert.ok(!hidden.stderr.includes("thinking"));
+
+  // --verbose adds a one-line summary per step.
+  const verbose = await runCli(["--once", "--no-stream", "-v", "go"], { cwd: dir });
+  assert.match(verbose.stderr, /\[llm\] thinking \(41 chars\): The user wants X\. I should run a command\./);
+  assert.match(verbose.stderr, /\[llm\] thinking \(10 chars\): Summarize\./);
+
+  // Chat: /thinking toggles display.
+  const chat = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "/thinking off\ngo\n/thinking on\n/thinking\n/exit\n" });
+  assert.equal(chat.code, 0, chat.stderr);
+  assert.match(chat.stderr, /Thinking blocks: hidden/);
+  assert.match(chat.stderr, /Thinking blocks: shown/);
+  assert.ok(!chat.stderr.includes("┌ thinking"));
+});
+
 test("CLI --verbose includes subagent ids in bracketed events", async (t) => {
   const dir = await makeTempDir(t);
   const server = await startMockLlm((body) => {
