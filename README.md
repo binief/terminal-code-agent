@@ -137,6 +137,8 @@ agent.reset(); // start a fresh conversation if needed
 - **Multi-turn:** `agent.messages` is the persistent conversation history (OpenAI message shape). Each `run(message)` appends the user message and the assistant/tool messages for that turn; `agent.reset()` clears it. A turn that fails before any assistant output is recorded is rolled back, leaving earlier turns intact. Subagents started via `delegate_to_subagent` always get a fresh conversation.
 - `createAgent` also accepts `fetchImpl` (custom `fetch`, e.g. for tests or proxies) and `onEvent` (receiving `llm_request`, `llm_delta`, `llm_response`, `llm_retry`, `tool_call`, `tool_result`, `context_trimmed`, `subagent_start`, `subagent_end`, `assistant`, and `final` events; `tool_call`/`tool_result` events carry `parallel: true` when the call is part of a concurrent batch, and subagent events carry `agentDepth`). `groupToolCalls(toolCalls, tools, parallelEnabled)` is exported for inspecting how a turn's calls will be batched.
 
+Subagents are controlled by the `subagent` config section: `agent.runSubagent(task, depth)` runs one, and `agent.runSubagents(tasks, depth)` fans out several through the concurrency limiter (`subagent.maxConcurrency`). With `subagent.enabled: false` both reject and `delegate_to_subagent` is absent from `agent.tools`.
+
 Lower-level pieces are exported too: `resolveConfig`, `trimMessages`, `estimateTokens`, `chatCompletion`, `streamChatCompletion`, `createTools`, and the error classes.
 
 ## Configuration
@@ -163,8 +165,13 @@ Configuration is a JSON object, supplied as a file (`loadConfig({ configFile })`
 | `commandTimeoutMs` | `integer ≥ 1` | no | `30000` | Default timeout for `execute_command` (a tool call may override it per command, up to 600000 ms). |
 | `maxToolOutputChars` | `integer 100–10000000` | no | `24000` | Maximum characters returned to the model from a single tool result; longer output is truncated with a marker. |
 | `parallelToolCalls` | `boolean` | no | `true` | Run independent tool calls from the same assistant turn concurrently (see [Parallel execution](#parallel-execution)). Set to `false` to force every tool call to run one at a time. |
-| `subagent.maxDepth` | `integer 0–5` | no | `2` | Maximum delegation depth. `0` disables delegation (the tool returns a clear error). |
-| `subagent.maxSteps` | `integer ≥ 1` | no | `12` | Maximum LLM calls for a subagent run. |
+| `subagent.enabled` | `boolean` | no | `true` | Enable subagents. When `false`, `delegate_to_subagent` is not registered at all (the agent exposes only the four file/search/command tools) and `runSubagent`/`runSubagents` reject. |
+| `subagent.maxDepth` | `integer 0–5` | no | `2` | Maximum delegation depth (how many levels of subagents may nest). `0` disables delegation with a clear tool error. |
+| `subagent.maxSteps` | `integer ≥ 1` | no | `12` | Maximum LLM calls for a subagent run. Also the step budget for fan-out subagents. |
+| `subagent.maxConcurrency` | `integer 1–16` | no | `4` | Maximum subagents running at the same time during a `tasks` fan-out. Extra tasks wait in a queue. |
+| `subagent.contextLimit` | `integer ≥ 1` | no | inherits `contextLimit` | Context budget (tokens, same estimation as `contextLimit`) for each subagent. Subagents trim their own history to this limit, so subagent exploration does not consume the parent's context. |
+| `subagent.instructions` | `string[]` | no | inherits `instructions` | Optional instruction-file array used only by subagents (same ordering/validation rules as top-level `instructions`). Omit to have subagents use the top-level instructions. |
+| `subagent.maxReportChars` | `integer 100–1000000` | no | `4000` | Maximum characters of a subagent report returned to the parent. Longer reports are truncated with a marker, so fan-out results cannot flood the parent's context. |
 
 `llm` accepts `apiKey` **or** `apiKeyEnv`, not both. No other keys are allowed at any level.
 
@@ -230,13 +237,18 @@ Each tool also declares `parallelSafe`: `read_file`, `search`, and `delegate_to_
 - **`create_or_edit_file { path, content? , old_text?, new_text?, replace_all? }`** — either write full `content` (creating parent directories, overwriting existing files) or replace `old_text` with `new_text` in an existing file. An edit requires `old_text` to match exactly once unless `replace_all` is `true`; zero matches is an error.
 - **`search { pattern?, path?, glob?, regex?, caseSensitive?, maxResults? }`** — searches files under `path` (default workspace root), skipping `.git`, `node_modules`, `.hg`, `.svn`, binary files, and files over 1 MiB. Literal text by default; set `regex: true` for a JavaScript regular expression. Without `pattern`, lists files matching `glob` (supports `*`, `**`, `?`). Returns `file:line: text` matches, capped at `maxResults` (default 50, max 200).
 - **`execute_command { command, timeoutMs? }`** — runs a shell command with `cwd` set to `workspace` and stdin closed. Returns `exit_code`, plus `stdout`/`stderr` sections and a `timed_out` flag. On timeout the process group is killed. Captured output is capped at `maxToolOutputChars`. The tool does not throw on non-zero exit codes; the code is reported in the result.
-- **`delegate_to_subagent { task }`** — runs a nested agent on `task` with a fresh conversation, the same workspace/tools/config/instructions, and its own step budget (`subagent.maxSteps`). Returns the subagent's final answer. Recursion is bounded by `subagent.maxDepth` (a tool call at or beyond the limit fails with an explanation). Subagent events are tagged with `agentDepth`.
+- **`delegate_to_subagent { task?, tasks?, parallel? }`** — runs nested agents and returns their reports.
+  - `task`: one subagent on a self-contained task.
+  - `tasks`: an array of 1–8 tasks fanned out to **parallel subagents** (bounded by `subagent.maxConcurrency`). Set `parallel: false` to run them one after another. Each subagent's report is capped to `subagent.maxReportChars`; the combined output lists `## Subagent i/n (ok|failed)` sections with the task and report, and a failed subagent does not discard the others.
+  - Each subagent gets a **fresh conversation** with its own context budget (`subagent.contextLimit`, defaulting to `contextLimit`), its own instructions (`subagent.instructions` when configured, else the top-level instructions), the same workspace/tools/LLM settings, and its own step budget (`subagent.maxSteps`). The parent's history is untouched by subagent tool output — only the capped report comes back.
+  - Recursion is bounded by `subagent.maxDepth` (a call at or beyond the limit fails with an explanation). Subagent events are tagged with `agentDepth`.
+  - When `subagent.enabled` is `false` this tool is not exposed at all.
 
 ## Parallel execution
 
 When the model requests several tool calls in one assistant turn, the agent schedules them in **batches** instead of running every call strictly one after another:
 
-- **Consecutive `parallelSafe` calls run concurrently.** For example `read_file` + `read_file` + `search`, or several `delegate_to_subagent` tasks, start at the same time (`Promise.all`), so independent reads and subagents overlap instead of adding up.
+- **Consecutive `parallelSafe` calls run concurrently.** For example `read_file` + `read_file` + `search`, or several `delegate_to_subagent` calls, start at the same time (`Promise.all`), so independent reads and subagents overlap instead of adding up. Within a single `delegate_to_subagent` call, a `tasks` array fans out to parallel subagents bounded by `subagent.maxConcurrency`.
 - **Writes and commands always run alone, in order.** `create_or_edit_file` and `execute_command` are never started concurrently with anything else, and they act as barriers: calls before them finish first, calls after them wait.
 - **Results are recorded in the model's requested order** regardless of which parallel call finishes first, so the conversation history sent to the LLM is deterministic and `tool_call_id` pairing is preserved.
 - **Progress output** announces every call in a parallel batch before any of them completes (`tool_call` events in the batch carry `parallel: true`; the CLI prints the summaries back-to-back).
@@ -271,6 +283,7 @@ Configuration problems throw `ConfigError` (CLI exit code 2) with a specific mes
 - missing instruction file, instruction path is a directory, permission denied;
 - `llm.apiKeyEnv` referencing an unset/empty variable; both `apiKey` and `apiKeyEnv` set;
 - `llm.stream` not a boolean; `parallelToolCalls` not a boolean;
+- `subagent.enabled` not a boolean; `subagent.maxConcurrency` out of range; `subagent.contextLimit` / `subagent.maxReportChars` invalid; subagent instruction files missing or larger than `subagent.contextLimit`;
 - `workspace` not existing or not a directory;
 - instructions larger than `contextLimit`.
 
@@ -282,7 +295,7 @@ Runtime errors use `LlmError` (network failure, timeout, non-2xx response, inval
 npm test
 ```
 
-The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, error recovery, `--once`/`--chat`), plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`).
+The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, error recovery, `--once`/`--chat`), plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures).
 
 ## Project layout
 

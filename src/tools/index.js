@@ -7,9 +7,13 @@ import { createDelegateTool } from "./subagent.js";
 export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./paths.js";
 
 /**
- * Create the agent's tool set. There are exactly five tools, grouped into the
- * categories: read files, create/edit files, search, execute commands, and
- * delegate to subagents.
+ * Create the agent's tool set. There are five tools in total, grouped into
+ * the categories: read files, create/edit files, search, execute commands,
+ * and delegate to subagents.
+ *
+ * `delegate_to_subagent` is only registered when `config.subagent.enabled` is
+ * not `false`; with subagents disabled the agent exposes the four remaining
+ * tools and the model never sees a delegation tool.
  *
  * Each tool carries a `parallelSafe` flag used by the agent to schedule
  * independent calls from the same assistant turn concurrently:
@@ -18,16 +22,23 @@ export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./pat
  *   - `create_or_edit_file` and `execute_command` mutate the workspace and
  *     always run one at a time, in the model's requested order.
  *
- * @param {{ config: object, depth?: number, runSubagent: (task: string, depth: number) => Promise<string> }} options
+ * @param {{
+ *   config: object,
+ *   depth?: number,
+ *   runSubagent: (task: string, depth: number) => Promise<string>,
+ *   runSubagents?: (tasks: string[], depth: number) => Promise<Array<object>>,
+ * }} options
  */
-export function createTools({ config, depth = 0, runSubagent }) {
+export function createTools({ config, depth = 0, runSubagent, runSubagents }) {
   const tools = [
     createReadFileTool({ config }),
     createCreateOrEditFileTool({ config }),
     createSearchTool({ config }),
     createExecuteCommandTool({ config }),
-    createDelegateTool({ config, depth, runSubagent }),
   ];
+  if (config.subagent?.enabled !== false) {
+    tools.push(createDelegateTool({ config, depth, runSubagent, runSubagents }));
+  }
   return tools;
 }
 

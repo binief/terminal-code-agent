@@ -56,3 +56,8 @@ test("summarizeToolError strips the Error: prefix and clips long messages", () =
   assert.equal(summarizeToolError("Error: " + "y".repeat(300)).length, 200);
   assert.equal(summarizeToolError("Error: " + "y".repeat(300)).endsWith("…"), true);
 });
+
+test("summarizeToolCall describes delegate_to_subagent fan-out", () => {
+  assert.equal(summarizeToolCall("delegate_to_subagent", { tasks: ["a", "b", "c"] }), "3 subagents: a | b | c");
+  assert.equal(summarizeToolCall("delegate_to_subagent", { tasks: ["a", "b"], parallel: false }), "2 subagents (sequential): a | b");
+});

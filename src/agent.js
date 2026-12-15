@@ -61,6 +61,53 @@ export function groupToolCalls(toolCalls, tools, parallelEnabled = true) {
  * which is what enables continuous multi-turn chats. Call `reset()` to start
  * a fresh conversation.
  */
+/**
+ * Build the effective configuration for a subagent: its own context budget
+ * (`subagent.contextLimit`) and its own instructions (`subagent.instructions`
+ * when configured, otherwise the parent's), plus `subagent.maxSteps` as the
+ * step budget. Subagents never inherit the parent's conversation history.
+ *
+ * @param {object} config Resolved configuration.
+ * @returns {object} An effective config object for the nested Agent.
+ */
+export function buildSubagentConfig(config) {
+  const sub = config.subagent ?? {};
+  const contextLimit = sub.contextLimit ?? config.contextLimit;
+  const instructionsText = sub.instructionsText ?? config.instructionsText;
+  return {
+    ...config,
+    contextLimit,
+    instructionsText,
+    instructions: sub.instructions ?? config.instructions,
+    maxSteps: sub.maxSteps,
+    // Subagents share the same workspace, LLM settings, and sub-agent policy.
+  };
+}
+
+function createLimiter(maxConcurrency) {
+  const limit = Math.max(1, Number.isInteger(maxConcurrency) ? maxConcurrency : 1);
+  let active = 0;
+  const queue = [];
+  const pump = () => {
+    while (active < limit && queue.length > 0) {
+      const { fn, resolve, reject } = queue.shift();
+      active += 1;
+      Promise.resolve()
+        .then(fn)
+        .then(resolve, reject)
+        .finally(() => {
+          active -= 1;
+          pump();
+        });
+    }
+  };
+  return (fn) =>
+    new Promise((resolve, reject) => {
+      queue.push({ fn, resolve, reject });
+      pump();
+    });
+}
+
 export class Agent {
   /**
    * @param {object} options
@@ -83,10 +130,16 @@ export class Agent {
     /** @type {Array<object>} Persistent conversation history (OpenAI message shape). */
     this.messages = [];
     this._initialized = false;
+    this.maxSubagentConcurrency = Math.max(
+      1,
+      Number.isInteger(config.subagent?.maxConcurrency) ? config.subagent.maxConcurrency : 1,
+    );
+    this._subagentLimiter = createLimiter(this.maxSubagentConcurrency);
     this.tools = createTools({
       config,
       depth,
       runSubagent: (task, nextDepth) => this.runSubagent(task, nextDepth),
+      runSubagents: (tasks, nextDepth) => this.runSubagents(tasks, nextDepth),
     });
     this.openAiTools = toOpenAiTools(this.tools);
   }
@@ -127,8 +180,10 @@ export class Agent {
     const startIndex = this.messages.length;
     const wasInitialized = this._initialized;
     if (!this._initialized) {
-      if (this.config.instructionsText.length > 0) {
-        this.messages.push({ role: "system", content: this.config.instructionsText });
+      const instructionsText =
+        this.depth === 0 ? this.config.instructionsText : this.config.subagent.instructionsText ?? this.config.instructionsText;
+      if (instructionsText.length > 0) {
+        this.messages.push({ role: "system", content: instructionsText });
       }
       this._initialized = true;
     }
@@ -151,22 +206,27 @@ export class Agent {
    * @param {{ stream: boolean, signal?: AbortSignal }} options
    * @returns {Promise<string>}
    */
+  _effectiveContextLimit() {
+    return this.depth === 0 ? this.config.contextLimit : this.config.subagent.contextLimit ?? this.config.contextLimit;
+  }
+
   async _runLoop({ stream, signal }) {
     const maxSteps = this.depth === 0 ? this.config.maxSteps : this.config.subagent.maxSteps;
+    const contextLimit = this._effectiveContextLimit();
 
     for (let step = 0; step < maxSteps; step++) {
       if (signal?.aborted) {
         throw new AgentError("Agent run was aborted.");
       }
 
-      const trimmed = trimMessages(this.messages, { maxTokens: this.config.contextLimit });
+      const trimmed = trimMessages(this.messages, { maxTokens: contextLimit });
       if (trimmed.dropped > 0 || trimmed.truncated) {
         this.emit({
           type: "context_trimmed",
           dropped: trimmed.dropped,
           truncated: trimmed.truncated,
           tokens: trimmed.tokens,
-          contextLimit: this.config.contextLimit,
+          contextLimit,
         });
       }
 
@@ -320,20 +380,26 @@ export class Agent {
   }
 
   /**
-   * Run a delegated task in a fresh subagent that shares this agent's
-   * configuration, workspace, and configured instructions.
+   * Run a delegated task in a fresh subagent. The subagent shares this
+   * agent's workspace, tools, and LLM settings, but gets its own fresh
+   * conversation, its own context budget (`subagent.contextLimit`), its own
+   * instructions (`subagent.instructions` when configured, else the parent's),
+   * and its own step budget (`subagent.maxSteps`).
    *
    * @param {string} task
    * @param {number} depth
    * @returns {Promise<string>}
    */
   async runSubagent(task, depth) {
+    if (!this.config.subagent.enabled) {
+      throw new AgentError("Subagents are disabled by configuration (subagent.enabled is false).");
+    }
     if (depth > this.config.subagent.maxDepth) {
       throw new AgentError(`Subagent depth ${depth} exceeds subagent.maxDepth (${this.config.subagent.maxDepth}).`);
     }
     this.emit({ type: "subagent_start", depth, task });
     const subagent = new Agent({
-      config: this.config,
+      config: buildSubagentConfig(this.config),
       depth,
       fetchImpl: this.fetchImpl,
       stream: this.stream,
@@ -347,6 +413,34 @@ export class Agent {
       this.emit({ type: "subagent_end", depth, ok: false, error: error?.message ?? String(error) });
       throw error;
     }
+  }
+
+  /**
+   * Run several delegated tasks as parallel subagents, bounded by
+   * `subagent.maxConcurrency`. Each task gets its own fresh subagent and
+   * context; failures are isolated per task so one failed subagent does not
+   * discard the others' reports.
+   *
+   * @param {string[]} tasks
+   * @param {number} depth
+   * @returns {Promise<Array<{ task: string, ok: boolean, output: string, error?: string }>>}
+   */
+  async runSubagents(tasks, depth) {
+    if (!this.config.subagent.enabled) {
+      throw new AgentError("Subagents are disabled by configuration (subagent.enabled is false).");
+    }
+    return Promise.all(
+      tasks.map((task) =>
+        this._subagentLimiter(async () => {
+          try {
+            const output = await this.runSubagent(task, depth);
+            return { task, ok: true, output };
+          } catch (error) {
+            return { task, ok: false, output: "", error: error?.message ?? String(error) };
+          }
+        }),
+      ),
+    );
   }
 }
 

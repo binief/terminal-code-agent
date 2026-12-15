@@ -11,7 +11,14 @@ export const DEFAULT_CONFIG = Object.freeze({
   commandTimeoutMs: 30_000,
   maxToolOutputChars: 24_000,
   parallelToolCalls: true,
-  subagent: Object.freeze({ maxDepth: 2, maxSteps: 12 }),
+  subagent: Object.freeze({
+    enabled: true,
+    maxDepth: 2,
+    maxSteps: 12,
+    maxConcurrency: 4,
+    contextLimit: undefined, // inherits top-level contextLimit when unset
+    maxReportChars: 4_000,
+  }),
   llm: Object.freeze({ timeoutMs: 120_000, maxRetries: 0, stream: true }),
 });
 
@@ -28,7 +35,15 @@ const TOP_LEVEL_KEYS = new Set([
 ]);
 
 const LLM_KEYS = new Set(["url", "model", "apiKey", "apiKeyEnv", "headers", "timeoutMs", "maxRetries", "stream"]);
-const SUBAGENT_KEYS = new Set(["maxDepth", "maxSteps"]);
+const SUBAGENT_KEYS = new Set([
+  "enabled",
+  "maxDepth",
+  "maxSteps",
+  "maxConcurrency",
+  "contextLimit",
+  "instructions",
+  "maxReportChars",
+]);
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -340,12 +355,40 @@ export async function resolveConfig(raw, options = {}) {
     throw new ConfigError("Invalid configuration: subagent must be an object.");
   }
   assertKnownKeys(subagentRaw, SUBAGENT_KEYS, "subagent");
+
+  let subagentEnabled = DEFAULT_CONFIG.subagent.enabled;
+  if (subagentRaw.enabled !== undefined) {
+    if (typeof subagentRaw.enabled !== "boolean") {
+      throw new ConfigError(
+        `Invalid configuration: subagent.enabled must be a boolean. Received ${JSON.stringify(subagentRaw.enabled)}.`,
+      );
+    }
+    subagentEnabled = subagentRaw.enabled;
+  }
+  const subagentContextLimit =
+    subagentRaw.contextLimit === undefined
+      ? contextLimit
+      : optionalPositiveInteger(subagentRaw.contextLimit, "subagent.contextLimit", contextLimit);
   const subagent = {
+    enabled: subagentEnabled,
     maxDepth: optionalInteger(subagentRaw.maxDepth, "subagent.maxDepth", DEFAULT_CONFIG.subagent.maxDepth, {
       min: 0,
       max: 5,
     }),
     maxSteps: optionalPositiveInteger(subagentRaw.maxSteps, "subagent.maxSteps", DEFAULT_CONFIG.subagent.maxSteps),
+    maxConcurrency: optionalInteger(
+      subagentRaw.maxConcurrency,
+      "subagent.maxConcurrency",
+      DEFAULT_CONFIG.subagent.maxConcurrency,
+      { min: 1, max: 16 },
+    ),
+    contextLimit: subagentContextLimit,
+    maxReportChars: optionalInteger(
+      subagentRaw.maxReportChars,
+      "subagent.maxReportChars",
+      DEFAULT_CONFIG.subagent.maxReportChars,
+      { min: 100, max: 1_000_000 },
+    ),
   };
 
   const instructionFiles = await loadInstructionFiles(raw.instructions, baseDir);
@@ -357,6 +400,27 @@ export async function resolveConfig(raw, options = {}) {
       throw new ConfigError(
         `Invalid configuration: instruction files require an estimated ${instructionTokens} tokens, ` +
           `which exceeds contextLimit (${contextLimit} tokens). Increase contextLimit or reduce the instructions.`,
+      );
+    }
+  }
+
+  // Optional instruction files used only by subagents. When omitted,
+  // subagents inherit the top-level instructions.
+  const subagentInstructionFiles =
+    subagentRaw.instructions !== undefined
+      ? await loadInstructionFiles(subagentRaw.instructions, baseDir)
+      : null;
+  const subagentInstructionsText =
+    subagentInstructionFiles === null ? instructionsText : combineInstructions(subagentInstructionFiles);
+  subagent.instructions = subagentInstructionFiles;
+  subagent.instructionsText = subagentInstructionsText;
+  if (subagentInstructionsText.length > 0) {
+    const subInstructionTokens = estimateMessagesTokens([{ role: "system", content: subagentInstructionsText }]);
+    if (subInstructionTokens > subagentContextLimit) {
+      throw new ConfigError(
+        `Invalid configuration: subagent instruction files require an estimated ${subInstructionTokens} tokens, ` +
+          `which exceeds subagent.contextLimit (${subagentContextLimit} tokens). ` +
+          `Increase subagent.contextLimit or reduce the instructions.`,
       );
     }
   }
