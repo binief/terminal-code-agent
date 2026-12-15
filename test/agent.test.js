@@ -100,7 +100,7 @@ test("agent runs a full tool loop: search, read, create/edit, command, final ans
   });
   t.after(() => server.close());
 
-  const config = await makeConfig(t, server.url, {}, dir);
+  const config = await makeConfig(t, server.url, { subagent: { delegateReads: false } }, dir);
   const agent = createAgent({ config });
   const answer = await agent.run("find beta and write it to out.txt");
   assert.equal(answer, "All done: wrote out.txt");
@@ -133,7 +133,7 @@ test("agent surfaces tool errors to the model and recovers", async (t) => {
   });
   t.after(() => server.close());
 
-  const config = await makeConfig(t, server.url);
+  const config = await makeConfig(t, server.url, { subagent: { delegateReads: false } });
   const answer = await createAgent({ config }).run("read missing");
   assert.equal(answer, "recovered");
 });
@@ -189,7 +189,7 @@ test("agent trims the conversation to contextLimit before each request", async (
   });
   t.after(() => server.close());
 
-  const config = await makeConfig(t, server.url, { contextLimit: 2000 }, dir);
+  const config = await makeConfig(t, server.url, { contextLimit: 2000, subagent: { delegateReads: false } }, dir);
   const events = [];
   const agent = createAgent({ config, onEvent: (event) => events.push(event) });
   assert.equal(await agent.run("read the huge file"), "done");
@@ -242,7 +242,7 @@ test("delegation runs a subagent with its own step budget and shares the workspa
   });
   t.after(() => server.close());
 
-  const config = await makeConfig(t, server.url, { subagent: { maxDepth: 2, maxSteps: 5 } }, dir);
+  const config = await makeConfig(t, server.url, { subagent: { maxDepth: 2, maxSteps: 5, delegateReads: false } }, dir);
   const events = [];
   const agent = createAgent({ config, onEvent: (event) => events.push(event) });
   assert.equal(await agent.run("delegate reading notes"), "main done");
@@ -700,7 +700,7 @@ test("agent runs independent read/search/delegate calls in parallel and keeps re
   });
   t.after(() => server.close());
 
-  const config = await makeConfig(t, server.url, { subagent: { maxDepth: 1, maxSteps: 3 } }, dir);
+  const config = await makeConfig(t, server.url, { subagent: { maxDepth: 1, maxSteps: 3, delegateReads: false } }, dir);
   const events = [];
   const agent = createAgent({ config, onEvent: (e) => events.push(e) });
   const answer = await agent.run("read both and delegate");
@@ -754,7 +754,7 @@ test("agent serializes writes and commands between parallel read batches", async
   });
   t.after(() => server.close());
 
-  const config = await makeConfig(t, server.url, {}, dir);
+  const config = await makeConfig(t, server.url, { subagent: { delegateReads: false } }, dir);
   const events = [];
   const agent = createAgent({ config, onEvent: (e) => events.push(e) });
   assert.equal(await agent.run("edit with reads around it"), "ordered");
@@ -987,6 +987,7 @@ test("subagent context management: separate contextLimit and instructions, repor
         maxConcurrency: 2,
         maxSteps: 3,
         maxReportChars: 500,
+        delegateReads: false,
       },
     },
     { baseDir: dir },

@@ -16,5 +16,6 @@ export {
   normalizeAssistantMessage,
 } from "./llm.js";
 export { createTools, toOpenAiTools, runTool } from "./tools/index.js";
+export { DEFAULT_READ_PROMPT, createDelegatedReadFileTool, chunkLines } from "./tools/read-delegated.js";
 export { ConfigError, LlmError, ToolError, AgentError } from "./errors.js";
 export { summarizeToolCall, summarizeToolError } from "./format.js";

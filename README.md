@@ -4,7 +4,7 @@ A minimal, configurable Node.js coding agent. The core contains **no built-in ag
 
 | Tool | Purpose |
 | --- | --- |
-| `read_file` | Read a text file inside the workspace — the whole file by default, with gap-free `offset` continuation for files too large for one call. |
+| `read_file` | Read a text file inside the workspace. For the top-level agent a **reader subagent** reads the whole file and returns only the details relevant to a stated `purpose` (see [Reads through subagents](#reads-through-subagents)); subagents read directly — whole file by default, gap-free `offset` continuation for files too large for one call. |
 | `create_or_edit_file` | Create a file, overwrite it with full `content`, or apply an exact `old_text`/`new_text` edit. |
 | `search` | Search file contents (literal text or regex) and list files matching a glob. |
 | `execute_command` | Run a shell command in the workspace with a timeout. |
@@ -198,7 +198,9 @@ Configuration is a JSON object, supplied as a file (`loadConfig({ configFile })`
 | `subagent.maxConcurrency` | `integer 1–16` | no | `4` | Maximum subagents running at the same time during a `tasks` fan-out. Extra tasks wait in a queue. |
 | `subagent.contextLimit` | `integer ≥ 1` | no | inherits `contextLimit` | Context budget (tokens, same estimation as `contextLimit`) for each subagent. Subagents trim their own history to this limit, so subagent exploration does not consume the parent's context. |
 | `subagent.instructions` | `string[]` | no | inherits `instructions` | Optional instruction-file array used only by subagents (same ordering/validation rules as top-level `instructions`). Omit to have subagents use the top-level instructions. |
-| `subagent.maxReportChars` | `integer 100–1000000` | no | `4000` | Maximum characters of a subagent report returned to the parent. Longer reports are truncated with a marker, so fan-out results cannot flood the parent's context. |
+| `subagent.maxReportChars` | `integer 100–1000000` | no | `4000` | Maximum characters of a subagent report returned to the parent (including each reader-subagent report per file). Longer reports are truncated with a marker, so fan-out results cannot flood the parent's context. |
+| `subagent.delegateReads` | `boolean` | no | `true` | Route the top-level agent's `read_file` through reader subagents that return only purpose-relevant details (see [Reads through subagents](#reads-through-subagents)). `false` restores direct reads that return file content. |
+| `subagent.readPrompt` | `string` | no | built-in | Prompt sent to reader subagents ahead of the line-numbered file content. Must contain `{purpose}`; may use `{path}` and `{range}`. The default is exported as `DEFAULT_READ_PROMPT` and shown below. |
 
 `llm` accepts `apiKey` **or** `apiKeyEnv`, not both. No other keys are allowed at any level.
 
@@ -260,7 +262,8 @@ All file paths are validated to stay inside `workspace`; path traversal (`../`) 
 
 Each tool also declares `parallelSafe`: `read_file`, `search`, and `delegate_to_subagent` are `true` (read-only or isolated work); `create_or_edit_file` and `execute_command` are `false` (they mutate the workspace). This flag drives [parallel execution](#parallel-execution).
 
-- **`read_file { path, offset?, limit? }`** — reads up to 2 MiB of UTF-8 text. Rejects directories and binary files (NUL byte detected). Called with just `path` it returns the **whole file verbatim** whenever it fits in `maxToolOutputChars`; that is the normal way to inspect a file, and the tool description tells the model so. When the file is larger, the output is cut on a line boundary and ends with a marker such as `[read_file output truncated: showing lines 1-612 of 2104; call read_file with offset=613 to continue]`, so the next call picks up exactly where the previous one stopped — no gaps, no overlap. `offset`/`limit` are 1-based line numbers for such continuation (or for deliberately re-checking a region); a windowed read that is itself too long is truncated the same way, and a single over-long line is clipped with a marker naming the next offset. Requesting a window that overlaps lines the previous call already returned for the same (unchanged) file is rejected with `Overlapping read of <path>: lines a-b overlap lines c-d, which the previous read_file call already returned. Continue with offset=N, or omit offset and limit to read the whole file.` — this stops the "lines 710-809, 715-814, 720-819…" crawl pattern. The guard is per file version (mtime + size), so editing the file resets it, and a whole-file read is never rejected. `offset` past the end of the file is an error naming the file's line count.
+- **`read_file { path | paths, purpose }`** (top-level agent, default) — reads through reader subagents; see [Reads through subagents](#reads-through-subagents). The main agent never receives raw file content, only a report answering `purpose`; `paths` (1–8) reads several files for one purpose in parallel; an identical repeat read of an unchanged file is rejected as a duplicate.
+- **`read_file { path, offset?, limit? }`** (subagents, and the top-level agent with `subagent.delegateReads: false`) — reads up to 2 MiB of UTF-8 text. Rejects directories and binary files (NUL byte detected). Called with just `path` it returns the **whole file verbatim** whenever it fits in `maxToolOutputChars`; that is the normal way to inspect a file, and the tool description tells the model so. When the file is larger, the output is cut on a line boundary and ends with a marker such as `[read_file output truncated: showing lines 1-612 of 2104; call read_file with offset=613 to continue]`, so the next call picks up exactly where the previous one stopped — no gaps, no overlap. `offset`/`limit` are 1-based line numbers for such continuation (or for deliberately re-checking a region); a windowed read that is itself too long is truncated the same way, and a single over-long line is clipped with a marker naming the next offset. Requesting a window that overlaps lines the previous call already returned for the same (unchanged) file is rejected with `Overlapping read of <path>: lines a-b overlap lines c-d, which the previous read_file call already returned. Continue with offset=N, or omit offset and limit to read the whole file.` — this stops the "lines 710-809, 715-814, 720-819…" crawl pattern. The guard is per file version (mtime + size), so editing the file resets it, and a whole-file read is never rejected. `offset` past the end of the file is an error naming the file's line count.
 - **`create_or_edit_file { path, content? , old_text?, new_text?, replace_all? }`** — either write full `content` (creating parent directories, overwriting existing files) or replace `old_text` with `new_text` in an existing file. An edit requires `old_text` to match exactly once unless `replace_all` is `true`; zero matches is an error.
 - **`search { pattern?, path?, glob?, regex?, caseSensitive?, maxResults? }`** — searches files under `path` (default workspace root), skipping `.git`, `node_modules`, `.hg`, `.svn`, binary files, and files over 1 MiB. Literal text by default; set `regex: true` for a JavaScript regular expression. Without `pattern`, lists files matching `glob` (supports `*`, `**`, `?`). Returns `file:line: text` matches, capped at `maxResults` (default 50, max 200).
 - **`execute_command { command, timeoutMs? }`** — runs a shell command with `cwd` set to `workspace` and stdin closed. Returns `exit_code`, plus `stdout`/`stderr` sections and a `timed_out` flag. On timeout the process group is killed. Captured output is capped at `maxToolOutputChars`. The tool does not throw on non-zero exit codes; the code is reported in the result.
@@ -298,6 +301,33 @@ Other speedups in the core:
 
 Set `parallelToolCalls: false` (or `createAgent({ config })` with that key) to disable batching and run every call sequentially in the model's order.
 
+## Reads through subagents
+
+By default the **top-level agent never reads file content into its own context**. Its `read_file` tool takes a `purpose` — a question, the symbols or sections to extract, or "the exact text of X verbatim" — and runs a *reader subagent*: a single tool-less LLM call that receives the whole file with line numbers and returns only what is relevant to that purpose. The main agent sees the report (capped at `subagent.maxReportChars`), not the file, so a 3,000-line module costs it a few hundred tokens instead of tens of thousands.
+
+How it behaves:
+
+- **Whole files, however large.** The file is read from disk once. If it does not fit a reader's context (`subagent.contextLimit` minus the instructions, prompt, and a reply reserve), it is split into **contiguous, non-overlapping line chunks**, each read by its own reader subagent in parallel (through the `subagent.maxConcurrency` limiter), and the per-chunk reports are joined under `### lines a-b` headings. No part of the file is read twice and nothing is skipped.
+- **No duplicate reads.** File content is cached per file version (mtime + size) so several purposes share one disk read. A repeat `read_file` of an **unchanged** file with the **same purpose** — including two identical calls in one parallel batch — is rejected with `Duplicate read of <path>: the file is unchanged and was already read for this exact purpose; reuse that earlier result. Ask with a different purpose if you need other details from the file.` Editing the file resets both caches.
+- **Several files at once.** `paths: [...]` reads up to 8 files for the same purpose in parallel; the result has one `## <path> (N lines)` section per file, and a missing/binary file fails only its own section.
+- **Edits still work.** The tool description and the shipped instructions tell the model to ask for the exact current text verbatim when it intends to edit, so `create_or_edit_file`'s `old_text` matches. The reader prompt instructs the subagent to quote code verbatim (without the line-number prefix) in that case and to cite line numbers otherwise.
+- **Subagents read directly.** Reader subagents and task subagents (depth ≥ 1) use the direct `read_file` (whole file, gap-free continuation, overlap guard): they *are* the readers, and their context is discarded when they finish. The CLI shows reader subagents like any other — `▶ sub-3 started (1 running): read src/db.py: what does connect() return?` — and `/tools` reports whether reads are delegated.
+- **Switching it off.** `subagent.delegateReads: false` (or `subagent.enabled: false`, or `subagent.maxDepth: 0`) gives the top-level agent the direct reader. The events are the normal subagent lifecycle (`subagent_queued`/`subagent_start`/`subagent_end`) with `kind: "read"`, plus `llm_request`/`llm_response` tagged with the reader's `subagentId`.
+
+The reader prompt is the only text the agent adds on its own; it is configurable via `subagent.readPrompt` (placeholders `{path}`, `{range}`, `{purpose}`; the line-numbered content is appended after it). The default is:
+
+```text
+You are reading the file {path}{range} on behalf of another agent that will not see the file itself. Report only what is relevant to this request and nothing else:
+
+{purpose}
+
+Rules: be specific and concise. Cite line numbers (each line below starts with its line number followed by a colon; that prefix is not part of the file). Quote code verbatim, without the line-number prefix, whenever the request asks for exact text or the other agent will need it to make an edit. Do not describe unrelated parts of the file. If nothing in this content is relevant, reply exactly: No relevant content.
+
+File content:
+```
+
+Reader subagents use `subagent.instructionsText` (your subagent instruction files, or the main ones) as their system message, `subagent.contextLimit` as their budget, and the same `llm` settings (non-streaming).
+
 ## Making the model delegate
 
 Whether subagents get used at all is a **model decision**: `delegate_to_subagent` is offered on every request (check with `/tools`, the chat banner, or `--verbose`, whose `[llm] request (…, tools: …)` line lists the tools sent), but the model has to choose to call it. Small local models — e.g. `qwen2.5-coder:7b` — very rarely delegate on their own, even with a good tool description, and the OpenAI-compatible `tool_choice` field that could force it is **not supported by Ollama**, so the agent cannot force delegation at the API level. Three things help, in increasing order of certainty:
@@ -329,7 +359,7 @@ Configuration problems throw `ConfigError` (CLI exit code 2) with a specific mes
 - missing instruction file, instruction path is a directory, permission denied;
 - `llm.apiKeyEnv` referencing an unset/empty variable; both `apiKey` and `apiKeyEnv` set;
 - `llm.stream` not a boolean; `parallelToolCalls` not a boolean;
-- `subagent.enabled` not a boolean; `subagent.maxConcurrency` out of range; `subagent.contextLimit` / `subagent.maxReportChars` invalid; subagent instruction files missing or larger than `subagent.contextLimit`;
+- `subagent.enabled` / `subagent.delegateReads` not a boolean; `subagent.readPrompt` empty or missing `{purpose}`; `subagent.maxConcurrency` out of range; `subagent.contextLimit` / `subagent.maxReportChars` invalid; subagent instruction files missing or larger than `subagent.contextLimit`;
 - `workspace` not existing or not a directory;
 - instructions larger than `contextLimit`.
 
@@ -341,7 +371,7 @@ Runtime errors use `LlmError` (network failure, timeout, non-2xx response, inval
 npm test
 ```
 
-The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, `/continue` after an interruption, error recovery, `--once`/`--chat`), whole-file reads, gap-free `read_file` continuation and overlap rejection, resumable runs, plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, explicit delegation via `run(msg, { delegate })`, `/delegate`, `--delegate`, `/tools`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures, subagent lifecycle events with ids/queueing/timings, CLI subagent status lines).
+The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, `/continue` after an interruption, error recovery, `--once`/`--chat`), whole-file reads, gap-free `read_file` continuation and overlap rejection, delegated reads (reader subagents, chunking, duplicate rejection, `paths`, `readPrompt`), resumable runs, plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, explicit delegation via `run(msg, { delegate })`, `/delegate`, `--delegate`, `/tools`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures, subagent lifecycle events with ids/queueing/timings, CLI subagent status lines).
 
 ## Project layout
 
@@ -352,7 +382,7 @@ src/config.js                config loading, validation, instruction loading
 src/context.js               token estimation and context-budget trimming
 src/llm.js                   OpenAI-compatible HTTP client
 src/agent.js                 agent loop and subagent delegation
-src/tools/                   the five tools (file, search, shell, subagent)
+src/tools/                   the five tools (file, read-delegated, search, shell, subagent)
 config.json                  example configuration
 instructions/                example instruction files
 test/                        node:test suite

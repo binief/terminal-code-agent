@@ -364,7 +364,7 @@ test("CLI status lines summarize tool calls and flag failed tools (non-verbose)"
   t.after(() => server.close());
   await fs.writeFile(
     path.join(dir, "config.json"),
-    JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }),
+    JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { delegateReads: false } }),
     "utf8",
   );
 
@@ -509,7 +509,7 @@ test("CLI /delegate, --delegate and /tools make subagent use explicit and visibl
   const input = ["/tools", "/delegate", "/delegate SUB one | SUB two", "/delegate SUB three", "/exit"].join("\n") + "\n";
   const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input });
   assert.equal(result.code, 0, result.stderr);
-  assert.match(result.stderr, /Tools: read_file, create_or_edit_file, search, execute_command, delegate_to_subagent — subagents enabled \(maxDepth 2, maxConcurrency 4, maxSteps 3\)\./);
+  assert.match(result.stderr, /Tools: read_file, create_or_edit_file, search, execute_command, delegate_to_subagent — subagents enabled \(maxDepth 2, maxConcurrency 4, maxSteps 3\); file reads go through reader subagents\./);
   assert.match(result.stderr, /Usage: \/delegate <task>/);
   assert.match(result.stderr, /· delegate_to_subagent: 2 tasks in parallel|· delegate_to_subagent: .*SUB one/);
   assert.match(result.stderr, /▶ sub-1 \(1\/2\) started .*: SUB one/);
@@ -539,6 +539,34 @@ test("CLI /delegate, --delegate and /tools make subagent use explicit and visibl
   assert.equal(disabled.code, 0, disabled.stderr);
   assert.match(disabled.stderr, /Tools: read_file, create_or_edit_file, search, execute_command — subagents disabled/);
   assert.match(disabled.stderr, /Cannot delegate: subagents are disabled/);
+});
+
+test("CLI shows delegated reads as reader subagents with the stated purpose", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "svc.py"), "def handle(req):\n    return 200\n", "utf8");
+  const server = await startMockLlm((body) => {
+    if (!body.tools || body.tools.length === 0) return textResponse("handle(req) at line 1 returns 200 (line 2).");
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    if (toolMessages.length === 0) {
+      return toolCallsResponse([
+        { id: "r1", name: "read_file", arguments: { path: "svc.py", purpose: "what does handle return?" } },
+        { id: "r2", name: "read_file", arguments: { path: "svc.py", purpose: "what does handle return?" } },
+      ]);
+    }
+    return textResponse(`final: ${toolMessages[0].content} / ${toolMessages[1].content}`);
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }), "utf8");
+
+  const result = await runCli(["inspect"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /· read_file: svc\.py — what does handle return\?/);
+  assert.match(result.stderr, /▶ sub-1 started \(1 running\): read svc\.py: what does handle return\?/);
+  assert.match(result.stderr, /✓ sub-1 finished in .*: read svc\.py: what does handle return\?/);
+  // The second, identical read was rejected without a second reader subagent.
+  assert.match(result.stderr, /✗ Duplicate read of svc\.py: the file is unchanged/);
+  assert.ok(!result.stderr.includes("sub-2"));
+  assert.match(result.stdout, /final: handle\(req\) at line 1 returns 200 \(line 2\)\. \/ Error: Duplicate read/);
 });
 
 test("CLI --verbose includes subagent ids in bracketed events", async (t) => {

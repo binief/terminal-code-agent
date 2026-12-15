@@ -3,6 +3,7 @@ import { createReadFileTool, createCreateOrEditFileTool } from "./file-tools.js"
 import { createSearchTool } from "./search.js";
 import { createExecuteCommandTool } from "./shell.js";
 import { createDelegateTool } from "./subagent.js";
+import { createDelegatedReadFileTool } from "./read-delegated.js";
 
 export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./paths.js";
 
@@ -14,6 +15,15 @@ export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./pat
  * `delegate_to_subagent` is only registered when `config.subagent.enabled` is
  * not `false`; with subagents disabled the agent exposes the four remaining
  * tools and the model never sees a delegation tool.
+ *
+ * `read_file` comes in two flavours. When subagents are enabled,
+ * `subagent.delegateReads` is not `false`, `subagent.maxDepth` allows at
+ * least one level and a `readWithSubagent` callback is given, the top-level
+ * agent (depth 0) gets the *delegated* reader: a reader subagent reads the
+ * whole file and returns only the details relevant to the stated `purpose`.
+ * Subagents themselves (depth >= 1) always read directly — they are the
+ * readers, and their context is discarded when they finish — as does the
+ * top-level agent when delegated reads are switched off.
  *
  * Each tool carries a `parallelSafe` flag used by the agent to schedule
  * independent calls from the same assistant turn concurrently:
@@ -27,16 +37,24 @@ export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./pat
  *   depth?: number,
  *   runSubagent: (task: string, depth: number) => Promise<string>,
  *   runSubagents?: (tasks: string[], depth: number) => Promise<Array<object>>,
+ *   readWithSubagent?: (spec: object) => Promise<string>,
  * }} options
  */
-export function createTools({ config, depth = 0, runSubagent, runSubagents }) {
+export function createTools({ config, depth = 0, runSubagent, runSubagents, readWithSubagent }) {
+  const subagentsEnabled = config.subagent?.enabled !== false;
+  const delegateReads =
+    subagentsEnabled &&
+    config.subagent?.delegateReads !== false &&
+    depth === 0 &&
+    (config.subagent?.maxDepth ?? 0) >= 1 &&
+    typeof readWithSubagent === "function";
   const tools = [
-    createReadFileTool({ config }),
+    delegateReads ? createDelegatedReadFileTool({ config, readWithSubagent }) : createReadFileTool({ config }),
     createCreateOrEditFileTool({ config }),
     createSearchTool({ config }),
     createExecuteCommandTool({ config }),
   ];
-  if (config.subagent?.enabled !== false) {
+  if (subagentsEnabled) {
     tools.push(createDelegateTool({ config, depth, runSubagent, runSubagents }));
   }
   return tools;
