@@ -1,0 +1,435 @@
+import { promises as fs } from "node:fs";
+import path from "node:path";
+
+import { ConfigError } from "./errors.js";
+import { estimateMessagesTokens } from "./context.js";
+
+export const DEFAULT_CONFIG = Object.freeze({
+  contextLimit: 128_000,
+  workspace: ".",
+  maxSteps: 24,
+  commandTimeoutMs: 30_000,
+  maxToolOutputChars: 24_000,
+  subagent: Object.freeze({ maxDepth: 2, maxSteps: 12 }),
+  llm: Object.freeze({ timeoutMs: 120_000, maxRetries: 0 }),
+});
+
+const TOP_LEVEL_KEYS = new Set([
+  "instructions",
+  "llm",
+  "contextLimit",
+  "workspace",
+  "maxSteps",
+  "commandTimeoutMs",
+  "maxToolOutputChars",
+  "subagent",
+]);
+
+const LLM_KEYS = new Set(["url", "model", "apiKey", "apiKeyEnv", "headers", "timeoutMs", "maxRetries"]);
+const SUBAGENT_KEYS = new Set(["maxDepth", "maxSteps"]);
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function assertKnownKeys(value, allowed, label) {
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) {
+      throw new ConfigError(
+        `Invalid configuration: unknown key "${label ? `${label}.${key}` : key}". ` +
+          `Allowed keys: ${[...allowed].join(", ")}.`,
+      );
+    }
+  }
+}
+
+function requireNonEmptyString(value, label) {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new ConfigError(`Invalid configuration: ${label} must be a non-empty string.`);
+  }
+  return value;
+}
+
+function optionalPositiveInteger(value, label, fallback) {
+  if (value === undefined) return fallback;
+  if (!Number.isInteger(value) || value < 1) {
+    throw new ConfigError(`Invalid configuration: ${label} must be a positive integer. Received ${JSON.stringify(value)}.`);
+  }
+  return value;
+}
+
+function optionalInteger(value, label, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (value === undefined) return fallback;
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new ConfigError(
+      `Invalid configuration: ${label} must be an integer between ${min} and ${max}. Received ${JSON.stringify(value)}.`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Validate and normalize the LLM section.
+ * @param {unknown} rawLlm
+ * @param {NodeJS.ProcessEnv} env
+ * @param {string} sourceLabel
+ */
+function normalizeLlm(rawLlm, env, sourceLabel) {
+  if (rawLlm === undefined) {
+    throw new ConfigError(`Missing required configuration: llm.url${sourceLabel} is required.`);
+  }
+  if (!isPlainObject(rawLlm)) {
+    throw new ConfigError(`Invalid configuration: llm must be an object with at least a "url" property.`);
+  }
+  assertKnownKeys(rawLlm, LLM_KEYS, "llm");
+
+  if (rawLlm.url === undefined) {
+    throw new ConfigError(`Missing required configuration: llm.url is required${sourceLabel}.`);
+  }
+  if (typeof rawLlm.url !== "string" || rawLlm.url.trim().length === 0) {
+    throw new ConfigError(`Invalid configuration: llm.url must be a non-empty string.`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawLlm.url);
+  } catch {
+    throw new ConfigError(
+      `Invalid configuration: llm.url ${JSON.stringify(rawLlm.url)} is not a valid URL. ` +
+        `Use an absolute http:// or https:// URL, e.g. "https://api.openai.com/v1/chat/completions".`,
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ConfigError(
+      `Invalid configuration: llm.url must use http:// or https://. Received protocol "${parsed.protocol}".`,
+    );
+  }
+
+  let model;
+  if (rawLlm.model !== undefined) {
+    model = requireNonEmptyString(rawLlm.model, "llm.model");
+  }
+
+  if (rawLlm.apiKey !== undefined && rawLlm.apiKeyEnv !== undefined) {
+    throw new ConfigError(`Invalid configuration: specify either llm.apiKey or llm.apiKeyEnv, not both.`);
+  }
+  let apiKey;
+  if (rawLlm.apiKey !== undefined) {
+    if (typeof rawLlm.apiKey !== "string") {
+      throw new ConfigError("Invalid configuration: llm.apiKey must be a string.");
+    }
+    apiKey = rawLlm.apiKey;
+  } else if (rawLlm.apiKeyEnv !== undefined) {
+    requireNonEmptyString(rawLlm.apiKeyEnv, "llm.apiKeyEnv");
+    const value = env[rawLlm.apiKeyEnv];
+    if (typeof value !== "string" || value.length === 0) {
+      throw new ConfigError(
+        `Invalid configuration: llm.apiKeyEnv refers to environment variable ${JSON.stringify(rawLlm.apiKeyEnv)}, ` +
+          `but it is not set or is empty.`,
+      );
+    }
+    apiKey = value;
+  }
+  if (apiKey === "") {
+    throw new ConfigError("Invalid configuration: llm.apiKey must not be an empty string.");
+  }
+
+  let headers = {};
+  if (rawLlm.headers !== undefined) {
+    if (!isPlainObject(rawLlm.headers)) {
+      throw new ConfigError("Invalid configuration: llm.headers must be an object mapping header names to string values.");
+    }
+    for (const [key, value] of Object.entries(rawLlm.headers)) {
+      if (typeof value !== "string") {
+        throw new ConfigError(`Invalid configuration: llm.headers.${key} must be a string.`);
+      }
+    }
+    headers = { ...rawLlm.headers };
+  }
+
+  const timeoutMs = optionalInteger(rawLlm.timeoutMs, "llm.timeoutMs", DEFAULT_CONFIG.llm.timeoutMs, { min: 1 });
+  const maxRetries = optionalInteger(rawLlm.maxRetries, "llm.maxRetries", DEFAULT_CONFIG.llm.maxRetries, {
+    min: 0,
+    max: 10,
+  });
+
+  return {
+    url: rawLlm.url,
+    model,
+    apiKey,
+    headers,
+    timeoutMs,
+    maxRetries,
+  };
+}
+
+async function loadInstructionFiles(rawInstructions, baseDir) {
+  if (rawInstructions === undefined) return [];
+  if (!Array.isArray(rawInstructions)) {
+    throw new ConfigError(
+      `Invalid configuration: instructions must be an array of file paths, e.g. ["instructions/base.md"].`,
+    );
+  }
+
+  // Validate every entry's type before touching the file system, so a bad
+  // entry later in the array is reported even if earlier files are missing.
+  for (let i = 0; i < rawInstructions.length; i++) {
+    const entry = rawInstructions[i];
+    if (typeof entry !== "string" || entry.trim().length === 0) {
+      throw new ConfigError(`Invalid configuration: instructions[${i}] must be a non-empty string file path.`);
+    }
+  }
+
+  const loaded = [];
+  for (let i = 0; i < rawInstructions.length; i++) {
+    const entry = rawInstructions[i];
+    const label = `instructions[${i}]`;
+    const resolvedPath = path.resolve(baseDir, entry);
+
+    let stats;
+    try {
+      stats = await fs.stat(resolvedPath);
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        throw new ConfigError(
+          `Instruction file not found: ${resolvedPath} (from ${label} = ${JSON.stringify(entry)}). ` +
+            `Relative paths are resolved against ${baseDir}.`,
+          { cause: error },
+        );
+      }
+      if (error?.code === "EACCES") {
+        throw new ConfigError(`Instruction file is not accessible: ${resolvedPath} (permission denied).`, {
+          cause: error,
+        });
+      }
+      throw new ConfigError(`Instruction file could not be accessed: ${resolvedPath} (${error?.message ?? error}).`, {
+        cause: error,
+      });
+    }
+
+    if (stats.isDirectory()) {
+      throw new ConfigError(`Instruction path is a directory, not a file: ${resolvedPath} (from ${label}).`);
+    }
+    if (!stats.isFile()) {
+      throw new ConfigError(`Instruction path is not a regular file: ${resolvedPath} (from ${label}).`);
+    }
+
+    let content;
+    try {
+      content = await fs.readFile(resolvedPath, "utf8");
+    } catch (error) {
+      throw new ConfigError(
+        `Instruction file could not be read: ${resolvedPath} (${error?.code ?? error?.message ?? error}).`,
+        { cause: error },
+      );
+    }
+
+    loaded.push({ path: entry, resolvedPath, content });
+  }
+
+  return loaded;
+}
+
+/**
+ * Build the instructions text from the loaded files, preserving array order.
+ * Files are concatenated with one blank line between them; no built-in text
+ * is ever added.
+ *
+ * @param {Array<{content: string}>} instructionFiles
+ * @returns {string}
+ */
+export function combineInstructions(instructionFiles) {
+  const parts = instructionFiles.map((file) => file.content).filter((content) => content.length > 0);
+  return parts.join("\n\n");
+}
+
+/**
+ * Validate a raw configuration object and resolve it against `baseDir`.
+ *
+ * `cwd` is an explicit workspace override (e.g. from the CLI `--workspace`
+ * flag). It takes precedence over `raw.workspace` and is resolved against
+ * `cwdBaseDir` (defaulting to `baseDir`, or `process.cwd()`).
+ *
+ * @param {unknown} raw
+ * @param {{
+ *   baseDir?: string,
+ *   env?: NodeJS.ProcessEnv,
+ *   source?: { type: string, path?: string },
+ *   cwd?: string,
+ *   cwdBaseDir?: string,
+ * }} [options]
+ */
+export async function resolveConfig(raw, options = {}) {
+  if (!isPlainObject(raw)) {
+    throw new ConfigError("Invalid configuration: expected a JSON object at the top level.");
+  }
+  assertKnownKeys(raw, TOP_LEVEL_KEYS, "");
+
+  const baseDir = path.resolve(options.baseDir ?? process.cwd());
+  const env = options.env ?? process.env;
+  const source = options.source ?? { type: "object" };
+  const sourceLabel = source.type === "file" && source.path ? ` (in ${source.path})` : "";
+  const cwdBaseDir = options.cwdBaseDir ?? options.baseDir ?? process.cwd();
+
+  const llm = normalizeLlm(raw.llm, env, sourceLabel);
+  const contextLimit = optionalPositiveInteger(raw.contextLimit, "contextLimit", DEFAULT_CONFIG.contextLimit);
+
+  let workspace;
+  if (options.cwd !== undefined) {
+    requireNonEmptyString(options.cwd, "workspace (override)");
+    // An explicit CLI/programmatic workspace override is resolved against the
+    // caller's working directory, not the configuration file's directory.
+    workspace = path.resolve(cwdBaseDir, options.cwd);
+  } else {
+    if (raw.workspace !== undefined) {
+      requireNonEmptyString(raw.workspace, "workspace");
+    }
+    workspace = path.resolve(baseDir, raw.workspace ?? DEFAULT_CONFIG.workspace);
+  }
+  let workspaceStats;
+  try {
+    workspaceStats = await fs.stat(workspace);
+  } catch (error) {
+    throw new ConfigError(`Invalid configuration: workspace directory does not exist: ${workspace}`, { cause: error });
+  }
+  if (!workspaceStats.isDirectory()) {
+    throw new ConfigError(`Invalid configuration: workspace path is not a directory: ${workspace}`);
+  }
+
+  const maxSteps = optionalPositiveInteger(raw.maxSteps, "maxSteps", DEFAULT_CONFIG.maxSteps);
+  const commandTimeoutMs = optionalPositiveInteger(
+    raw.commandTimeoutMs,
+    "commandTimeoutMs",
+    DEFAULT_CONFIG.commandTimeoutMs,
+  );
+  const maxToolOutputChars = optionalInteger(
+    raw.maxToolOutputChars,
+    "maxToolOutputChars",
+    DEFAULT_CONFIG.maxToolOutputChars,
+    { min: 100, max: 10_000_000 },
+  );
+
+  let subagentRaw = raw.subagent ?? {};
+  if (!isPlainObject(subagentRaw)) {
+    throw new ConfigError("Invalid configuration: subagent must be an object.");
+  }
+  assertKnownKeys(subagentRaw, SUBAGENT_KEYS, "subagent");
+  const subagent = {
+    maxDepth: optionalInteger(subagentRaw.maxDepth, "subagent.maxDepth", DEFAULT_CONFIG.subagent.maxDepth, {
+      min: 0,
+      max: 5,
+    }),
+    maxSteps: optionalPositiveInteger(subagentRaw.maxSteps, "subagent.maxSteps", DEFAULT_CONFIG.subagent.maxSteps),
+  };
+
+  const instructionFiles = await loadInstructionFiles(raw.instructions, baseDir);
+  const instructionsText = combineInstructions(instructionFiles);
+
+  if (instructionsText.length > 0) {
+    const instructionTokens = estimateMessagesTokens([{ role: "system", content: instructionsText }]);
+    if (instructionTokens > contextLimit) {
+      throw new ConfigError(
+        `Invalid configuration: instruction files require an estimated ${instructionTokens} tokens, ` +
+          `which exceeds contextLimit (${contextLimit} tokens). Increase contextLimit or reduce the instructions.`,
+      );
+    }
+  }
+
+  return {
+    instructions: instructionFiles,
+    instructionsText,
+    llm,
+    contextLimit,
+    workspace,
+    maxSteps,
+    commandTimeoutMs,
+    maxToolOutputChars,
+    subagent,
+    source,
+  };
+}
+
+/**
+ * Load configuration from a JSON file or from a programmatic object.
+ *
+ * Provide exactly one of `configFile` or `config`.
+ *
+ * - `configFile`: path to a JSON config file. Relative paths resolve against
+ *   `baseDir` (default `process.cwd()`).
+ * - `config`: a plain object with the same shape as the JSON file.
+ * - `baseDir`: base directory for the config file, relative instruction
+ *   paths, and a relative `workspace`. Defaults to `process.cwd()`.
+ * - `cwd` / `cwdBaseDir`: explicit workspace override (see `resolveConfig`).
+ * - `env`: environment used to resolve `llm.apiKeyEnv` (default `process.env`).
+ *
+ * @param {{
+ *   configFile?: string,
+ *   config?: object,
+ *   baseDir?: string,
+ *   env?: NodeJS.ProcessEnv,
+ *   cwd?: string,
+ *   cwdBaseDir?: string,
+ * }} [options]
+ * @returns {Promise<ReturnType<typeof resolveConfig>>}
+ */
+export async function loadConfig(options = {}) {
+  const { configFile, config, env = process.env, cwd, cwdBaseDir } = options;
+  if (configFile !== undefined && config !== undefined) {
+    throw new ConfigError("Invalid options: provide either configFile or config, not both.");
+  }
+  if (configFile === undefined && config === undefined) {
+    throw new ConfigError("Missing configuration: provide a configFile path or a config object.");
+  }
+
+  if (configFile !== undefined) {
+    if (typeof configFile !== "string" || configFile.trim().length === 0) {
+      throw new ConfigError("Invalid options: configFile must be a non-empty string path.");
+    }
+    const resolvedConfigFile = path.resolve(options.baseDir ?? process.cwd(), configFile);
+    let text;
+    try {
+      text = await fs.readFile(resolvedConfigFile, "utf8");
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        throw new ConfigError(`Configuration file not found: ${resolvedConfigFile}`, { cause: error });
+      }
+      if (error?.code === "EISDIR") {
+        throw new ConfigError(`Configuration path is a directory, not a file: ${resolvedConfigFile}`, {
+          cause: error,
+        });
+      }
+      if (error?.code === "EACCES") {
+        throw new ConfigError(`Configuration file is not readable (permission denied): ${resolvedConfigFile}`, {
+          cause: error,
+        });
+      }
+      throw new ConfigError(`Configuration file could not be read: ${resolvedConfigFile} (${error?.message ?? error}).`, {
+        cause: error,
+      });
+    }
+
+    let raw;
+    try {
+      raw = JSON.parse(text);
+    } catch (error) {
+      throw new ConfigError(`Invalid JSON in configuration file ${resolvedConfigFile}: ${error.message}`, {
+        cause: error,
+      });
+    }
+
+    return resolveConfig(raw, {
+      baseDir: path.dirname(resolvedConfigFile),
+      env,
+      cwd,
+      cwdBaseDir,
+      source: { type: "file", path: resolvedConfigFile },
+    });
+  }
+
+  return resolveConfig(config, {
+    baseDir: options.baseDir ?? process.cwd(),
+    env,
+    cwd,
+    cwdBaseDir,
+    source: { type: "object" },
+  });
+}

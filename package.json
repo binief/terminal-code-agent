@@ -1,0 +1,25 @@
+{
+  "name": "terminal-code-agent",
+  "version": "1.0.0",
+  "description": "A minimal, configurable Node.js coding agent with file, search, shell, and subagent tools.",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./config": "./src/config.js",
+    "./context": "./src/context.js",
+    "./llm": "./src/llm.js",
+    "./agent": "./src/agent.js"
+  },
+  "bin": {
+    "terminal-code-agent": "./bin/terminal-code-agent.js"
+  },
+  "scripts": {
+    "start": "node ./bin/terminal-code-agent.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}

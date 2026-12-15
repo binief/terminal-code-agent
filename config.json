@@ -1,0 +1,21 @@
+{
+  "instructions": [
+    "instructions/base.md",
+    "instructions/project.md"
+  ],
+  "llm": {
+    "url": "http://localhost:11434/v1/chat/completions",
+    "model": "qwen2.5-coder:7b",
+    "timeoutMs": 120000,
+    "maxRetries": 0
+  },
+  "contextLimit": 128000,
+  "workspace": ".",
+  "maxSteps": 24,
+  "commandTimeoutMs": 30000,
+  "maxToolOutputChars": 24000,
+  "subagent": {
+    "maxDepth": 2,
+    "maxSteps": 12
+  }
+}
