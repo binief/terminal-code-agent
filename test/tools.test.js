@@ -67,17 +67,109 @@ test("read_file reads text, supports offset/limit, and rejects bad paths", async
   await assert.rejects(() => read.execute({ path: "hello.txt", limit: -2 }), /positive integer/);
 });
 
-test("read_file respects maxToolOutputChars", async (t) => {
+test("read_file returns whole files and truncates on line boundaries with a continue offset", async (t) => {
   const workspace = await makeWorkspace(t);
-  await fs.writeFile(path.join(workspace, "large.txt"), "a".repeat(500), "utf8");
+  const big = Array.from({ length: 50 }, (_, i) => `line ${String(i + 1).padStart(2, "0")} ${"x".repeat(8)}`).join("\n") + "\n";
+  await fs.writeFile(path.join(workspace, "big.txt"), big, "utf8");
+  await fs.writeFile(path.join(workspace, "oneline.txt"), "a".repeat(500), "utf8");
   const tools = createTools({
-    config: makeConfig(workspace, { maxToolOutputChars: 100 }),
+    config: makeConfig(workspace, { maxToolOutputChars: 200 }),
     runSubagent: async () => "",
   });
-  const output = await toolByName(tools, "read_file").execute({ path: "large.txt" });
-  assert.ok(output.length > 100);
-  assert.ok(output.startsWith("a".repeat(100)));
-  assert.match(output, /output truncated: 500 characters total/);
+  const read = toolByName(tools, "read_file");
+
+  // A whole-file read fits or is truncated at a line boundary with the exact next offset.
+  const first = await read.execute({ path: "big.txt" });
+  const firstLines = first.split("\n");
+  const markerIndex = firstLines.findIndex((line) => line.startsWith("[read_file output truncated"));
+  assert.ok(markerIndex > 0, "truncated output must end with a marker");
+  const shown = firstLines.slice(0, markerIndex - 1);
+  assert.ok(first.length <= 200, `output should fit the budget, got ${first.length}`);
+  assert.equal(firstLines[markerIndex - 1], "");
+  assert.equal(shown[0], "line 01 xxxxxxxx");
+  const nextOffset = Number(first.match(/offset=(\d+) to continue/)[1]);
+  assert.equal(nextOffset, shown.length + 1);
+
+  // Continuing from each reported offset covers the whole file with no gap and no overlap.
+  let collected = shown.slice();
+  let offset = nextOffset;
+  let last;
+  for (let i = 0; i < 20; i++) {
+    const chunk = await read.execute({ path: "big.txt", offset });
+    assert.ok(chunk.length <= 200);
+    const lines = chunk.split("\n");
+    const markerAt = lines.findIndex((line) => line.startsWith("[read_file output truncated"));
+    if (markerAt === -1) {
+      // Final chunk fits without truncation.
+      collected = collected.concat(lines.filter((line) => line.length > 0));
+      last = "end of file";
+      break;
+    }
+    assert.ok(markerAt > 1, `expected a continuation marker, got: ${chunk}`);
+    collected = collected.concat(lines.slice(0, markerAt - 1));
+    assert.match(lines[markerAt], new RegExp(`showing lines ${offset}-${offset + markerAt - 2} of 50`));
+    last = lines[markerAt];
+    if (last.includes("end of file")) break;
+    offset = Number(last.match(/offset=(\d+) to continue/)[1]);
+    assert.equal(offset, Number(lines[markerAt].match(/showing lines \d+-(\d+)/)[1]) + 1);
+  }
+  assert.match(last, /end of file/);
+  assert.equal(collected.join("\n") + "\n", big);
+
+  // A single line longer than the budget is clipped and says how to continue.
+  const clipped = await read.execute({ path: "oneline.txt" });
+  assert.match(clipped, /line 1 of 1 is 500 chars and was clipped/);
+  assert.ok(clipped.startsWith("a".repeat(50)));
+
+  // Offset past the end of the file is a clear error.
+  await assert.rejects(() => read.execute({ path: "big.txt", offset: 200 }), /past the end of file: big.txt has 50 lines/);
+
+  // A windowed read that fits returns exactly those lines.
+  assert.equal(await read.execute({ path: "big.txt", offset: 3, limit: 2 }), "line 03 xxxxxxxx\nline 04 xxxxxxxx");
+  // A windowed read that does not fit truncates with a marker pointing at the next line.
+  const windowed = await read.execute({ path: "big.txt", offset: 10, limit: 40 });
+  const windowMarker = windowed.match(/showing lines 10-(\d+) of 50; call read_file with offset=(\d+) to continue/);
+  assert.ok(windowMarker, `expected a continuation marker, got: ${windowed}`);
+  assert.equal(Number(windowMarker[2]), Number(windowMarker[1]) + 1);
+  assert.ok(windowed.length <= 200);
+});
+
+test("read_file rejects overlapping windowed reads and reports the exact continue offset", async (t) => {
+  const workspace = await makeWorkspace(t);
+  const big = Array.from({ length: 60 }, (_, i) => `row ${String(i + 1).padStart(2, "0")} ${"y".repeat(10)}`).join("\n") + "\n";
+  await fs.writeFile(path.join(workspace, "big.txt"), big, "utf8");
+  const tools = createTools({
+    config: makeConfig(workspace, { maxToolOutputChars: 260 }),
+    runSubagent: async () => "",
+  });
+  const read = toolByName(tools, "read_file");
+
+  // Read a small window, then an overlapping window that starts inside it.
+  const firstWindow = await read.execute({ path: "big.txt", offset: 10, limit: 5 });
+  assert.match(firstWindow, /^row 10 /);
+  await assert.rejects(
+    () => read.execute({ path: "big.txt", offset: 12, limit: 5 }),
+    /Overlapping read of big\.txt: lines 12-16 overlap lines 10-14.*Continue with offset=15/,
+  );
+  // The exact suggested offset works.
+  const nextWindow = await read.execute({ path: "big.txt", offset: 15, limit: 5 });
+  assert.match(nextWindow, /^row 15 /);
+
+  // A truncated whole-file read leaves the exact offset to continue from;
+  // guessing a nearby overlapping window is rejected with that offset.
+  const head = await read.execute({ path: "big.txt" });
+  const offset = Number(head.match(/offset=(\d+) to continue/)[1]);
+  await assert.rejects(
+    () => read.execute({ path: "big.txt", offset: offset - 2 }),
+    new RegExp(`Overlapping read of big\\.txt.*Continue with offset=${offset}`),
+  );
+  const rest = await read.execute({ path: "big.txt", offset });
+  assert.match(rest, new RegExp(`^row ${String(offset).padStart(2, "0")} `));
+
+  // Editing the file resets the overlap tracking.
+  await fs.appendFile(path.join(workspace, "big.txt"), "appended\n", "utf8");
+  const edited = await read.execute({ path: "big.txt", offset: 1, limit: 3 });
+  assert.match(edited, /^row 01 /);
 });
 
 test("create_or_edit_file creates, overwrites, and edits files", async (t) => {

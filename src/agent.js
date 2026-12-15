@@ -139,6 +139,9 @@ export class Agent {
     // Sequence shared by an agent and all of its nested subagents, used to
     // label subagent events (`sub-1`, `sub-2`, ...).
     this._subagentIds = subagentIds ?? { next: 1 };
+    // Set when the previous run was interrupted/failed, so the next run is
+    // nudged to continue from the recorded history instead of starting over.
+    this._pendingNudge = false;
     /** @type {Array<object>} Persistent conversation history (OpenAI message shape). */
     this.messages = [];
     this._initialized = false;
@@ -163,6 +166,36 @@ export class Agent {
   reset() {
     this.messages = [];
     this._initialized = false;
+    this._pendingNudge = false;
+  }
+
+  /**
+   * True when the previous `run()` was interrupted or failed after it had
+   * already made progress (at least one assistant step is recorded). The next
+   * `run()` or `continueRun()` then resumes from that history instead of
+   * starting over.
+   */
+  get canContinue() {
+    return this._pendingNudge;
+  }
+
+  /**
+   * Resume an interrupted or failed run from the recorded history.
+   *
+   * @param {{ stream?: boolean, signal?: AbortSignal, message?: string }} [options]
+   * @returns {Promise<string>}
+   */
+  async continueRun(options = {}) {
+    if (!this._pendingNudge) {
+      throw new AgentError("Nothing to continue: the previous run finished (or was rolled back before it made progress).");
+    }
+    const { message, ...rest } = options;
+    return this.run(
+      typeof message === "string" && message.trim().length > 0
+        ? message
+        : "Continue the interrupted work from where it stopped.",
+      rest,
+    );
   }
 
   emit(event) {
@@ -210,6 +243,10 @@ export class Agent {
         this.messages.splice(startIndex);
         if (!wasInitialized) this._initialized = false;
       }
+      // Keep failed/interrupted runs resumable: remember that the next run()
+      // should continue from the history that was recorded instead of redoing
+      // completed work, then surface the error as before.
+      this._pendingNudge = this.messages.slice(startIndex).some((message) => message.role === "assistant");
       throw error;
     }
   }
@@ -242,13 +279,25 @@ export class Agent {
         });
       }
 
+      const requestMessages = this._pendingNudge
+        ? [
+            ...trimmed.messages,
+            {
+              role: "system",
+              content:
+                "The previous run was interrupted or failed. Continue from where it stopped using the conversation history above; " +
+                "do not start over. Re-check current file or workspace state before repeating work that may already have been applied, " +
+                "and skip anything that already completed.",
+            },
+          ]
+        : trimmed.messages;
       this.emit({ type: "llm_request", step: step + 1, maxSteps, messages: trimmed.messages.length, tokens: trimmed.tokens, stream });
       const onRetry = (info) => this.emit({ type: "llm_retry", ...info });
       let response;
       if (stream) {
         response = await streamChatCompletion({
           llm: this.config.llm,
-          messages: trimmed.messages,
+          messages: requestMessages,
           tools: this.openAiTools,
           fetchImpl: this.fetchImpl,
           signal,
@@ -258,13 +307,14 @@ export class Agent {
       } else {
         response = await chatCompletion({
           llm: this.config.llm,
-          messages: trimmed.messages,
+          messages: requestMessages,
           tools: this.openAiTools,
           fetchImpl: this.fetchImpl,
           signal,
           onRetry,
         });
       }
+      this._pendingNudge = false;
       this.emit({ type: "llm_response", step: step + 1, usage: response.usage, finishReason: response.finishReason });
 
       const toolCalls = response.toolCalls;

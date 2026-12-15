@@ -265,6 +265,39 @@ test("CLI chat mode supports /new, /help, unknown commands, and continues after 
   assert.deepEqual(afterReset, [{ role: "user", content: "after reset" }]);
 });
 
+test("CLI chat mode resumes an interrupted or failed task with /continue", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) return toolCallsResponse([{ id: "c1", name: "search", arguments: { pattern: "zzz" } }]);
+    if (index === 1) return { status: 500, body: { error: "temporary failure" } };
+    return textResponse(`done ${index + 1}`);
+  });
+  t.after(() => server.close());
+  await fs.writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } }),
+    "utf8",
+  );
+
+  const input = ["/continue", "long task", "/continue", "/continue", "/exit"].join("\n") + "\n";
+  const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /Nothing to continue: the last task finished/);
+  assert.match(result.stderr, /HTTP 500.*Type \/continue to resume, or \/new to start over\./);
+  assert.match(result.stdout, /done 3/);
+  // The resume request keeps the recorded progress and appends the continue message.
+  const resumed = server.requests[2].body.messages;
+  assert.deepEqual(
+    resumed.map((m) => m.role),
+    ["user", "assistant", "tool", "user", "system"],
+  );
+  assert.equal(resumed[0].content, "long task");
+  assert.equal(resumed[3].content, "Continue the interrupted work from where it stopped.");
+  // After a successful resume there is nothing left to continue.
+  assert.equal((result.stderr.match(/Nothing to continue/g) ?? []).length, 2);
+  assert.equal(server.requests.length, 3);
+});
+
 test("CLI chat mode with a task argument runs the task then reads follow-ups", async (t) => {
   const dir = await makeTempDir(t);
   const server = await startMockLlm((body, index) => textResponse(`turn ${index + 1}`));

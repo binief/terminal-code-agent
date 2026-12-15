@@ -435,6 +435,68 @@ test("aborting during tool execution pairs every tool call with a result", async
   assert.equal(await agent.run("continue"), "after abort");
 });
 
+test("an interrupted run can be continued: the next request carries a resume nudge, fresh runs do not", async (t) => {
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) {
+      return toolCallsResponse([{ id: "c1", name: "execute_command", arguments: { command: "sleep 5" } }]);
+    }
+    return textResponse(`answer ${index}`);
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { commandTimeoutMs: 10_000 });
+  const agent = createAgent({ config });
+  assert.equal(agent.canContinue, false);
+  await assert.rejects(() => agent.continueRun(), /Nothing to continue/);
+
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 100);
+  await assert.rejects(() => agent.run("do the work", { signal: controller.signal }), /aborted/);
+  assert.equal(agent.canContinue, true);
+
+  assert.equal(await agent.continueRun(), "answer 1");
+  assert.equal(agent.canContinue, false);
+  const resumed = server.requests[1].body.messages;
+  // History is intact (task, assistant tool call, aborted tool result) and the
+  // resume instruction is appended after it, before the model is asked again.
+  assert.deepEqual(
+    resumed.map((m) => m.role),
+    ["user", "assistant", "tool", "user", "system"],
+  );
+  assert.equal(resumed[0].content, "do the work");
+  assert.match(resumed[2].content, /aborted: true/);
+  assert.equal(resumed[3].content, "Continue the interrupted work from where it stopped.");
+  assert.match(resumed[4].content, /interrupted or failed\. Continue from where it stopped/);
+  // The nudge is request-only; it is not persisted in the history.
+  assert.ok(!agent.messages.some((m) => m.role === "system" && /interrupted or failed/.test(m.content)));
+
+  // Subsequent runs are normal: no nudge.
+  assert.equal(await agent.run("next"), "answer 2");
+  assert.ok(!server.requests[2].body.messages.some((m) => m.role === "system"));
+
+  // A failure that made progress is also resumable via a plain follow-up run,
+  // and a custom continue message is honoured.
+  const failing = await startMockLlm((body, index) => {
+    if (index === 0) return toolCallsResponse([{ id: "x1", name: "search", arguments: { pattern: "nothing" } }]);
+    if (index === 1) return { status: 500, body: { error: "boom" } };
+    return textResponse("recovered");
+  });
+  t.after(() => failing.close());
+  const config2 = await makeConfig(t, failing.url, { llm: { url: failing.url, model: "m", stream: false, maxRetries: 0 } });
+  const agent2 = createAgent({ config: config2 });
+  await assert.rejects(() => agent2.run("search then fail"), /HTTP 500/);
+  assert.equal(agent2.canContinue, true);
+  assert.equal(await agent2.continueRun({ message: "keep going" }), "recovered");
+  const req = failing.requests.at(-1).body.messages;
+  assert.equal(req.at(-2).content, "keep going");
+  assert.equal(req.at(-1).role, "system");
+
+  // reset() discards the resumable state.
+  agent2._pendingNudge = true;
+  agent2.reset();
+  assert.equal(agent2.canContinue, false);
+});
+
 // ---------------------------------------------------------------------------
 // Multi-turn conversations
 // ---------------------------------------------------------------------------

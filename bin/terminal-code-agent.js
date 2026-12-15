@@ -13,9 +13,11 @@ const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.u
 const CHAT_HELP = `Commands:
   /help            Show this help
   /new             Start a new conversation (clears history; also /reset, /clear)
+  /continue        Resume the last interrupted or failed task from where it stopped
   /stream [on|off] Show or set streaming mode
   /exit            Leave the chat (also /quit; Ctrl-D also exits)
-Ctrl-C interrupts a running task; at an idle prompt it exits the chat.`;
+Ctrl-C interrupts a running task; at an idle prompt it exits the chat.
+After an interruption, /continue (or any follow-up message) resumes the work; /new discards it.`;
 
 function printUsage(stream) {
   stream.write(
@@ -250,7 +252,9 @@ async function executeTurn(agent, text, { session, output }) {
   const controller = new AbortController();
   session.activeAbort = controller;
   try {
-    const answer = await agent.run(text, { stream: session.stream, signal: controller.signal });
+    const runOptions = { stream: session.stream, signal: controller.signal };
+    // `text === null` resumes the previous interrupted/failed run (/continue).
+    const answer = text === null ? await agent.continueRun(runOptions) : await agent.run(text, runOptions);
     if (session.streamed) {
       output.endLine();
     } else {
@@ -259,11 +263,12 @@ async function executeTurn(agent, text, { session, output }) {
     return { ok: true, aborted: false };
   } catch (error) {
     output.endLine();
+    const resumeHint = agent.canContinue && session.chat ? " Type /continue to resume, or /new to start over." : "";
     if (controller.signal.aborted) {
-      output.statusLine("(interrupted)");
+      output.statusLine(`(interrupted)${resumeHint}`);
       return { ok: false, aborted: true, error };
     }
-    output.statusLine(describeError(error));
+    output.statusLine(`${describeError(error)}${resumeHint}`);
     return { ok: false, aborted: false, error };
   } finally {
     session.activeAbort = null;
@@ -280,6 +285,13 @@ function handleCommand(input, { agent, session, output }) {
     case "help":
       output.writeText(`${CHAT_HELP}\n`);
       return "continue";
+    case "continue":
+    case "resume":
+      if (!agent.canContinue) {
+        output.statusLine("Nothing to continue: the last task finished. Type a new message instead.");
+        return "continue";
+      }
+      return "resume";
     case "new":
     case "reset":
     case "clear":
@@ -362,9 +374,13 @@ async function runChat({ agent, options, session, output, initialTask }) {
     const text = line.trim();
     if (text.length === 0) continue;
     if (text.startsWith("/")) {
-      if (handleCommand(text, { agent, session, output }) === "exit") {
+      const action = handleCommand(text, { agent, session, output });
+      if (action === "exit") {
         rl.close();
         break;
+      }
+      if (action === "resume") {
+        await executeTurn(agent, null, { session, output });
       }
       continue;
     }
@@ -431,7 +447,7 @@ async function main() {
   }
 
   const output = createOutput();
-  const session = { stream: true, streamed: false, activeAbort: null };
+  const session = { stream: true, streamed: false, activeAbort: null, chat: chatMode };
   const agent = createAgent({
     config,
     stream: options.stream,

@@ -4,7 +4,7 @@ A minimal, configurable Node.js coding agent. The core contains **no built-in ag
 
 | Tool | Purpose |
 | --- | --- |
-| `read_file` | Read a text file (optionally a 1-based line slice) inside the workspace. |
+| `read_file` | Read a text file inside the workspace — the whole file by default, with gap-free `offset` continuation for files too large for one call. |
 | `create_or_edit_file` | Create a file, overwrite it with full `content`, or apply an exact `old_text`/`new_text` edit. |
 | `search` | Search file contents (literal text or regex) and list files matching a glob. |
 | `execute_command` | Run a shell command in the workspace with a timeout. |
@@ -71,7 +71,7 @@ Exit codes: `2` configuration error, `3` LLM error, `4` agent error (e.g. step l
 
 ### Modes: chat vs single-run
 
-- **Terminal (stdin is a TTY): chat mode.** The agent starts an interactive session and stays open. If a task argument was given it runs first, then the `> ` prompt accepts follow-up messages. History is kept across turns, so later messages can refer back to earlier ones and to files/commands from previous turns (older messages are dropped only when `contextLimit` requires it; see [Context limit](#context-limit)). Type `/exit` (or `/quit`, or press Ctrl-D) to leave. Ctrl-C while a task is running interrupts just that task and returns you to the prompt without exiting; Ctrl-C at an idle prompt exits the chat.
+- **Terminal (stdin is a TTY): chat mode.** The agent starts an interactive session and stays open. If a task argument was given it runs first, then the `> ` prompt accepts follow-up messages. History is kept across turns, so later messages can refer back to earlier ones and to files/commands from previous turns (older messages are dropped only when `contextLimit` requires it; see [Context limit](#context-limit)). Type `/exit` (or `/quit`, or press Ctrl-D) to leave. Ctrl-C while a task is running interrupts just that task and returns you to the prompt without exiting; Ctrl-C at an idle prompt exits the chat. An interrupted (or failed) task is **resumable**: its progress so far stays in the history, the status line says `Type /continue to resume, or /new to start over.`, and `/continue` (or simply your next message) picks up where it stopped instead of starting over.
 - **Not a terminal (piped/redirected stdin): single-run mode.** The task is taken from the task argument or read from stdin, run once, the answer is written to stdout, and the process exits. This keeps `echo "..." | terminal-code-agent` and CI usage simple. Pass `--chat` to force the persistent chat loop with piped input, or `--once` to force single-run on a terminal.
 
 Chat commands (in chat mode):
@@ -80,6 +80,7 @@ Chat commands (in chat mode):
 | --- | --- |
 | `/help` | Show chat command help. |
 | `/new` (also `/reset`, `/clear`) | Start a new conversation; history is cleared and the next message begins fresh with your configured instructions. |
+| `/continue` (also `/resume`) | Resume the last interrupted or failed task from where it stopped (see [Continuing after an interruption](#continuing-after-an-interruption)). |
 | `/stream [on\|off]` | Show or toggle streaming for subsequent requests. |
 | `/exit` (also `/quit`) | Leave the chat. Ctrl-D also exits. |
 
@@ -157,6 +158,7 @@ agent.reset(); // start a fresh conversation if needed
 
 - **Streaming:** `createAgent({ stream })` overrides `config.llm.stream` (default `true`). Streamed content is emitted as `llm_delta` events (`{ type: "llm_delta", step, text }`) and the completed answer is still returned by `run()`. With `stream: false`, one non-streaming request is made per step and no `llm_delta` events fire. `run(message, { stream, signal })` can override both per call; `signal` is an `AbortSignal` that aborts the request or kills a running `execute_command` process group and rejects with an `AgentError`.
 - **Multi-turn:** `agent.messages` is the persistent conversation history (OpenAI message shape). Each `run(message)` appends the user message and the assistant/tool messages for that turn; `agent.reset()` clears it. A turn that fails before any assistant output is recorded is rolled back, leaving earlier turns intact. Subagents started via `delegate_to_subagent` always get a fresh conversation.
+- **Continuing after an interruption:** when a `run()` is aborted or fails after it made progress, `agent.canContinue` becomes `true` and `agent.continueRun({ stream, signal, message })` resumes it (default message: `Continue the interrupted work from where it stopped.`; rejects with `AgentError` when there is nothing to continue). Details in [Continuing after an interruption](#continuing-after-an-interruption).
 - `createAgent` also accepts `fetchImpl` (custom `fetch`, e.g. for tests or proxies) and `onEvent` (receiving `llm_request`, `llm_delta`, `llm_response`, `llm_retry`, `tool_call`, `tool_result`, `context_trimmed`, `subagent_queued`, `subagent_start`, `subagent_end`, `assistant`, and `final` events; `tool_call`/`tool_result` events carry `parallel: true` when the call is part of a concurrent batch, and every event emitted from inside a subagent carries `agentDepth` and a `subagentId` such as `sub-1`). `subagent_queued`/`subagent_start`/`subagent_end` also carry `subagentId`, `depth`, `task`, `index`/`total` (position in a `tasks` fan-out), and `subagent_start` carries `running` (active subagent count); `subagent_end` carries `ok`, `durationMs`, and `reportChars` or `error`. `groupToolCalls(toolCalls, tools, parallelEnabled)` is exported for inspecting how a turn's calls will be batched.
 
 Subagents are controlled by the `subagent` config section: `agent.runSubagent(task, depth)` runs one, and `agent.runSubagents(tasks, depth)` fans out several through the concurrency limiter (`subagent.maxConcurrency`). With `subagent.enabled: false` both reject and `delegate_to_subagent` is absent from `agent.tools`.
@@ -185,7 +187,7 @@ Configuration is a JSON object, supplied as a file (`loadConfig({ configFile })`
 | `workspace` | `string` | no | `"."` | Directory the tools operate in and `execute_command` runs in. Relative to the config file's directory (or `baseDir`). Must exist. |
 | `maxSteps` | `integer ≥ 1` | no | `24` | Maximum LLM calls for the top-level agent before failing with an agent error. |
 | `commandTimeoutMs` | `integer ≥ 1` | no | `30000` | Default timeout for `execute_command` (a tool call may override it per command, up to 600000 ms). |
-| `maxToolOutputChars` | `integer 100–10000000` | no | `24000` | Maximum characters returned to the model from a single tool result; longer output is truncated with a marker. |
+| `maxToolOutputChars` | `integer 100–10000000` | no | `24000` | Maximum characters returned to the model from a single tool result; longer output is truncated with a marker. For `read_file` the marker names the exact `offset` to continue from (see [Tools](#tools)). Raise it if files you expect to be read in one call are being split. |
 | `parallelToolCalls` | `boolean` | no | `true` | Run independent tool calls from the same assistant turn concurrently (see [Parallel execution](#parallel-execution)). Set to `false` to force every tool call to run one at a time. |
 | `subagent.enabled` | `boolean` | no | `true` | Enable subagents. When `false`, `delegate_to_subagent` is not registered at all (the agent exposes only the four file/search/command tools) and `runSubagent`/`runSubagents` reject. |
 | `subagent.maxDepth` | `integer 0–5` | no | `2` | Maximum delegation depth (how many levels of subagents may nest). `0` disables delegation with a clear tool error. |
@@ -255,7 +257,7 @@ All file paths are validated to stay inside `workspace`; path traversal (`../`) 
 
 Each tool also declares `parallelSafe`: `read_file`, `search`, and `delegate_to_subagent` are `true` (read-only or isolated work); `create_or_edit_file` and `execute_command` are `false` (they mutate the workspace). This flag drives [parallel execution](#parallel-execution).
 
-- **`read_file { path, offset?, limit? }`** — reads up to 2 MiB of UTF-8 text. Rejects directories and binary files (NUL byte detected). `offset`/`limit` are 1-based line numbers. Output is capped at `maxToolOutputChars`.
+- **`read_file { path, offset?, limit? }`** — reads up to 2 MiB of UTF-8 text. Rejects directories and binary files (NUL byte detected). Called with just `path` it returns the **whole file verbatim** whenever it fits in `maxToolOutputChars`; that is the normal way to inspect a file, and the tool description tells the model so. When the file is larger, the output is cut on a line boundary and ends with a marker such as `[read_file output truncated: showing lines 1-612 of 2104; call read_file with offset=613 to continue]`, so the next call picks up exactly where the previous one stopped — no gaps, no overlap. `offset`/`limit` are 1-based line numbers for such continuation (or for deliberately re-checking a region); a windowed read that is itself too long is truncated the same way, and a single over-long line is clipped with a marker naming the next offset. Requesting a window that overlaps lines the previous call already returned for the same (unchanged) file is rejected with `Overlapping read of <path>: lines a-b overlap lines c-d, which the previous read_file call already returned. Continue with offset=N, or omit offset and limit to read the whole file.` — this stops the "lines 710-809, 715-814, 720-819…" crawl pattern. The guard is per file version (mtime + size), so editing the file resets it, and a whole-file read is never rejected. `offset` past the end of the file is an error naming the file's line count.
 - **`create_or_edit_file { path, content? , old_text?, new_text?, replace_all? }`** — either write full `content` (creating parent directories, overwriting existing files) or replace `old_text` with `new_text` in an existing file. An edit requires `old_text` to match exactly once unless `replace_all` is `true`; zero matches is an error.
 - **`search { pattern?, path?, glob?, regex?, caseSensitive?, maxResults? }`** — searches files under `path` (default workspace root), skipping `.git`, `node_modules`, `.hg`, `.svn`, binary files, and files over 1 MiB. Literal text by default; set `regex: true` for a JavaScript regular expression. Without `pattern`, lists files matching `glob` (supports `*`, `**`, `?`). Returns `file:line: text` matches, capped at `maxResults` (default 50, max 200).
 - **`execute_command { command, timeoutMs? }`** — runs a shell command with `cwd` set to `workspace` and stdin closed. Returns `exit_code`, plus `stdout`/`stderr` sections and a `timed_out` flag. On timeout the process group is killed. Captured output is capped at `maxToolOutputChars`. The tool does not throw on non-zero exit codes; the code is reported in the result.
@@ -293,6 +295,15 @@ Other speedups in the core:
 
 Set `parallelToolCalls: false` (or `createAgent({ config })` with that key) to disable batching and run every call sequentially in the model's order.
 
+## Continuing after an interruption
+
+Work is resumable at two levels:
+
+- **Reads.** A `read_file` result that had to be truncated states exactly where it stopped and the `offset` to continue from; overlapping continuation windows are rejected with the correct offset (see [Tools](#tools)). The model therefore never has to guess where it left off, and a file that fits in `maxToolOutputChars` is always read in full in one call.
+- **Runs.** When a run is interrupted (Ctrl-C / `AbortSignal`) or fails (LLM error, step limit) after the agent has already taken at least one step, everything recorded so far — the task, the assistant's tool calls, and every tool result (aborted calls get an explicit aborted result, so the history stays valid) — is kept. The agent marks itself resumable (`agent.canContinue === true`). The next `run()` or `continueRun()` sends the recorded history followed by a one-off system instruction: *"The previous run was interrupted or failed. Continue from where it stopped using the conversation history above; do not start over. Re-check current file or workspace state before repeating work that may already have been applied, and skip anything that already completed."* The instruction is sent with that request only; it is not stored in `agent.messages`. If the run failed before any assistant output existed, the unanswered user message is rolled back and there is nothing to continue.
+
+In the CLI chat mode the interruption notice ends with `Type /continue to resume, or /new to start over.`; `/continue` resumes, any other message continues with your message as the follow-up, and `/new` discards the partial work. In single-run mode the process exits (`130` when interrupted), so there is nothing to resume; use chat mode for long tasks you may want to stop and continue.
+
 ## Validation and errors
 
 Configuration problems throw `ConfigError` (CLI exit code 2) with a specific message:
@@ -317,7 +328,7 @@ Runtime errors use `LlmError` (network failure, timeout, non-2xx response, inval
 npm test
 ```
 
-The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, error recovery, `--once`/`--chat`), plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures, subagent lifecycle events with ids/queueing/timings, CLI subagent status lines).
+The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, `/continue` after an interruption, error recovery, `--once`/`--chat`), whole-file reads, gap-free `read_file` continuation and overlap rejection, resumable runs, plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures, subagent lifecycle events with ids/queueing/timings, CLI subagent status lines).
 
 ## Project layout
 
