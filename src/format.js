@@ -53,8 +53,14 @@ export function summarizeToolCall(name, args = {}) {
     }
     case "execute_command":
       return clip(a.command, 100);
-    case "delegate_to_subagent":
+    case "delegate_to_subagent": {
+      if (Array.isArray(a.tasks) && a.tasks.length > 0) {
+        const labels = a.tasks.map((t) => clip(t, 40)).join(" | ");
+        const mode = a.parallel === false ? " (sequential)" : "";
+        return `${a.tasks.length} subagent${a.tasks.length === 1 ? "" : "s"}${mode}: ${clip(labels, 120)}`;
+      }
       return clip(a.task, 100);
+    }
     default: {
       const json = JSON.stringify(a);
       return json === "{}" ? "" : clip(json, 100);

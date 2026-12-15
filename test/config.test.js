@@ -331,3 +331,58 @@ test("parallelToolCalls is validated and defaults to true", async (t) => {
     (e) => e instanceof ConfigError && /parallelToolCalls must be a boolean/.test(e.message),
   );
 });
+
+test("subagent configuration: enabled, maxConcurrency, contextLimit, instructions, maxReportChars", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "main.md"), "MAIN", "utf8");
+  await fs.writeFile(path.join(dir, "sub.md"), "SUB", "utf8");
+  const base = { llm: { url: "https://example.test/chat" }, instructions: ["main.md"] };
+  const load = (subagent, extra = {}) => resolveConfig({ ...base, subagent, ...extra }, { baseDir: dir });
+
+  const defaults = await load(undefined);
+  assert.equal(defaults.subagent.enabled, true);
+  assert.equal(defaults.subagent.maxConcurrency, 4);
+  assert.equal(defaults.subagent.contextLimit, defaults.contextLimit);
+  assert.equal(defaults.subagent.instructions, null);
+  assert.equal(defaults.subagent.instructionsText, "MAIN");
+  assert.equal(defaults.subagent.maxReportChars, 4000);
+
+  const off = await load({ enabled: false });
+  assert.equal(off.subagent.enabled, false);
+
+  const custom = await load(
+    { enabled: true, maxConcurrency: 3, contextLimit: 2000, instructions: ["sub.md"], maxReportChars: 1000 },
+    { contextLimit: 9000 },
+  );
+  assert.equal(custom.subagent.maxConcurrency, 3);
+  assert.equal(custom.subagent.contextLimit, 2000);
+  assert.equal(custom.contextLimit, 9000);
+  assert.deepEqual(custom.subagent.instructions.map((f) => f.path), ["sub.md"]);
+  assert.equal(custom.subagent.instructionsText, "SUB");
+  assert.equal(custom.subagent.maxReportChars, 1000);
+
+  await assert.rejects(load({ enabled: "yes" }), /subagent\.enabled must be a boolean/);
+  await assert.rejects(load({ maxConcurrency: 0 }), /subagent\.maxConcurrency must be an integer between 1 and 16/);
+  await assert.rejects(load({ maxConcurrency: 17 }), /subagent\.maxConcurrency must be an integer between 1 and 16/);
+  await assert.rejects(load({ contextLimit: 0 }), /subagent\.contextLimit must be a positive integer/);
+  await assert.rejects(load({ maxReportChars: 50 }), /subagent\.maxReportChars must be an integer between/);
+  await assert.rejects(load({ instructions: "sub.md" }), /instructions must be an array/);
+  await assert.rejects(load({ instructions: ["missing.md"] }), /Instruction file not found/);
+  await assert.rejects(load({ unknownKey: true }), /unknown key "subagent\.unknownKey"/);
+});
+
+test("subagent instructions larger than subagent.contextLimit are rejected", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "sub.md"), "s".repeat(4000), "utf8");
+  await assert.rejects(
+    resolveConfig(
+      {
+        llm: { url: "https://example.test/chat" },
+        contextLimit: 5000,
+        subagent: { instructions: ["sub.md"], contextLimit: 200 },
+      },
+      { baseDir: dir },
+    ),
+    (e) => e instanceof ConfigError && /subagent instruction files require an estimated .* exceeds subagent\.contextLimit \(200 tokens\)/.test(e.message),
+  );
+});

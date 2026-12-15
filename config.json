@@ -17,7 +17,10 @@
   "maxToolOutputChars": 24000,
   "parallelToolCalls": true,
   "subagent": {
+    "enabled": true,
     "maxDepth": 2,
-    "maxSteps": 12
+    "maxSteps": 12,
+    "maxConcurrency": 4,
+    "maxReportChars": 4000
   }
 }

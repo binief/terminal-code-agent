@@ -692,3 +692,312 @@ test("parallelToolCalls: false in config forces fully sequential execution", asy
     ["tool_call:c1:false", "tool_result:c1:false", "tool_call:c2:false", "tool_result:c2:false"],
   );
 });
+
+// ---------------------------------------------------------------------------
+// Subagent configuration, parallelism, and context management
+// ---------------------------------------------------------------------------
+
+test("subagent.enabled: false removes the delegation tool and disables runSubagent", async (t) => {
+  const server = await startMockLlm(() => textResponse("ok"));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { subagent: { enabled: false } });
+  assert.equal(config.subagent.enabled, false);
+
+  const agent = createAgent({ config });
+  assert.deepEqual(
+    agent.tools.map((tool) => tool.name),
+    ["read_file", "create_or_edit_file", "search", "execute_command"],
+  );
+  await agent.run("hello");
+  assert.deepEqual(
+    server.requests[0].body.tools.map((tool) => tool.function.name).sort(),
+    ["create_or_edit_file", "execute_command", "read_file", "search"],
+  );
+  await assert.rejects(() => agent.runSubagent("task", 1), /Subagents are disabled/);
+  await assert.rejects(() => agent.runSubagents(["a"], 1), /Subagents are disabled/);
+});
+
+test("subagent.enabled defaults to true and the tool is exposed", async (t) => {
+  const server = await startMockLlm(() => textResponse("ok"));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url);
+  assert.equal(config.subagent.enabled, true);
+  assert.equal(config.subagent.maxConcurrency, 4);
+  assert.equal(config.subagent.contextLimit, config.contextLimit);
+  assert.equal(config.subagent.maxReportChars, 4000);
+  const agent = createAgent({ config });
+  assert.ok(agent.tools.some((tool) => tool.name === "delegate_to_subagent"));
+});
+
+test("delegate_to_subagent tasks fan-out runs subagents in parallel and caps concurrency", async (t) => {
+  const dir = await makeTempDir(t);
+  let active = 0;
+  let peak = 0;
+  const server = await startMockLlm(async (body) => {
+    const userMessage = body.messages.find((m) => m.role === "user")?.content ?? "";
+    const match = /^FANOUT (\d+)/.exec(userMessage);
+    if (match) {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      active -= 1;
+      return textResponse(`report ${match[1]}`);
+    }
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    if (toolMessages.length === 0) {
+      return toolCallsResponse([
+        {
+          id: "fan1",
+          name: "delegate_to_subagent",
+          arguments: { tasks: ["FANOUT 1", "FANOUT 2", "FANOUT 3", "FANOUT 4", "FANOUT 5"] },
+        },
+      ]);
+    }
+    const output = toolMessages[0].content;
+    assert.match(output, /## Subagent 1\/5 \(ok\)/);
+    assert.match(output, /## Subagent 5\/5 \(ok\)/);
+    assert.match(output, /report 1/);
+    assert.match(output, /report 5/);
+    return textResponse("fanout done");
+  });
+  t.after(() => server.close());
+
+  // 5 tasks, concurrency limit 2 => at most 2 subagents active at once.
+  const config = await makeConfig(t, server.url, { subagent: { maxConcurrency: 2, maxSteps: 3 } }, dir);
+  const events = [];
+  const agent = createAgent({ config, onEvent: (e) => events.push(e) });
+  assert.equal(await agent.run("fan out"), "fanout done");
+  assert.equal(peak, 2, "concurrency limit should cap parallel subagents at 2");
+  assert.equal(events.filter((e) => e.type === "subagent_start" && e.depth === 1).length, 5);
+  assert.equal(events.filter((e) => e.type === "subagent_end" && e.depth === 1 && e.ok).length, 5);
+});
+
+test("delegate_to_subagent tasks with parallel:false runs one after another", async (t) => {
+  const dir = await makeTempDir(t);
+  let active = 0;
+  let peak = 0;
+  const order = [];
+  const server = await startMockLlm(async (body) => {
+    const userMessage = body.messages.find((m) => m.role === "user")?.content ?? "";
+    if (userMessage.startsWith("SEQ ")) {
+      active += 1;
+      peak = Math.max(peak, active);
+      order.push(userMessage);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      active -= 1;
+      return textResponse(`done ${userMessage}`);
+    }
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    if (toolMessages.length === 0) {
+      return toolCallsResponse([
+        {
+          id: "seq1",
+          name: "delegate_to_subagent",
+          arguments: { tasks: ["SEQ A", "SEQ B", "SEQ C"], parallel: false },
+        },
+      ]);
+    }
+    assert.match(toolMessages[0].content, /done SEQ A[\s\S]*done SEQ B[\s\S]*done SEQ C/);
+    return textResponse("seq done");
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { subagent: { maxConcurrency: 4, maxSteps: 3 } }, dir);
+  const agent = createAgent({ config });
+  assert.equal(await agent.run("sequential fanout"), "seq done");
+  assert.equal(peak, 1, "parallel:false must not overlap subagents");
+  assert.deepEqual(order, ["SEQ A", "SEQ B", "SEQ C"]);
+});
+
+test("one failing subagent in a fan-out does not discard the others' reports", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body) => {
+    const userMessage = body.messages.find((m) => m.role === "user")?.content ?? "";
+    if (userMessage === "BAD TASK") {
+      return { status: 400, body: { error: "bad task" } };
+    }
+    if (userMessage === "GOOD TASK") {
+      return textResponse("good report");
+    }
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    if (toolMessages.length === 0) {
+      return toolCallsResponse([
+        { id: "f1", name: "delegate_to_subagent", arguments: { tasks: ["GOOD TASK", "BAD TASK"] } },
+      ]);
+    }
+    const output = toolMessages[0].content;
+    assert.match(output, /## Subagent 1\/2 \(ok\)[\s\S]*good report/);
+    assert.match(output, /## Subagent 2\/2 \(failed: LLM endpoint .* HTTP 400/);
+    return textResponse("mixed done");
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { subagent: { maxConcurrency: 2, maxSteps: 3 } }, dir);
+  const agent = createAgent({ config });
+  assert.equal(await agent.run("mixed fanout"), "mixed done");
+});
+
+test("subagent context management: separate contextLimit and instructions, report size cap", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "main.md"), "MAIN INSTRUCTIONS", "utf8");
+  await fs.writeFile(path.join(dir, "sub.md"), "SUBAGENT INSTRUCTIONS", "utf8");
+  await fs.writeFile(path.join(dir, "big.txt"), "z".repeat(20_000), "utf8");
+
+  const server = await startMockLlm((body) => {
+    const userMessage = body.messages.find((m) => m.role === "user")?.content ?? "";
+    if (userMessage === "READ BIG") {
+      if (!body.messages.some((m) => m.role === "tool")) {
+        return toolCallsResponse([{ id: "s1", name: "read_file", arguments: { path: "big.txt" } }]);
+      }
+      return textResponse("sub report: done");
+    }
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    if (toolMessages.length === 0) {
+      return toolCallsResponse([
+        { id: "m1", name: "delegate_to_subagent", arguments: { task: "READ BIG" } },
+        { id: "m2", name: "delegate_to_subagent", arguments: { task: "READ BIG" } },
+      ]);
+    }
+    return textResponse("main done");
+  });
+  t.after(() => server.close());
+
+  const config = await resolveConfig(
+    {
+      instructions: ["main.md"],
+      llm: { url: server.url, model: "m", stream: false },
+      workspace: dir,
+      contextLimit: 10_000,
+      subagent: {
+        instructions: ["sub.md"],
+        contextLimit: 1200,
+        maxConcurrency: 2,
+        maxSteps: 3,
+        maxReportChars: 500,
+      },
+    },
+    { baseDir: dir },
+  );
+  assert.equal(config.subagent.contextLimit, 1200);
+  assert.equal(config.subagent.instructions[0].path, "sub.md");
+  assert.equal(config.subagent.instructionsText, "SUBAGENT INSTRUCTIONS");
+
+  const events = [];
+  assert.equal(await createAgent({ config, onEvent: (e) => events.push(e) }).run("go"), "main done");
+
+  // Subagent requests use their own instructions and their own context limit.
+  const subRequests = server.requests.filter(
+    (r) => (r.body.messages.find((m) => m.role === "user")?.content ?? "") === "READ BIG",
+  );
+  assert.ok(subRequests.length >= 2);
+  for (const request of subRequests) {
+    assert.equal(request.body.messages[0].role, "system");
+    assert.equal(request.body.messages[0].content, "SUBAGENT INSTRUCTIONS");
+  }
+  const subTrim = events.find((e) => e.type === "context_trimmed" && e.agentDepth === 1);
+  assert.ok(subTrim, "subagent context should be trimmed to its own limit");
+  assert.equal(subTrim.contextLimit, 1200);
+  // The parent's own context is untouched by the subagent's big tool result.
+  assert.ok(!events.some((e) => e.type === "context_trimmed" && e.agentDepth === undefined));
+
+  // Main agent request still uses main instructions and receives the
+  // subagent reports without the subagent's large tool output.
+  const mainRequests = server.requests.filter(
+    (r) => (r.body.messages.find((m) => m.role === "user")?.content ?? "") === "go",
+  );
+  const mainRequest = mainRequests.at(-1);
+  assert.equal(mainRequest.body.messages[0].content, "MAIN INSTRUCTIONS");
+  const parentToolMessages = mainRequest.body.messages.filter((m) => m.role === "tool");
+  assert.equal(parentToolMessages.length, 2);
+  for (const message of parentToolMessages) {
+    assert.equal(message.content, "sub report: done");
+    assert.ok(Buffer.byteLength(message.content) <= 500 + 200, "report is capped by maxReportChars");
+  }
+});
+
+test("subagent reports are capped to subagent.maxReportChars", async (t) => {
+  const dir = await makeTempDir(t);
+  const longReport = "R".repeat(3000);
+  const server = await startMockLlm((body) => {
+    const userMessage = body.messages.find((m) => m.role === "user")?.content ?? "";
+    if (userMessage === "SUB") {
+      return textResponse(longReport);
+    }
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    if (toolMessages.length === 0) {
+      return toolCallsResponse([{ id: "c1", name: "delegate_to_subagent", arguments: { task: "SUB" } }]);
+    }
+    const output = toolMessages[0].content;
+    assert.ok(output.startsWith("R".repeat(400)), "report content is kept up to the cap");
+    assert.match(output, /\[output truncated: 3000 characters total, showing first 500\]/);
+    assert.ok(output.length < 800, `report should be capped (got ${output.length} chars)`);
+    return textResponse("capped");
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { subagent: { maxSteps: 3, maxReportChars: 500 } }, dir);
+  assert.equal(await createAgent({ config }).run("go"), "capped");
+});
+
+test("subagents inherit top-level instructions and contextLimit when not overridden", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "main.md"), "SHARED INSTRUCTIONS", "utf8");
+  const server = await startMockLlm((body) => {
+    const userMessage = body.messages.find((m) => m.role === "user")?.content ?? "";
+    if (userMessage === "SUB") {
+      return textResponse("sub ok");
+    }
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    if (toolMessages.length === 0) {
+      return toolCallsResponse([{ id: "c1", name: "delegate_to_subagent", arguments: { task: "SUB" } }]);
+    }
+    return textResponse("main ok");
+  });
+  t.after(() => server.close());
+
+  const config = await resolveConfig(
+    {
+      instructions: ["main.md"],
+      llm: { url: server.url, model: "m", stream: false },
+      workspace: dir,
+      contextLimit: 4321,
+    },
+    { baseDir: dir },
+  );
+  assert.equal(config.subagent.contextLimit, 4321);
+  assert.equal(config.subagent.instructionsText, "SHARED INSTRUCTIONS");
+  const agent = createAgent({ config });
+  assert.equal(await agent.run("go"), "main ok");
+  const subRequest = server.requests.find(
+    (r) => (r.body.messages.find((m) => m.role === "user")?.content ?? "") === "SUB",
+  );
+  assert.equal(subRequest.body.messages[0].content, "SHARED INSTRUCTIONS");
+});
+
+test("delegate_to_subagent validates task/tasks arguments", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) {
+      return toolCallsResponse([
+        { id: "v1", name: "delegate_to_subagent", arguments: {} },
+        { id: "v2", name: "delegate_to_subagent", arguments: { task: "a", tasks: ["b"] } },
+        { id: "v3", name: "delegate_to_subagent", arguments: { tasks: [] } },
+        { id: "v4", name: "delegate_to_subagent", arguments: { tasks: ["ok", ""] } },
+        { id: "v5", name: "delegate_to_subagent", arguments: { tasks: ["a", "b", "c", "d", "e", "f", "g", "h", "i"] } },
+      ]);
+    }
+    const outputs = body.messages.filter((m) => m.role === "tool").map((m) => m.content);
+    assert.match(outputs[0], /Invalid task/);
+    assert.match(outputs[1], /not both/);
+    assert.match(outputs[2], /at least one task/);
+    assert.match(outputs[3], /tasks\[1\]/);
+    assert.match(outputs[4], /Too many tasks: 9 given, maximum 8/);
+    return textResponse("validated");
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { subagent: { maxConcurrency: 2 } }, dir);
+  assert.equal(await createAgent({ config }).run("validate"), "validated");
+  // Validation failures never started a subagent request.
+  assert.equal(server.requests.length, 2);
+});

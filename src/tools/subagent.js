@@ -1,45 +1,153 @@
 import { ToolError } from "../errors.js";
+import { truncateOutput } from "./paths.js";
+
+const MAX_PARALLEL_TASKS = 8;
+
+function normalizeTaskList(args) {
+  const hasTask = typeof args?.task === "string";
+  const hasTasks = Array.isArray(args?.tasks);
+  if (hasTask && hasTasks) {
+    throw new ToolError("Provide either `task` (one subagent) or `tasks` (several subagents), not both.");
+  }
+  if (args?.tasks !== undefined && !hasTasks) {
+    throw new ToolError("Invalid tasks: expected an array of non-empty task strings.");
+  }
+  if (hasTasks) {
+    if (args.tasks.length === 0) {
+      throw new ToolError("Invalid tasks: provide at least one task.");
+    }
+    if (args.tasks.length > MAX_PARALLEL_TASKS) {
+      throw new ToolError(
+        `Too many tasks: ${args.tasks.length} given, maximum ${MAX_PARALLEL_TASKS} per delegation call.`,
+      );
+    }
+    const tasks = args.tasks.map((task, i) => {
+      if (typeof task !== "string" || task.trim().length === 0) {
+        throw new ToolError(`Invalid tasks[${i}]: expected a non-empty task string.`);
+      }
+      return task.trim();
+    });
+    return { tasks, parallel: args.parallel !== false };
+  }
+  if (!hasTask || args.task.trim().length === 0) {
+    throw new ToolError("Invalid task: expected a non-empty string describing the delegated work.");
+  }
+  return { tasks: [args.task.trim()], parallel: false };
+}
 
 /**
- * Delegate a self-contained task to a subagent.
+ * Delegate one or more self-contained tasks to subagents.
  *
- * The tool factory receives `runSubagent` from the Agent so delegation shares
- * the same tool set, configuration, and LLM client. `maxDepth` prevents
- * unbounded recursion; `depth` is the current agent's delegation depth.
+ * `task` runs a single subagent. `tasks` fans out to several subagents that
+ * run in parallel (bounded by `subagent.maxConcurrency`); set `parallel:
+ * false` to run them one after another. Each subagent gets a fresh,
+ * independently budgeted context (`subagent.contextLimit`, optionally
+ * separate `subagent.instructions`) and its report is capped to
+ * `subagent.maxReportChars` so subagent work does not flood the parent's
+ * context.
  *
- * @param {{ config: object, depth: number, runSubagent: (task: string, depth: number) => Promise<string> }} options
+ * When `subagent.enabled` is false the tool is not registered at all (see
+ * `createTools`), and this factory still guards direct use.
+ *
+ * @param {{
+ *   config: object,
+ *   depth: number,
+ *   runSubagent: (task: string, depth: number) => Promise<string>,
+ *   runSubagents?: (tasks: string[], depth: number) => Promise<Array<{ task: string, ok: boolean, output: string, error?: string }>>,
+ * }} options
  */
-export function createDelegateTool({ config, depth, runSubagent }) {
+export function createDelegateTool({ config, depth, runSubagent, runSubagents }) {
   const maxDepth = config.subagent.maxDepth;
+  const maxDepthLabel = `${maxDepth}`;
   return {
     name: "delegate_to_subagent",
     parallelSafe: true,
     description:
-      "Delegate a self-contained task to a subagent that has the same workspace tools (read, edit, search, execute commands). " +
-      "The subagent runs independently until it finishes and returns a concise report. " +
-      "Use it for parallelizable or self-contained subtasks such as investigating code or drafting a change.",
+      "Delegate self-contained tasks to subagents that have the same workspace tools (read, edit, search, execute commands). " +
+      "Each subagent runs independently in a fresh context until it finishes and returns a concise report. " +
+      "Pass `task` for one subagent, or `tasks` (an array) to run several subagents in parallel (bounded by subagent.maxConcurrency); " +
+      "use this for parallelizable investigations or independent subtasks.",
     parameters: {
       type: "object",
       properties: {
         task: {
           type: "string",
-          description: "A clear, self-contained description of the work for the subagent, including expected output.",
+          description: "A clear, self-contained description of the work for one subagent, including expected output.",
+        },
+        tasks: {
+          type: "array",
+          items: { type: "string" },
+          description: `Several self-contained tasks to run as parallel subagents (1-${MAX_PARALLEL_TASKS}).`,
+        },
+        parallel: {
+          type: "boolean",
+          description: "When using `tasks`, run them in parallel (default true) or one after another (false).",
         },
       },
-      required: ["task"],
+      required: [],
       additionalProperties: false,
     },
     async execute(args) {
-      if (typeof args?.task !== "string" || args.task.trim().length === 0) {
-        throw new ToolError("Invalid task: expected a non-empty string describing the delegated work.");
+      if (config.subagent.enabled === false) {
+        throw new ToolError("Subagents are disabled by configuration (subagent.enabled is false).");
       }
       if (depth >= maxDepth) {
         throw new ToolError(
-          `Delegation limit reached: subagent.maxDepth is ${maxDepth}, so a subagent at depth ${depth} cannot delegate further.`,
+          `Delegation limit reached: subagent.maxDepth is ${maxDepthLabel}, so a subagent at depth ${depth} cannot delegate further.`,
         );
       }
-      const report = await runSubagent(args.task.trim(), depth + 1);
-      return typeof report === "string" && report.length > 0 ? report : "(subagent returned no output)";
+
+      const { tasks, parallel } = normalizeTaskList(args);
+      const maxReportChars = config.subagent.maxReportChars;
+
+      if (tasks.length === 1 && !parallel) {
+        const report = await runSubagent(tasks[0], depth + 1);
+        const text = typeof report === "string" && report.length > 0 ? report : "(subagent returned no output)";
+        return truncateReport(text, maxReportChars);
+      }
+
+      // Fan-out: parallel tasks go through the agent's concurrency limiter;
+      // `parallel: false` runs them strictly one after another.
+      let settled;
+      if (parallel && runSubagents) {
+        settled = await runSubagents(tasks, depth + 1);
+      } else if (parallel) {
+        const outcomes = await Promise.allSettled(tasks.map((task) => runSubagent(task, depth + 1)));
+        settled = outcomes.map((outcome, i) => ({
+          task: tasks[i],
+          ok: outcome.status === "fulfilled",
+          output: outcome.status === "fulfilled" ? outcome.value : "",
+          error: outcome.status === "rejected" ? outcome.reason?.message ?? String(outcome.reason) : undefined,
+        }));
+      } else {
+        settled = [];
+        for (const task of tasks) {
+          try {
+            settled.push({ task, ok: true, output: await runSubagent(task, depth + 1) });
+          } catch (error) {
+            settled.push({ task, ok: false, output: "", error: error?.message ?? String(error) });
+          }
+        }
+      }
+      const sections = settled.map((entry, i) => {
+        const status = entry.ok ? "ok" : `failed: ${entry.error ?? "unknown error"}`;
+        const report = entry.ok
+          ? typeof entry.output === "string" && entry.output.length > 0
+            ? entry.output
+            : "(subagent returned no output)"
+          : entry.error ?? "unknown error";
+        return `## Subagent ${i + 1}/${tasks.length} (${status})\nTask: ${entry.task}\n\n${report}`;
+      });
+      // Per-subagent reports are capped so parallel fan-out cannot blow up the
+      // parent's context window.
+      const joined = sections
+        .map((section) => truncateReport(section, maxReportChars))
+        .join("\n\n");
+      return truncateOutput(joined, config.maxToolOutputChars).text;
     },
   };
+}
+
+function truncateReport(text, maxChars) {
+  return truncateOutput(text, maxChars).text;
 }
