@@ -309,3 +309,41 @@ test("CLI chat mode streams deltas to stdout in order", async (t) => {
   assert.equal(result.stdout, "stream 1 part\nstream 2 part\n");
   assert.equal(server.requests[0].body.stream, true);
 });
+
+test("CLI status lines summarize tool calls and flag failed tools (non-verbose)", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "data.txt"), "hello world\n", "utf8");
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) {
+      return toolCallsResponse([
+        { id: "c1", name: "read_file", arguments: { path: "data.txt", offset: 1, limit: 5 } },
+        { id: "c2", name: "search", arguments: { pattern: "hello", glob: "*.txt" } },
+      ]);
+    }
+    if (index === 1) {
+      return toolCallsResponse([
+        { id: "c3", name: "read_file", arguments: { path: "missing.txt" } },
+        { id: "c4", name: "execute_command", arguments: { command: "echo ok" } },
+      ]);
+    }
+    return textResponse("all done");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }),
+    "utf8",
+  );
+
+  const result = await runCli(["all done"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "all done");
+  // Successful tool calls show their arguments.
+  assert.match(result.stderr, /· read_file: data\.txt \(lines 1-5\)/);
+  assert.match(result.stderr, /· search: "hello" glob=\*\.txt/);
+  assert.match(result.stderr, /· execute_command: echo ok/);
+  // A failed tool call shows the error inline, indented under the call.
+  assert.match(result.stderr, /· read_file: missing\.txt\n {2}✗ File not found: missing\.txt/);
+  // No verbose-only lines in normal mode.
+  assert.ok(!result.stderr.includes("[tool]"));
+});

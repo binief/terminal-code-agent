@@ -6,6 +6,7 @@ import { createInterface } from "node:readline/promises";
 import { loadConfig } from "../src/config.js";
 import { createAgent } from "../src/agent.js";
 import { ConfigError, LlmError, AgentError } from "../src/errors.js";
+import { summarizeToolCall, summarizeToolError } from "../src/format.js";
 
 const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
@@ -26,7 +27,7 @@ function printUsage(stream) {
       "Options:",
       "  -c, --config <file>    Path to a JSON configuration file (default: config.json)",
       "  -w, --workspace <dir>  Override the workspace directory from the config",
-      "  -v, --verbose          Print tool calls and progress to stderr",
+      "  -v, --verbose          Print full tool arguments/results, LLM requests and progress events to stderr",
       "  -s, --stream           Stream the model's response as it is generated (default: from llm.stream)",
       "      --no-stream        Wait for the full response instead of streaming",
       "      --once             Single-run mode: run the task (or piped stdin) once, print the answer, and exit",
@@ -165,8 +166,14 @@ function handleEvent(event, { verbose, output, session }) {
   if (verbose) {
     const line = formatEvent(event);
     if (line) output.statusLine(line);
-  } else if (event.type === "tool_call" && event.agentDepth === undefined) {
-    output.statusLine(`· ${event.name}`);
+    return;
+  }
+  const indent = "  ".repeat(event.agentDepth ?? 0);
+  if (event.type === "tool_call") {
+    const detail = summarizeToolCall(event.name, event.arguments);
+    output.statusLine(`${indent}· ${event.name}${detail ? `: ${detail}` : ""}`);
+  } else if (event.type === "tool_result" && !event.ok) {
+    output.statusLine(`${indent}  ✗ ${summarizeToolError(event.output)}`);
   }
 }
 
