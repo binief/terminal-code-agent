@@ -1,5 +1,5 @@
 import { AgentError } from "./errors.js";
-import { chatCompletion } from "./llm.js";
+import { chatCompletion, streamChatCompletion } from "./llm.js";
 import { trimMessages } from "./context.js";
 import { createTools, runTool, toOpenAiTools } from "./tools/index.js";
 
@@ -22,6 +22,10 @@ function normalizeRawArguments(rawArguments, args) {
  * (assembled from the configured instruction files, in order) is used as the
  * system message verbatim. If no instruction files are configured, no system
  * message is sent.
+ *
+ * Conversation history persists across `run()` calls on the same instance,
+ * which is what enables continuous multi-turn chats. Call `reset()` to start
+ * a fresh conversation.
  */
 export class Agent {
   /**
@@ -30,9 +34,10 @@ export class Agent {
    * @param {number} [options.depth] Delegation depth (0 for the root agent).
    * @param {typeof fetch} [options.fetchImpl] Optional fetch override (for tests/proxies).
    * @param {(event: object) => void} [options.onEvent] Optional progress callback.
+   * @param {boolean} [options.stream] Stream responses (defaults to config.llm.stream, which defaults to true).
    */
   constructor(options = {}) {
-    const { config, depth = 0, fetchImpl, onEvent } = options ?? {};
+    const { config, depth = 0, fetchImpl, onEvent, stream } = options ?? {};
     if (!config || typeof config !== "object") {
       throw new AgentError("Agent requires a resolved config object. Use loadConfig() first.");
     }
@@ -40,12 +45,25 @@ export class Agent {
     this.depth = depth;
     this.fetchImpl = fetchImpl;
     this.onEvent = onEvent;
+    this.stream = typeof stream === "boolean" ? stream : config.llm?.stream ?? true;
+    /** @type {Array<object>} Persistent conversation history (OpenAI message shape). */
+    this.messages = [];
+    this._initialized = false;
     this.tools = createTools({
       config,
       depth,
       runSubagent: (task, nextDepth) => this.runSubagent(task, nextDepth),
     });
     this.openAiTools = toOpenAiTools(this.tools);
+  }
+
+  /**
+   * Clear the conversation history. The next `run()` starts a fresh
+   * conversation (the configured instructions are re-added as system message).
+   */
+  reset() {
+    this.messages = [];
+    this._initialized = false;
   }
 
   emit(event) {
@@ -57,26 +75,57 @@ export class Agent {
   }
 
   /**
-   * Run the agent on a user task until the model returns a final answer or
-   * the configured step limit is reached.
+   * Run the agent on a user message until the model returns a final answer or
+   * the configured step limit is reached. Prior turns stay in `this.messages`,
+   * so calling `run()` again continues the same conversation.
    *
    * @param {string} task
+   * @param {{ stream?: boolean, signal?: AbortSignal }} [options]
    * @returns {Promise<string>}
    */
-  async run(task) {
+  async run(task, options = {}) {
     if (typeof task !== "string" || task.trim().length === 0) {
       throw new AgentError("Task must be a non-empty string.");
     }
+    const signal = options.signal;
+    const stream = typeof options.stream === "boolean" ? options.stream : this.stream;
 
-    const maxSteps = this.depth === 0 ? this.config.maxSteps : this.config.subagent.maxSteps;
-    const messages = [];
-    if (this.config.instructionsText.length > 0) {
-      messages.push({ role: "system", content: this.config.instructionsText });
+    const startIndex = this.messages.length;
+    const wasInitialized = this._initialized;
+    if (!this._initialized) {
+      if (this.config.instructionsText.length > 0) {
+        this.messages.push({ role: "system", content: this.config.instructionsText });
+      }
+      this._initialized = true;
     }
-    messages.push({ role: "user", content: task });
+    this.messages.push({ role: "user", content: task });
+
+    try {
+      return await this._runLoop({ stream, signal });
+    } catch (error) {
+      // If the turn failed before any assistant response was recorded, drop
+      // the unanswered user message so history stays valid for follow-ups.
+      if (this.messages.length > startIndex && this.messages[this.messages.length - 1]?.role === "user") {
+        this.messages.splice(startIndex);
+        if (!wasInitialized) this._initialized = false;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * @param {{ stream: boolean, signal?: AbortSignal }} options
+   * @returns {Promise<string>}
+   */
+  async _runLoop({ stream, signal }) {
+    const maxSteps = this.depth === 0 ? this.config.maxSteps : this.config.subagent.maxSteps;
 
     for (let step = 0; step < maxSteps; step++) {
-      const trimmed = trimMessages(messages, { maxTokens: this.config.contextLimit });
+      if (signal?.aborted) {
+        throw new AgentError("Agent run was aborted.");
+      }
+
+      const trimmed = trimMessages(this.messages, { maxTokens: this.config.contextLimit });
       if (trimmed.dropped > 0 || trimmed.truncated) {
         this.emit({
           type: "context_trimmed",
@@ -87,14 +136,29 @@ export class Agent {
         });
       }
 
-      this.emit({ type: "llm_request", step: step + 1, maxSteps, messages: trimmed.messages.length, tokens: trimmed.tokens });
-      const response = await chatCompletion({
-        llm: this.config.llm,
-        messages: trimmed.messages,
-        tools: this.openAiTools,
-        fetchImpl: this.fetchImpl,
-        onRetry: (info) => this.emit({ type: "llm_retry", ...info }),
-      });
+      this.emit({ type: "llm_request", step: step + 1, maxSteps, messages: trimmed.messages.length, tokens: trimmed.tokens, stream });
+      const onRetry = (info) => this.emit({ type: "llm_retry", ...info });
+      let response;
+      if (stream) {
+        response = await streamChatCompletion({
+          llm: this.config.llm,
+          messages: trimmed.messages,
+          tools: this.openAiTools,
+          fetchImpl: this.fetchImpl,
+          signal,
+          onRetry,
+          onDelta: (text) => this.emit({ type: "llm_delta", step: step + 1, text }),
+        });
+      } else {
+        response = await chatCompletion({
+          llm: this.config.llm,
+          messages: trimmed.messages,
+          tools: this.openAiTools,
+          fetchImpl: this.fetchImpl,
+          signal,
+          onRetry,
+        });
+      }
       this.emit({ type: "llm_response", step: step + 1, usage: response.usage, finishReason: response.finishReason });
 
       const toolCalls = response.toolCalls;
@@ -112,7 +176,7 @@ export class Agent {
           },
         }));
       }
-      messages.push(assistantMessage);
+      this.messages.push(assistantMessage);
 
       if (toolCalls.length === 0) {
         const finalText = (response.content ?? "").trim();
@@ -124,9 +188,23 @@ export class Agent {
         this.emit({ type: "assistant", step: step + 1, content: response.content });
       }
 
+      let aborted = false;
       for (const call of toolCalls) {
+        if (aborted || signal?.aborted) {
+          // Keep every tool_call_id paired with a tool result so the
+          // conversation history stays valid for the next turn.
+          aborted = true;
+          this.messages.push({
+            role: "tool",
+            tool_call_id: call.id,
+            name: call.name,
+            content: "Error: Command aborted by the user.",
+          });
+          continue;
+        }
         this.emit({ type: "tool_call", step: step + 1, id: call.id, name: call.name, arguments: call.arguments });
-        const result = await runTool(this.tools, call.name, call.arguments);
+        const result = await runTool(this.tools, call.name, call.arguments, { signal });
+        if (signal?.aborted) aborted = true;
         this.emit({
           type: "tool_result",
           step: step + 1,
@@ -135,12 +213,15 @@ export class Agent {
           ok: result.ok,
           output: result.output,
         });
-        messages.push({
+        this.messages.push({
           role: "tool",
           tool_call_id: call.id,
           name: call.name,
           content: result.output,
         });
+      }
+      if (aborted) {
+        throw new AgentError("Agent run was aborted.");
       }
     }
 
@@ -167,6 +248,7 @@ export class Agent {
       config: this.config,
       depth,
       fetchImpl: this.fetchImpl,
+      stream: this.stream,
       onEvent: (event) => this.emit({ ...event, agentDepth: depth }),
     });
     try {

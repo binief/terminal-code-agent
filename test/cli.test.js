@@ -80,7 +80,7 @@ test("CLI reads the task from stdin and supports --verbose", async (t) => {
   const result = await runCli(["--verbose"], { cwd: dir, input: "task from stdin\n" });
   assert.equal(result.code, 0, result.stderr);
   assert.equal(result.stdout.trim(), "stdin answer");
-  assert.match(result.stderr, /\[llm\] request \(step 1\/\d+, ~\d+ tokens\)/);
+  assert.match(result.stderr, /\[llm\] request \(step 1\/\d+, ~\d+ tokens/);
   assert.equal(server.requests[0].body.messages.at(-1).content, "task from stdin");
 });
 
@@ -167,4 +167,145 @@ test("CLI shows help and version", async () => {
   const unknown = await runCli(["--bogus"]);
   assert.equal(unknown.code, 2);
   assert.match(unknown.stderr, /Unknown option: --bogus/);
+});
+
+test("CLI --once streams streamed content to stdout", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm(() => ({
+    sse: [
+      { choices: [{ index: 0, delta: { content: "Hello, " }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { content: "streamed world" }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+    ],
+  }));
+  t.after(() => server.close());
+  await fs.writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ llm: { url: server.url, model: "m" } }),
+    "utf8",
+  );
+  const result = await runCli(["--once", "say hi"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, "Hello, streamed world\n");
+  assert.equal(server.requests[0].body.stream, true);
+});
+
+test("CLI --no-stream requests a non-streaming completion and prints it", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm(() => textResponse("plain answer"));
+  t.after(() => server.close());
+  await fs.writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ llm: { url: server.url, model: "m" } }),
+    "utf8",
+  );
+  const result = await runCli(["--no-stream", "say hi"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, "plain answer\n");
+  assert.equal(server.requests[0].body.stream, false);
+});
+
+test("CLI --chat keeps the session open for continuous multi-turn chats", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body, index) => textResponse(`reply ${index + 1}`));
+  t.after(() => server.close());
+  await fs.writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }),
+    "utf8",
+  );
+
+  // First line is the initial task; the rest are follow-up messages, then /exit.
+  const input = "first task\nsecond message\nthird message\n/exit\nnever read\n";
+  const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /reply 1\n/);
+  assert.match(result.stdout, /reply 2\n/);
+  assert.match(result.stdout, /reply 3\n/);
+  assert.ok(!result.stdout.includes("reply 4"), "/exit stopped the loop");
+  assert.equal(server.requests.length, 3, "one LLM request per chat message");
+
+  // Each request carries the accumulating conversation.
+  assert.deepEqual(
+    server.requests[1].body.messages.map((m) => m.content),
+    ["first task", "reply 1", "second message"],
+  );
+  assert.deepEqual(
+    server.requests[2].body.messages.map((m) => m.content),
+    ["first task", "reply 1", "second message", "reply 2", "third message"],
+  );
+});
+
+test("CLI chat mode supports /new, /help, unknown commands, and continues after errors", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body, index) => {
+    if (index === 1) return { status: 500, body: { error: "temporary failure" } };
+    return textResponse(`answer ${index + 1}`);
+  });
+  t.after(() => server.close());
+  await fs.writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } }),
+    "utf8",
+  );
+
+  const input = ["/help", "hello", "broken turn", "/new", "after reset", "/nope", "/stream off", "/quit"].join("\n") + "\n";
+  const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /Commands:/);
+  assert.match(result.stdout, /answer 1/);
+  assert.match(result.stderr, /LLM error: LLM endpoint .* returned HTTP 500/);
+  assert.match(result.stderr, /Started a new conversation/);
+  assert.match(result.stdout, /answer 3/);
+  assert.match(result.stderr, /Unknown command: \/nope/);
+  assert.match(result.stderr, /Streaming: off/);
+
+  // "broken turn" failed; /new cleared history; the reset request starts fresh.
+  const afterReset = server.requests.at(-1).body.messages;
+  assert.deepEqual(afterReset, [{ role: "user", content: "after reset" }]);
+});
+
+test("CLI chat mode with a task argument runs the task then reads follow-ups", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body, index) => textResponse(`turn ${index + 1}`));
+  t.after(() => server.close());
+  await fs.writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }),
+    "utf8",
+  );
+  const result = await runCli(["--chat", "--no-stream", "initial task"], { cwd: dir, input: "follow up\n/exit\n" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /turn 1/);
+  assert.match(result.stdout, /turn 2/);
+  assert.deepEqual(
+    server.requests[1].body.messages.map((m) => m.content),
+    ["initial task", "turn 1", "follow up"],
+  );
+
+  // --once and --chat are mutually exclusive.
+  const both = await runCli(["--once", "--chat", "x"], { cwd: dir });
+  assert.equal(both.code, 2);
+  assert.match(both.stderr, /--once and --chat cannot be combined/);
+});
+
+test("CLI chat mode streams deltas to stdout in order", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body, index) => ({
+    sse: [
+      { choices: [{ index: 0, delta: { content: `stream ${index + 1} ` }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { content: "part" }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+    ],
+  }));
+  t.after(() => server.close());
+  await fs.writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ llm: { url: server.url, model: "m" } }),
+    "utf8",
+  );
+  const result = await runCli(["--chat", "first"], { cwd: dir, input: "second\n/exit\n" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, "stream 1 part\nstream 2 part\n");
+  assert.equal(server.requests[0].body.stream, true);
 });

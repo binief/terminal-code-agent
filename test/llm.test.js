@@ -185,3 +185,183 @@ test("parseChatCompletion rejects unusable payloads", () => {
   const parsed = parseChatCompletion({ choices: [{ delta: { content: "hi" } }] });
   assert.equal(parsed.content, "hi");
 });
+
+// ---------------------------------------------------------------------------
+// Streaming (SSE)
+// ---------------------------------------------------------------------------
+
+import { streamChatCompletion } from "../src/llm.js";
+import { sseTextEvents, sseToolCallEvents } from "../test-support/mock-llm.js";
+
+test("streamChatCompletion requests stream:true and emits deltas in order", async (t) => {
+  const server = await startMockLlm(() => ({ sse: sseTextEvents("Hello streaming world", 4) }));
+  t.after(() => server.close());
+
+  const deltas = [];
+  const result = await streamChatCompletion({
+    llm: llmFor(server.url),
+    messages: [{ role: "user", content: "hi" }],
+    onDelta: (text) => deltas.push(text),
+  });
+
+  assert.equal(server.requests[0].body.stream, true);
+  assert.equal(result.content, "Hello streaming world");
+  assert.deepEqual(result.toolCalls, []);
+  assert.equal(result.finishReason, "stop");
+  assert.equal(deltas.join(""), "Hello streaming world");
+  assert.ok(deltas.length > 1, "content arrived in multiple deltas");
+  assert.match(server.requests[0].headers.accept, /text\/event-stream/);
+});
+
+test("streamChatCompletion reassembles streamed tool call fragments", async (t) => {
+  const server = await startMockLlm(() => ({
+    sse: sseToolCallEvents(
+      [
+        { id: "c1", name: "search", arguments: { pattern: "abc", caseSensitive: true } },
+        { id: "c2", name: "read_file", arguments: { path: "x.txt" } },
+      ],
+      "thinking...",
+    ),
+  }));
+  t.after(() => server.close());
+
+  const deltas = [];
+  const result = await streamChatCompletion({
+    llm: llmFor(server.url),
+    messages: [{ role: "user", content: "go" }],
+    onDelta: (text) => deltas.push(text),
+  });
+  assert.equal(result.content, "thinking...");
+  assert.equal(deltas.join(""), "thinking...");
+  assert.equal(result.toolCalls.length, 2);
+  assert.equal(result.toolCalls[0].id, "c1");
+  assert.equal(result.toolCalls[0].name, "search");
+  assert.deepEqual(result.toolCalls[0].arguments, { pattern: "abc", caseSensitive: true });
+  assert.equal(result.toolCalls[1].id, "c2");
+  assert.equal(result.toolCalls[1].name, "read_file");
+  assert.deepEqual(result.toolCalls[1].arguments, { path: "x.txt" });
+  assert.equal(result.finishReason, "tool_calls");
+});
+
+test("streamChatCompletion handles chunked multi-byte UTF-8 and comments/multi-line data", async (t) => {
+  const server = await startMockLlm(() => ({
+    sseRaw: [
+      ": keep-alive\n\n",
+      `data: {"choices":[{"delta":{"content":"héllo 😀"},"finish_reason":null}]}\n\n`,
+      "event: message\n",
+      "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+      "data: [DONE]\n\n",
+    ].join(""),
+  }));
+  t.after(() => server.close());
+
+  const deltas = [];
+  const result = await streamChatCompletion({
+    llm: llmFor(server.url),
+    messages: [{ role: "user", content: "x" }],
+    onDelta: (text) => deltas.push(text),
+  });
+  assert.equal(result.content, "héllo 😀");
+  assert.equal(deltas.join(""), "héllo 😀");
+});
+
+test("streamChatCompletion falls back to JSON when the endpoint ignores stream:true", async (t) => {
+  const server = await startMockLlm(() => textResponse("plain json answer"));
+  t.after(() => server.close());
+
+  const deltas = [];
+  const result = await streamChatCompletion({
+    llm: llmFor(server.url),
+    messages: [{ role: "user", content: "x" }],
+    onDelta: (text) => deltas.push(text),
+  });
+  assert.equal(result.content, "plain json answer");
+  assert.deepEqual(deltas, ["plain json answer"]);
+  assert.equal(server.requests[0].body.stream, true);
+});
+
+test("streamChatCompletion retries before any delta and reports errors", async (t) => {
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) return { status: 503, body: { error: "overloaded" } };
+    return { sse: sseTextEvents("recovered stream", 5) };
+  });
+  t.after(() => server.close());
+
+  const retries = [];
+  const deltas = [];
+  const result = await streamChatCompletion({
+    llm: llmFor(server.url, { maxRetries: 2 }),
+    messages: [{ role: "user", content: "x" }],
+    onDelta: (text) => deltas.push(text),
+    onRetry: (info) => retries.push(info),
+  });
+  assert.equal(result.content, "recovered stream");
+  assert.equal(retries.length, 1);
+  assert.equal(server.requests.length, 2);
+  assert.equal(deltas.join(""), "recovered stream");
+
+  const bad = await startMockLlm(() => ({ raw: "<html>oops</html>" }));
+  t.after(() => bad.close());
+  await assert.rejects(
+    () => streamChatCompletion({ llm: llmFor(bad.url), messages: [] }),
+    (e) => e instanceof LlmError && /returned invalid JSON/.test(e.message),
+  );
+
+  const empty = await startMockLlm(() => ({ sse: [] }));
+  t.after(() => empty.close());
+  await assert.rejects(
+    () => streamChatCompletion({ llm: llmFor(empty.url), messages: [] }),
+    (e) => e instanceof LlmError && /empty event stream/.test(e.message),
+  );
+
+  const errStream = await startMockLlm(() => ({
+    sse: [{ error: { message: "model overloaded mid-stream" } }, "[DONE]"],
+  }));
+  t.after(() => errStream.close());
+  await assert.rejects(
+    () => streamChatCompletion({ llm: llmFor(errStream.url), messages: [] }),
+    (e) => e instanceof LlmError && /model overloaded mid-stream/.test(e.message),
+  );
+
+  const badJson = await startMockLlm(() => ({ sseRaw: "data: {not json}\n\n" }));
+  t.after(() => badJson.close());
+  await assert.rejects(
+    () => streamChatCompletion({ llm: llmFor(badJson.url), messages: [] }),
+    (e) => e instanceof LlmError && /invalid JSON in its SSE stream/.test(e.message),
+  );
+});
+
+test("streamChatCompletion aborts via AbortSignal", async (t) => {
+  const server = await startMockLlm(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    return { sse: sseTextEvents("late", 4) };
+  });
+  t.after(() => server.close());
+
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 50);
+  await assert.rejects(
+    () =>
+      streamChatCompletion({
+        llm: llmFor(server.url),
+        messages: [],
+        signal: controller.signal,
+      }),
+    (e) => e instanceof LlmError && /aborted/.test(e.message),
+  );
+});
+
+test("streamChatCompletion does not retry after deltas were already emitted", async (t) => {
+  const server = await startMockLlm(() => ({ sseRaw: 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n' }));
+  t.after(() => server.close());
+
+  const deltas = [];
+  // The stream ends without any finish chunk and without [DONE]; it still parses.
+  const result = await streamChatCompletion({
+    llm: llmFor(server.url, { maxRetries: 3 }),
+    messages: [],
+    onDelta: (text) => deltas.push(text),
+  });
+  assert.equal(result.content, "partial");
+  assert.equal(server.requests.length, 1);
+});

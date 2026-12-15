@@ -7,7 +7,7 @@ import path from "node:path";
 import { Agent, createAgent } from "../src/agent.js";
 import { resolveConfig } from "../src/config.js";
 import { AgentError, LlmError } from "../src/errors.js";
-import { startMockLlm, textResponse, toolCallsResponse } from "../test-support/mock-llm.js";
+import { startMockLlm, textResponse, toolCallsResponse, sseTextEvents, sseToolCallEvents } from "../test-support/mock-llm.js";
 
 async function makeTempDir(t, prefix = "tca-agent-") {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -298,4 +298,212 @@ test("agent passes tool definitions with the five requested tools on every reque
     "read_file",
     "search",
   ]);
+});
+
+// ---------------------------------------------------------------------------
+// Streaming
+// ---------------------------------------------------------------------------
+
+test("agent streams by default and emits llm_delta events", async (t) => {
+  const server = await startMockLlm(() => ({
+    sse: [
+      { choices: [{ index: 0, delta: { content: "Hello " }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { content: "streamed " }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { content: "world" }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+    ],
+  }));
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url);
+  const events = [];
+  const agent = createAgent({ config, onEvent: (e) => events.push(e) });
+  const answer = await agent.run("say hi");
+  assert.equal(answer, "Hello streamed world");
+  assert.equal(server.requests[0].body.stream, true);
+  const deltas = events.filter((e) => e.type === "llm_delta").map((e) => e.text);
+  assert.deepEqual(deltas, ["Hello ", "streamed ", "world"]);
+  assert.equal(events.find((e) => e.type === "llm_request").stream, true);
+  // History stores the completed assistant message, not the raw deltas.
+  assert.equal(agent.messages.at(-1).role, "assistant");
+  assert.equal(agent.messages.at(-1).content, "Hello streamed world");
+});
+
+test("agent can disable streaming and honors config.llm.stream=false", async (t) => {
+  const server = await startMockLlm(() => textResponse("non-streamed"));
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url);
+  assert.equal(config.llm.stream, true, "streaming is on by default");
+  const events = [];
+  const agent = createAgent({ config, stream: false, onEvent: (e) => events.push(e) });
+  assert.equal(await agent.run("hi"), "non-streamed");
+  assert.equal(server.requests[0].body.stream, false);
+  assert.equal(events.filter((e) => e.type === "llm_delta").length, 0);
+
+  const configOff = await resolveConfig(
+    { llm: { url: server.url, model: "m", stream: false }, workspace: config.workspace },
+    { baseDir: config.workspace },
+  );
+  const agentOff = createAgent({ config: configOff });
+  assert.equal(agentOff.stream, false);
+  await agentOff.run("hi again");
+  assert.equal(server.requests[1].body.stream, false);
+});
+
+test("agent executes tool calls received as streamed fragments", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) {
+      return {
+        sse: sseToolCallEvents([
+          { id: "c1", name: "create_or_edit_file", arguments: { path: "streamed.txt", content: "from stream" } },
+        ]),
+      };
+    }
+    return { sse: sseTextEvents("done streaming", 4) };
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, {}, dir);
+  const events = [];
+  const answer = await createAgent({ config, onEvent: (e) => events.push(e) }).run("write file");
+  assert.equal(answer, "done streaming");
+  assert.equal(await fs.readFile(path.join(dir, "streamed.txt"), "utf8"), "from stream");
+  assert.ok(events.some((e) => e.type === "tool_call" && e.name === "create_or_edit_file"));
+  assert.ok(events.some((e) => e.type === "llm_delta" && e.text.includes("done")));
+});
+
+test("agent can be aborted mid-stream and history stays valid for the next run", async (t) => {
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) {
+      return {
+        sse: [
+          { choices: [{ index: 0, delta: { content: "partial " }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: { content: "answer" }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+        ],
+        delayMs: 200,
+      };
+    }
+    return textResponse("second answer");
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url);
+  const events = [];
+  const agent = createAgent({ config, onEvent: (e) => events.push(e) });
+  const controller = new AbortController();
+  agent.onEvent = (e) => {
+    events.push(e);
+    if (e.type === "llm_delta") controller.abort();
+  };
+  await assert.rejects(() => agent.run("first", { signal: controller.signal }), /aborted/);
+  // The unanswered user message was rolled back.
+  assert.deepEqual(
+    agent.messages.map((m) => m.role),
+    [],
+  );
+  assert.equal(await agent.run("second"), "second answer");
+  const sent = server.requests[1].body.messages;
+  assert.deepEqual(sent, [{ role: "user", content: "second" }]);
+});
+
+test("aborting during tool execution pairs every tool call with a result", async (t) => {
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) {
+      return toolCallsResponse([
+        { id: "c1", name: "execute_command", arguments: { command: "sleep 5" } },
+        { id: "c2", name: "search", arguments: { pattern: "x" } },
+      ]);
+    }
+    return textResponse("after abort");
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { commandTimeoutMs: 10_000 });
+  const agent = createAgent({ config });
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 100);
+  await assert.rejects(() => agent.run("run sleep", { signal: controller.signal }), /aborted/);
+  const toolMessages = agent.messages.filter((m) => m.role === "tool");
+  assert.equal(toolMessages.length, 2);
+  assert.equal(toolMessages[0].tool_call_id, "c1");
+  assert.equal(toolMessages[1].tool_call_id, "c2");
+  assert.match(toolMessages[1].content, /aborted by the user/);
+  // The next turn works on the same history.
+  assert.equal(await agent.run("continue"), "after abort");
+});
+
+// ---------------------------------------------------------------------------
+// Multi-turn conversations
+// ---------------------------------------------------------------------------
+
+test("agent keeps conversation history across run() calls for continuous chats", async (t) => {
+  const server = await startMockLlm((body, index) => textResponse(`answer ${index + 1}`));
+  t.after(() => server.close());
+
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "prefs.md"), "BE CONCISE", "utf8");
+  const config = await resolveConfig(
+    {
+      instructions: ["prefs.md"],
+      llm: { url: server.url, model: "m", stream: false },
+      workspace: dir,
+    },
+    { baseDir: dir },
+  );
+  const agent = createAgent({ config });
+
+  assert.equal(await agent.run("first question"), "answer 1");
+  assert.equal(await agent.run("follow-up question"), "answer 2");
+  assert.equal(await agent.run("third question"), "answer 3");
+  assert.equal(server.requests.length, 3);
+
+  // Second request includes the whole first turn.
+  const second = server.requests[1].body.messages;
+  assert.deepEqual(second, [
+    { role: "system", content: "BE CONCISE" },
+    { role: "user", content: "first question" },
+    { role: "assistant", content: "answer 1" },
+    { role: "user", content: "follow-up question" },
+  ]);
+  // Third request includes both turns; system message is not duplicated.
+  const third = server.requests[2].body.messages;
+  assert.deepEqual(
+    third.map((m) => m.role),
+    ["system", "user", "assistant", "user", "assistant", "user"],
+  );
+  assert.equal(third.filter((m) => m.role === "system").length, 1);
+
+  // reset() clears history; the next run starts fresh with the instructions.
+  agent.reset();
+  assert.equal(await agent.run("fresh start"), "answer 4");
+  assert.deepEqual(
+    server.requests[3].body.messages.map((m) => m.content),
+    ["BE CONCISE", "fresh start"],
+  );
+});
+
+test("a failed turn rolls back only the unanswered message, preserving earlier turns", async (t) => {
+  const server = await startMockLlm((body, index) => {
+    if (index === 1) return { status: 400, body: { error: "bad request" } };
+    return textResponse(`ok ${index}`);
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } });
+  const agent = createAgent({ config });
+  assert.equal(await agent.run("turn one"), "ok 0");
+  await assert.rejects(() => agent.run("turn two"), /HTTP 400/);
+  assert.deepEqual(
+    agent.messages.map((m) => `${m.role}:${m.content}`),
+    ["user:turn one", "assistant:ok 0"],
+  );
+  assert.equal(await agent.run("turn two retry"), "ok 2");
+  const lastRequest = server.requests.at(-1).body.messages;
+  assert.deepEqual(
+    lastRequest.map((m) => m.content),
+    ["turn one", "ok 0", "turn two retry"],
+  );
 });

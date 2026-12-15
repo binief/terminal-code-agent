@@ -6,6 +6,7 @@
   "llm": {
     "url": "http://localhost:11434/v1/chat/completions",
     "model": "qwen2.5-coder:7b",
+    "stream": true,
     "timeoutMs": 120000,
     "maxRetries": 0
   },

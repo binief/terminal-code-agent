@@ -43,12 +43,13 @@ export function toOpenAiTools(tools) {
  * Execute a tool by name and return a string result. Tool errors are caught
  * and returned as a structured failure message so the model can recover.
  *
- * @param {Array<{name: string, execute: (args: object) => Promise<string>}>} tools
+ * @param {Array<{name: string, execute: (args: object, options?: object) => Promise<string>}>} tools
  * @param {string} name
  * @param {object} args
+ * @param {{ signal?: AbortSignal }} [options]
  * @returns {Promise<{ ok: boolean, output: string }>}
  */
-export async function runTool(tools, name, args) {
+export async function runTool(tools, name, args, options = {}) {
   const tool = tools.find((candidate) => candidate.name === name);
   if (!tool) {
     return {
@@ -60,7 +61,7 @@ export async function runTool(tools, name, args) {
     return { ok: false, output: args.__parseError };
   }
   try {
-    const output = await tool.execute(args ?? {});
+    const output = await tool.execute(args ?? {}, options);
     return { ok: true, output: typeof output === "string" ? output : JSON.stringify(output) };
   } catch (error) {
     if (error instanceof ToolError) {

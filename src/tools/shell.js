@@ -44,9 +44,13 @@ export function createExecuteCommandTool({ config }) {
       required: ["command"],
       additionalProperties: false,
     },
-    async execute(args) {
+    async execute(args, options = {}) {
+      const signal = options?.signal;
       if (typeof args?.command !== "string" || args.command.trim().length === 0) {
         throw new ToolError("Invalid command: expected a non-empty string.");
+      }
+      if (signal?.aborted) {
+        throw new ToolError("Command aborted by the user.");
       }
       let timeoutMs = config.commandTimeoutMs;
       if (args.timeoutMs !== undefined) {
@@ -76,12 +80,23 @@ export function createExecuteCommandTool({ config }) {
         let capturedStdout = 0;
         let capturedStderr = 0;
         let timedOut = false;
+        let aborted = false;
         let settled = false;
 
         const timer = setTimeout(() => {
           timedOut = true;
           killTree(child);
         }, timeoutMs);
+
+        const onAbort = () => {
+          aborted = true;
+          killTree(child);
+        };
+        if (signal) {
+          if (signal.aborted) onAbort();
+          else signal.addEventListener("abort", onAbort, { once: true });
+        }
+        const detachAbort = () => signal?.removeEventListener?.("abort", onAbort);
 
         child.stdout?.on("data", (chunk) => {
           if (capturedStdout >= MAX_CAPTURED_CHARS) return;
@@ -102,16 +117,19 @@ export function createExecuteCommandTool({ config }) {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          detachAbort();
           reject(new ToolError(`Failed to execute command: ${error?.message ?? error}`));
         });
 
-        child.on("close", (code, signal) => {
+        child.on("close", (code, exitSignal) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          detachAbort();
 
           const sections = [];
-          sections.push(`exit_code: ${code === null ? "null" : code}${signal ? ` (signal ${signal})` : ""}`);
+          sections.push(`exit_code: ${code === null ? "null" : code}${exitSignal ? ` (signal ${exitSignal})` : ""}`);
+          if (aborted) sections.push("aborted: true (killed by the user)");
           if (timedOut) sections.push(`timed_out: true (killed after ${timeoutMs}ms)`);
           if (stdout.length > 0) sections.push(`stdout:\n${stdout.replace(/\s+$/, "")}`);
           if (stderr.length > 0) sections.push(`stderr:\n${stderr.replace(/\s+$/, "")}`);
