@@ -303,3 +303,18 @@ test("combineInstructions preserves order and skips empty files", () => {
   assert.equal(combineInstructions([{ content: "A" }, { content: "" }, { content: "B" }]), "A\n\nB");
   assert.equal(combineInstructions([{ content: "a" }, { content: "b" }, { content: "c" }]), "a\n\nb\n\nc");
 });
+
+test("llm.stream is validated and defaults to true", async (t) => {
+  const dir = await makeTempDir(t);
+  const base = { llm: { url: "https://example.test/chat" } };
+  const defaulted = await resolveConfig(base, { baseDir: dir });
+  assert.equal(defaulted.llm.stream, true);
+
+  const off = await resolveConfig({ ...base, llm: { ...base.llm, stream: false } }, { baseDir: dir });
+  assert.equal(off.llm.stream, false);
+
+  await assert.rejects(
+    resolveConfig({ ...base, llm: { ...base.llm, stream: "yes" } }, { baseDir: dir }),
+    (e) => e instanceof ConfigError && /llm\.stream must be a boolean/.test(e.message),
+  );
+});

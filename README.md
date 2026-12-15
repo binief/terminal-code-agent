@@ -17,16 +17,27 @@ Requires Node.js 20 or newer. There are no runtime dependencies; the LLM is call
 1. Create or edit `config.json` (see [Configuration](#configuration) and the checked-in [`config.json`](./config.json) example).
 2. Point `llm.url` at any OpenAI-compatible `/chat/completions` endpoint and set `llm.model`.
 3. Put your agent instructions in files and list their paths in `instructions` (see [`instructions/base.md`](./instructions/base.md)).
-4. Run the agent with a task:
+4. Run the agent. On a terminal it opens an interactive chat session that stays open for continuous follow-up messages, and responses stream to the terminal as they are generated:
 
 ```sh
-node bin/terminal-code-agent.js --config config.json "List the files in this project and summarize what it does"
+$ node bin/terminal-code-agent.js --config config.json "List the files in this project and summarize what it does"
+# …streamed answer…
+> now create a README section for the new tool
+# …streamed answer, with the previous turn still in context…
+> /exit
 ```
 
-Or pipe the task on stdin / omit it for an interactive prompt:
+You can also pass the initial task as an argument or start chatting right away with no argument:
+
+```sh
+node bin/terminal-code-agent.js --config config.json
+```
+
+For scripts and pipelines, pipe the task on stdin (or pass `--once`); the process runs the single task, prints the answer, and exits:
 
 ```sh
 echo "Run the test suite and fix any failures" | node bin/terminal-code-agent.js -v
+node bin/terminal-code-agent.js --once "Summarize README.md"
 ```
 
 Try it against a local Ollama server with an OpenAI-compatible endpoint:
@@ -51,9 +62,28 @@ node bin/terminal-code-agent.js "Summarize README.md"
 | `-c, --config <file>` | Path to a JSON configuration file (default: `config.json`). |
 | `-w, --workspace <dir>` | Override `workspace` from the config file (resolved against the current directory). |
 | `-v, --verbose` | Print LLM requests, context trimming, tool calls and results to stderr. |
+| `-s, --stream` / `--no-stream` | Force streaming on/off for this run (default comes from `llm.stream`, which defaults to `true`). |
+| `--once` | Single-run mode: run the task (or piped stdin) once, print the answer, and exit — even on a terminal. |
+| `--chat` | Stay in chat mode after the task even when stdin is not a terminal (useful for scripted multi-turn tests). |
 | `-h, --help` / `-V, --version` | Help / version. |
 
-Exit codes: `2` configuration error, `3` LLM error, `4` agent error (e.g. step limit reached), `1` unexpected.
+Exit codes: `2` configuration error, `3` LLM error, `4` agent error (e.g. step limit reached), `1` unexpected, `130` interrupted.
+
+### Modes: chat vs single-run
+
+- **Terminal (stdin is a TTY): chat mode.** The agent starts an interactive session and stays open. If a task argument was given it runs first, then the `> ` prompt accepts follow-up messages. History is kept across turns, so later messages can refer back to earlier ones and to files/commands from previous turns (older messages are dropped only when `contextLimit` requires it; see [Context limit](#context-limit)). Type `/exit` (or `/quit`, or press Ctrl-D) to leave. Ctrl-C while a task is running interrupts just that task and returns you to the prompt without exiting; Ctrl-C at an idle prompt exits the chat.
+- **Not a terminal (piped/redirected stdin): single-run mode.** The task is taken from the task argument or read from stdin, run once, the answer is written to stdout, and the process exits. This keeps `echo "..." | terminal-code-agent` and CI usage simple. Pass `--chat` to force the persistent chat loop with piped input, or `--once` to force single-run on a terminal.
+
+Chat commands (in chat mode):
+
+| Command | Meaning |
+| --- | --- |
+| `/help` | Show chat command help. |
+| `/new` (also `/reset`, `/clear`) | Start a new conversation; history is cleared and the next message begins fresh with your configured instructions. |
+| `/stream [on\|off]` | Show or toggle streaming for subsequent requests. |
+| `/exit` (also `/quit`) | Leave the chat. Ctrl-D also exits. |
+
+Structured output (streamed content, final answers) goes to stdout; tool-call notices, errors, and (with `--verbose`) progress events go to stderr. In chat mode an error on one turn (LLM failure, step limit, etc.) is printed and the session continues with the next message.
 
 ## Programmatic use
 
@@ -75,14 +105,25 @@ const config = await loadConfig({
   },
 });
 
-const agent = createAgent({ config });
+const agent = createAgent({
+  config,
+  onEvent: (event) => {
+    if (event.type === "llm_delta") process.stdout.write(event.text); // streamed tokens
+  },
+});
 const answer = await agent.run("List every TODO comment in src/ and summarize them");
 console.log(answer);
+
+// The same agent keeps the conversation, so follow-ups see earlier turns:
+const followUp = await agent.run("Now turn those into a checklist in TODO.md");
+agent.reset(); // start a fresh conversation if needed
 ```
 
-`createAgent` also accepts `fetchImpl` (custom `fetch`, e.g. for tests or proxies) and `onEvent` (a callback receiving `llm_request`, `llm_retry`, `tool_call`, `tool_result`, `context_trimmed`, `subagent_start`, `subagent_end`, and `final` events).
+- **Streaming:** `createAgent({ stream })` overrides `config.llm.stream` (default `true`). Streamed content is emitted as `llm_delta` events (`{ type: "llm_delta", step, text }`) and the completed answer is still returned by `run()`. With `stream: false`, one non-streaming request is made per step and no `llm_delta` events fire. `run(message, { stream, signal })` can override both per call; `signal` is an `AbortSignal` that aborts the request or kills a running `execute_command` process group and rejects with an `AgentError`.
+- **Multi-turn:** `agent.messages` is the persistent conversation history (OpenAI message shape). Each `run(message)` appends the user message and the assistant/tool messages for that turn; `agent.reset()` clears it. A turn that fails before any assistant output is recorded is rolled back, leaving earlier turns intact. Subagents started via `delegate_to_subagent` always get a fresh conversation.
+- `createAgent` also accepts `fetchImpl` (custom `fetch`, e.g. for tests or proxies) and `onEvent` (receiving `llm_request`, `llm_delta`, `llm_response`, `llm_retry`, `tool_call`, `tool_result`, `context_trimmed`, `subagent_start`, `subagent_end`, `assistant`, and `final` events; subagent events carry `agentDepth`).
 
-Lower-level pieces are exported too: `resolveConfig`, `trimMessages`, `estimateTokens`, `chatCompletion`, `createTools`, and the error classes.
+Lower-level pieces are exported too: `resolveConfig`, `trimMessages`, `estimateTokens`, `chatCompletion`, `streamChatCompletion`, `createTools`, and the error classes.
 
 ## Configuration
 
@@ -101,6 +142,7 @@ Configuration is a JSON object, supplied as a file (`loadConfig({ configFile })`
 | `llm.headers` | `object<string,string>` | no | `{}` | Extra request headers. `Authorization` is only added from the key if not already present (case-insensitive). |
 | `llm.timeoutMs` | `integer ≥ 1` | no | `120000` | Per-request timeout in milliseconds. |
 | `llm.maxRetries` | `integer 0–10` | no | `0` | Retries for network errors and retryable HTTP statuses (408, 409, 425, 429, 5xx) with exponential backoff. |
+| `llm.stream` | `boolean` | no | `true` | Stream responses with `"stream": true` and Server-Sent Events. Set to `false` to wait for the full JSON response. The CLI `--stream`/`--no-stream` flags and `createAgent({ stream })` override this. |
 | `contextLimit` | `integer ≥ 1` | no | `128000` | Context budget in **tokens** (see [Context limit](#context-limit)). |
 | `workspace` | `string` | no | `"."` | Directory the tools operate in and `execute_command` runs in. Relative to the config file's directory (or `baseDir`). Must exist. |
 | `maxSteps` | `integer ≥ 1` | no | `24` | Maximum LLM calls for the top-level agent before failing with an agent error. |
@@ -145,14 +187,16 @@ Configuration is a JSON object, supplied as a file (`loadConfig({ configFile })`
 }
 ```
 
-and expects a standard chat-completions response: `{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[…]}}]}`. Both string `content` and content-part arrays are accepted; tool arguments may be a JSON string or object. Requests are **non-streaming** (`"stream": false`). Tests can pass any `fetchImpl` to `chatCompletion`/`createAgent`.
+and expects a standard chat-completions response: `{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[…]}}]}`. Both string `content` and content-part arrays are accepted; tool arguments may be a JSON string or object.
+
+**Streaming:** with `llm.stream: true` (the default) requests set `"stream": true` and the client reads `text/event-stream` Server-Sent Events — `data: {"choices":[{"delta":{…}}]}` chunks terminated by `data: [DONE]`. Content deltas are emitted as they arrive; tool-call fragments are reassembled per index into complete tool calls (`id`, `name`, `arguments`). Comments (`: keep-alive`), `event:`/`id:` lines, and missing `[DONE]` markers are tolerated. If a server ignores `stream: true` and answers with a plain JSON completion, that response is accepted and emitted as a single delta. With `stream: false`, requests send `"stream": false` and expect a single JSON body. `llm.timeoutMs` bounds the whole request when non-streaming and the connection setup plus inactivity between chunks when streaming. Tests can pass any `fetchImpl` to `chatCompletion`/`streamChatCompletion`/`createAgent`.
 
 ## Context limit
 
 `contextLimit` is the total conversation budget in **tokens**, covering the system message (your instruction files), user messages, assistant messages, and tool results sent to the LLM.
 
 - **Unit:** tokens. There is no tokenizer dependency, so counts are deterministic estimates: `ceil(UTF-8 bytes / 4)` (`CHARS_PER_TOKEN = 4`) per string / JSON payload, plus `4` tokens overhead per message. This is the usual rule of thumb and errs on the safe side for English prose and source code.
-- **Behavior:** before every LLM request, messages are trimmed to fit `contextLimit`:
+- **Behavior:** before every LLM request (including every turn of a multi-turn chat, whose full history is sent), messages are trimmed to fit `contextLimit`:
   1. Leading `system` message(s) (your instruction files) are always kept intact.
   2. The first user message (the task prompt) is pinned when it fits alongside the system message, so a large tool result can never push the original task out of context.
   3. Assistant tool-call messages and their matching `tool` results are kept or dropped as an atomic group, so an orphaned tool result is never sent.
@@ -182,6 +226,7 @@ Configuration problems throw `ConfigError` (CLI exit code 2) with a specific mes
 - `instructions` not an array, non-string entries;
 - missing instruction file, instruction path is a directory, permission denied;
 - `llm.apiKeyEnv` referencing an unset/empty variable; both `apiKey` and `apiKeyEnv` set;
+- `llm.stream` not a boolean;
 - `workspace` not existing or not a directory;
 - instructions larger than `contextLimit`.
 
@@ -193,7 +238,7 @@ Runtime errors use `LlmError` (network failure, timeout, non-2xx response, inval
 npm test
 ```
 
-The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, and a full agent loop.
+The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, error recovery, `--once`/`--chat`).
 
 ## Project layout
 

@@ -11,7 +11,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   commandTimeoutMs: 30_000,
   maxToolOutputChars: 24_000,
   subagent: Object.freeze({ maxDepth: 2, maxSteps: 12 }),
-  llm: Object.freeze({ timeoutMs: 120_000, maxRetries: 0 }),
+  llm: Object.freeze({ timeoutMs: 120_000, maxRetries: 0, stream: true }),
 });
 
 const TOP_LEVEL_KEYS = new Set([
@@ -25,7 +25,7 @@ const TOP_LEVEL_KEYS = new Set([
   "subagent",
 ]);
 
-const LLM_KEYS = new Set(["url", "model", "apiKey", "apiKeyEnv", "headers", "timeoutMs", "maxRetries"]);
+const LLM_KEYS = new Set(["url", "model", "apiKey", "apiKeyEnv", "headers", "timeoutMs", "maxRetries", "stream"]);
 const SUBAGENT_KEYS = new Set(["maxDepth", "maxSteps"]);
 
 function isPlainObject(value) {
@@ -152,6 +152,16 @@ function normalizeLlm(rawLlm, env, sourceLabel) {
     max: 10,
   });
 
+  let stream = DEFAULT_CONFIG.llm.stream;
+  if (rawLlm.stream !== undefined) {
+    if (typeof rawLlm.stream !== "boolean") {
+      throw new ConfigError(
+        `Invalid configuration: llm.stream must be a boolean. Received ${JSON.stringify(rawLlm.stream)}.`,
+      );
+    }
+    stream = rawLlm.stream;
+  }
+
   return {
     url: rawLlm.url,
     model,
@@ -159,6 +169,7 @@ function normalizeLlm(rawLlm, env, sourceLabel) {
     headers,
     timeoutMs,
     maxRetries,
+    stream,
   };
 }
 

@@ -9,6 +9,11 @@ export {
   CHARS_PER_TOKEN,
   MESSAGE_OVERHEAD_TOKENS,
 } from "./context.js";
-export { chatCompletion, parseChatCompletion, normalizeAssistantMessage } from "./llm.js";
+export {
+  chatCompletion,
+  streamChatCompletion,
+  parseChatCompletion,
+  normalizeAssistantMessage,
+} from "./llm.js";
 export { createTools, toOpenAiTools, runTool } from "./tools/index.js";
 export { ConfigError, LlmError, ToolError, AgentError } from "./errors.js";
