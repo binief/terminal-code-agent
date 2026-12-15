@@ -265,6 +265,39 @@ test("CLI chat mode supports /new, /help, unknown commands, and continues after 
   assert.deepEqual(afterReset, [{ role: "user", content: "after reset" }]);
 });
 
+test("CLI chat mode resumes an interrupted or failed task with /continue", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) return toolCallsResponse([{ id: "c1", name: "search", arguments: { pattern: "zzz" } }]);
+    if (index === 1) return { status: 500, body: { error: "temporary failure" } };
+    return textResponse(`done ${index + 1}`);
+  });
+  t.after(() => server.close());
+  await fs.writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } }),
+    "utf8",
+  );
+
+  const input = ["/continue", "long task", "/continue", "/continue", "/exit"].join("\n") + "\n";
+  const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /Nothing to continue: the last task finished/);
+  assert.match(result.stderr, /HTTP 500.*Type \/continue to resume, or \/new to start over\./);
+  assert.match(result.stdout, /done 3/);
+  // The resume request keeps the recorded progress and appends the continue message.
+  const resumed = server.requests[2].body.messages;
+  assert.deepEqual(
+    resumed.map((m) => m.role),
+    ["user", "assistant", "tool", "user", "system"],
+  );
+  assert.equal(resumed[0].content, "long task");
+  assert.equal(resumed[3].content, "Continue the interrupted work from where it stopped.");
+  // After a successful resume there is nothing left to continue.
+  assert.equal((result.stderr.match(/Nothing to continue/g) ?? []).length, 2);
+  assert.equal(server.requests.length, 3);
+});
+
 test("CLI chat mode with a task argument runs the task then reads follow-ups", async (t) => {
   const dir = await makeTempDir(t);
   const server = await startMockLlm((body, index) => textResponse(`turn ${index + 1}`));
@@ -380,4 +413,104 @@ test("CLI prints parallel batch tool calls up-front and still handles them in or
   const i3 = stderr.indexOf('· search: "2" glob=*.txt');
   assert.ok(i1 !== -1 && i2 !== -1 && i3 !== -1, stderr);
   assert.ok(i1 < i2 && i2 < i3);
+});
+
+test("CLI shows subagent lifecycle lines and tags nested tool calls with the subagent id", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "x.txt"), "hello\n", "utf8");
+  const server = await startMockLlm((body) => {
+    const userMessage = body.messages.find((m) => m.role === "user")?.content ?? "";
+    const tools = body.messages.filter((m) => m.role === "tool");
+    if (userMessage === "SINGLE SUB") {
+      if (tools.length === 0) {
+        return toolCallsResponse([{ id: "s1", name: "read_file", arguments: { path: "x.txt" } }]);
+      }
+      return textResponse("single report");
+    }
+    if (tools.length === 0) {
+      return toolCallsResponse([
+        { id: "f1", name: "delegate_to_subagent", arguments: { task: "SINGLE SUB" } },
+      ]);
+    }
+    return textResponse("parent done");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }),
+    "utf8",
+  );
+
+  const result = await runCli(["go"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "parent done");
+  const stderr = result.stderr;
+  // Delegation summary line, then lifecycle with id and timings.
+  assert.match(stderr, /· delegate_to_subagent: SINGLE SUB/);
+  assert.match(stderr, /▶ sub-1 started \(1 running\): SINGLE SUB/);
+  assert.match(stderr, /✓ sub-1 finished in \d+(ms|\.\d+s): SINGLE SUB/);
+  // The subagent's tool call is visually attributed to sub-1 via a rail.
+  assert.match(stderr, /│ sub-1 · read_file: x\.txt/);
+});
+
+test("CLI shows queued/started/finished lines for parallel subagent fan-out", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm(async (body) => {
+    const userMessage = body.messages.find((m) => m.role === "user")?.content ?? "";
+    if (userMessage.startsWith("PT")) {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      return textResponse(`report ${userMessage}`);
+    }
+    const tools = body.messages.filter((m) => m.role === "tool");
+    if (tools.length === 0) {
+      return toolCallsResponse([
+        { id: "f1", name: "delegate_to_subagent", arguments: { tasks: ["PT 1", "PT 2", "PT 3"] } },
+      ]);
+    }
+    return textResponse("all done");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { maxConcurrency: 2, maxSteps: 3 } }),
+    "utf8",
+  );
+
+  const result = await runCli(["fan out"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  const stderr = result.stderr;
+  assert.match(stderr, /… sub-3 \(3\/3\) queued: PT 3 \(waiting for a free slot, max 2\)/);
+  assert.match(stderr, /▶ sub-1 \(1\/3\) started \(1 running\): PT 1/);
+  assert.match(stderr, /▶ sub-2 \(2\/3\) started \(2 running\): PT 2/);
+  assert.match(stderr, /✓ sub-1 \(1\/3\) finished in .*: PT 1/);
+  // Third starts only after one of the first two finished.
+  const firstFinish = stderr.search(/✓ sub-\d/);
+  const thirdStart = stderr.indexOf("▶ sub-3 (3/3) started");
+  assert.ok(firstFinish !== -1 && thirdStart > firstFinish);
+  assert.equal(result.stdout, "all done\n");
+});
+
+test("CLI --verbose includes subagent ids in bracketed events", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body) => {
+    const userMessage = body.messages.find((m) => m.role === "user")?.content ?? "";
+    if (userMessage === "SUB") return textResponse("sub ok");
+    const tools = body.messages.filter((m) => m.role === "tool");
+    if (tools.length === 0) {
+      return toolCallsResponse([{ id: "f1", name: "delegate_to_subagent", arguments: { task: "SUB" } }]);
+    }
+    return textResponse("verbose done");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }),
+    "utf8",
+  );
+  const result = await runCli(["--verbose", "go"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /\[subagent\] sub-1 queued|\[subagent\] sub-1 start/);
+  assert.match(result.stderr, /\[subagent\] sub-1 start \(depth 1, \d+ running\): SUB/);
+  assert.match(result.stderr, /\[llm\] \[sub-1\] request \(step 1\/\d+, ~\d+ tokens/);
+  assert.match(result.stderr, /\[subagent\] sub-1 end \(depth 1, ok, \d+(ms|\.\d+s)\): SUB/);
 });

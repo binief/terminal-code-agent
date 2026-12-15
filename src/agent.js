@@ -92,20 +92,29 @@ function createLimiter(maxConcurrency) {
     while (active < limit && queue.length > 0) {
       const { fn, resolve, reject } = queue.shift();
       active += 1;
-      Promise.resolve()
-        .then(fn)
-        .then(resolve, reject)
-        .finally(() => {
-          active -= 1;
-          pump();
-        });
+      // Invoke fn synchronously so a task that starts immediately emits its
+      // "start" event before later callers emit "queued" events.
+      let promise;
+      try {
+        promise = Promise.resolve(fn());
+      } catch (error) {
+        promise = Promise.reject(error);
+      }
+      promise.then(resolve, reject).finally(() => {
+        active -= 1;
+        pump();
+      });
     }
   };
-  return (fn) =>
+  const run = (fn) =>
     new Promise((resolve, reject) => {
       queue.push({ fn, resolve, reject });
       pump();
     });
+  run.limit = limit;
+  run.activeCount = () => active;
+  run.pendingCount = () => queue.length;
+  return run;
 }
 
 export class Agent {
@@ -118,7 +127,7 @@ export class Agent {
    * @param {boolean} [options.stream] Stream responses (defaults to config.llm.stream, which defaults to true).
    */
   constructor(options = {}) {
-    const { config, depth = 0, fetchImpl, onEvent, stream } = options ?? {};
+    const { config, depth = 0, fetchImpl, onEvent, stream, subagentIds } = options ?? {};
     if (!config || typeof config !== "object") {
       throw new AgentError("Agent requires a resolved config object. Use loadConfig() first.");
     }
@@ -127,6 +136,12 @@ export class Agent {
     this.fetchImpl = fetchImpl;
     this.onEvent = onEvent;
     this.stream = typeof stream === "boolean" ? stream : config.llm?.stream ?? true;
+    // Sequence shared by an agent and all of its nested subagents, used to
+    // label subagent events (`sub-1`, `sub-2`, ...).
+    this._subagentIds = subagentIds ?? { next: 1 };
+    // Set when the previous run was interrupted/failed, so the next run is
+    // nudged to continue from the recorded history instead of starting over.
+    this._pendingNudge = false;
     /** @type {Array<object>} Persistent conversation history (OpenAI message shape). */
     this.messages = [];
     this._initialized = false;
@@ -151,6 +166,36 @@ export class Agent {
   reset() {
     this.messages = [];
     this._initialized = false;
+    this._pendingNudge = false;
+  }
+
+  /**
+   * True when the previous `run()` was interrupted or failed after it had
+   * already made progress (at least one assistant step is recorded). The next
+   * `run()` or `continueRun()` then resumes from that history instead of
+   * starting over.
+   */
+  get canContinue() {
+    return this._pendingNudge;
+  }
+
+  /**
+   * Resume an interrupted or failed run from the recorded history.
+   *
+   * @param {{ stream?: boolean, signal?: AbortSignal, message?: string }} [options]
+   * @returns {Promise<string>}
+   */
+  async continueRun(options = {}) {
+    if (!this._pendingNudge) {
+      throw new AgentError("Nothing to continue: the previous run finished (or was rolled back before it made progress).");
+    }
+    const { message, ...rest } = options;
+    return this.run(
+      typeof message === "string" && message.trim().length > 0
+        ? message
+        : "Continue the interrupted work from where it stopped.",
+      rest,
+    );
   }
 
   emit(event) {
@@ -198,6 +243,10 @@ export class Agent {
         this.messages.splice(startIndex);
         if (!wasInitialized) this._initialized = false;
       }
+      // Keep failed/interrupted runs resumable: remember that the next run()
+      // should continue from the history that was recorded instead of redoing
+      // completed work, then surface the error as before.
+      this._pendingNudge = this.messages.slice(startIndex).some((message) => message.role === "assistant");
       throw error;
     }
   }
@@ -230,13 +279,25 @@ export class Agent {
         });
       }
 
+      const requestMessages = this._pendingNudge
+        ? [
+            ...trimmed.messages,
+            {
+              role: "system",
+              content:
+                "The previous run was interrupted or failed. Continue from where it stopped using the conversation history above; " +
+                "do not start over. Re-check current file or workspace state before repeating work that may already have been applied, " +
+                "and skip anything that already completed.",
+            },
+          ]
+        : trimmed.messages;
       this.emit({ type: "llm_request", step: step + 1, maxSteps, messages: trimmed.messages.length, tokens: trimmed.tokens, stream });
       const onRetry = (info) => this.emit({ type: "llm_retry", ...info });
       let response;
       if (stream) {
         response = await streamChatCompletion({
           llm: this.config.llm,
-          messages: trimmed.messages,
+          messages: requestMessages,
           tools: this.openAiTools,
           fetchImpl: this.fetchImpl,
           signal,
@@ -246,13 +307,14 @@ export class Agent {
       } else {
         response = await chatCompletion({
           llm: this.config.llm,
-          messages: trimmed.messages,
+          messages: requestMessages,
           tools: this.openAiTools,
           fetchImpl: this.fetchImpl,
           signal,
           onRetry,
         });
       }
+      this._pendingNudge = false;
       this.emit({ type: "llm_response", step: step + 1, usage: response.usage, finishReason: response.finishReason });
 
       const toolCalls = response.toolCalls;
@@ -379,67 +441,149 @@ export class Agent {
     return { results, aborted };
   }
 
+  _allocateSubagentId() {
+    return `sub-${this._subagentIds.next++}`;
+  }
+
   /**
-   * Run a delegated task in a fresh subagent. The subagent shares this
-   * agent's workspace, tools, and LLM settings, but gets its own fresh
-   * conversation, its own context budget (`subagent.contextLimit`), its own
-   * instructions (`subagent.instructions` when configured, else the parent's),
-   * and its own step budget (`subagent.maxSteps`).
+   * Run one delegated task in a fresh subagent (already holding a
+   * concurrency slot). The subagent shares this agent's workspace, tools,
+   * and LLM settings, but gets its own fresh conversation, its own context
+   * budget (`subagent.contextLimit`), its own instructions
+   * (`subagent.instructions` when configured, else the parent's), and its
+   * own step budget (`subagent.maxSteps`).
+   */
+  async _runSubagentNow(task, depth, meta = {}) {
+    if (depth > this.config.subagent.maxDepth) {
+      throw new AgentError(`Subagent depth ${depth} exceeds subagent.maxDepth (${this.config.subagent.maxDepth}).`);
+    }
+    const id = meta.id ?? this._allocateSubagentId();
+    const startedAt = Date.now();
+    const running = Math.max(1, this._subagentLimiter.activeCount());
+    this.emit({
+      type: "subagent_start",
+      subagentId: id,
+      id,
+      depth,
+      task,
+      index: meta.index,
+      total: meta.total,
+      running,
+    });
+    const subagent = new Agent({
+      config: buildSubagentConfig(this.config),
+      depth,
+      fetchImpl: this.fetchImpl,
+      stream: this.stream,
+      subagentIds: this._subagentIds,
+      onEvent: (event) =>
+        this.emit({
+          ...event,
+          agentDepth: event.agentDepth ?? depth,
+          subagentId: event.subagentId ?? id,
+        }),
+    });
+    try {
+      const result = await subagent.run(task);
+      this.emit({
+        type: "subagent_end",
+        subagentId: id,
+        id,
+        depth,
+        ok: true,
+        task,
+        index: meta.index,
+        total: meta.total,
+        durationMs: Date.now() - startedAt,
+        reportChars: typeof result === "string" ? result.length : 0,
+      });
+      return result;
+    } catch (error) {
+      this.emit({
+        type: "subagent_end",
+        subagentId: id,
+        id,
+        depth,
+        ok: false,
+        task,
+        index: meta.index,
+        total: meta.total,
+        durationMs: Date.now() - startedAt,
+        error: error?.message ?? String(error),
+      });
+      throw error;
+    }
+  }
+
+  /**
+   * Queue and run a subagent through the concurrency limiter
+   * (`subagent.maxConcurrency`). Emits `subagent_queued` when all slots are
+   * busy so callers can show that the task is waiting its turn.
+   */
+  _launchSubagent(task, depth, meta = {}) {
+    const id = meta.id ?? this._allocateSubagentId();
+    const limiter = this._subagentLimiter;
+    if (limiter.activeCount() >= limiter.limit) {
+      this.emit({
+        type: "subagent_queued",
+        subagentId: id,
+        id,
+        depth,
+        task,
+        index: meta.index,
+        total: meta.total,
+        maxConcurrency: limiter.limit,
+      });
+    }
+    return limiter(() => this._runSubagentNow(task, depth, { ...meta, id }));
+  }
+
+  /**
+   * Run a delegated task in a fresh subagent. Runs concurrently with other
+   * subagents up to `subagent.maxConcurrency` (queued otherwise); emits
+   * `subagent_queued` (when waiting), `subagent_start`, and `subagent_end`
+   * events tagged with a `subagentId` (`sub-1`, `sub-2`, ...).
    *
    * @param {string} task
    * @param {number} depth
+   * @param {{ id?: string, index?: number, total?: number }} [meta]
    * @returns {Promise<string>}
    */
-  async runSubagent(task, depth) {
+  async runSubagent(task, depth, meta = {}) {
     if (!this.config.subagent.enabled) {
       throw new AgentError("Subagents are disabled by configuration (subagent.enabled is false).");
     }
     if (depth > this.config.subagent.maxDepth) {
       throw new AgentError(`Subagent depth ${depth} exceeds subagent.maxDepth (${this.config.subagent.maxDepth}).`);
     }
-    this.emit({ type: "subagent_start", depth, task });
-    const subagent = new Agent({
-      config: buildSubagentConfig(this.config),
-      depth,
-      fetchImpl: this.fetchImpl,
-      stream: this.stream,
-      onEvent: (event) => this.emit({ ...event, agentDepth: depth }),
-    });
-    try {
-      const result = await subagent.run(task);
-      this.emit({ type: "subagent_end", depth, ok: true });
-      return result;
-    } catch (error) {
-      this.emit({ type: "subagent_end", depth, ok: false, error: error?.message ?? String(error) });
-      throw error;
-    }
+    return this._launchSubagent(task, depth, meta);
   }
 
   /**
-   * Run several delegated tasks as parallel subagents, bounded by
+   * Run several delegated tasks as subagents in parallel, bounded by
    * `subagent.maxConcurrency`. Each task gets its own fresh subagent and
    * context; failures are isolated per task so one failed subagent does not
-   * discard the others' reports.
+   * discard the others' reports. Tasks beyond the concurrency limit emit
+   * `subagent_queued` and start as slots free up.
    *
    * @param {string[]} tasks
    * @param {number} depth
-   * @returns {Promise<Array<{ task: string, ok: boolean, output: string, error?: string }>>}
+   * @returns {Promise<Array<{ task: string, ok: boolean, output: string, error?: string, id?: string }>>}
    */
   async runSubagents(tasks, depth) {
     if (!this.config.subagent.enabled) {
       throw new AgentError("Subagents are disabled by configuration (subagent.enabled is false).");
     }
+    const total = tasks.length;
     return Promise.all(
-      tasks.map((task) =>
-        this._subagentLimiter(async () => {
-          try {
-            const output = await this.runSubagent(task, depth);
-            return { task, ok: true, output };
-          } catch (error) {
-            return { task, ok: false, output: "", error: error?.message ?? String(error) };
-          }
-        }),
-      ),
+      tasks.map((task, i) => {
+        const index = i + 1;
+        const id = this._allocateSubagentId();
+        return this._launchSubagent(task, depth, { id, index, total }).then(
+          (output) => ({ task, ok: true, output, id }),
+          (error) => ({ task, ok: false, output: "", error: error?.message ?? String(error), id }),
+        );
+      }),
     );
   }
 }

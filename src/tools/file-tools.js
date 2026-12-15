@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 
 import { ToolError } from "../errors.js";
-import { relativeToWorkspace, resolveWorkspacePath, truncateOutput } from "./paths.js";
+import { relativeToWorkspace, resolveWorkspacePath } from "./paths.js";
 
 const MAX_READ_BYTES = 2 * 1024 * 1024;
 
@@ -14,18 +14,98 @@ function isProbablyBinary(buffer) {
   return false;
 }
 
+/**
+ * Render the selected lines as text, truncating on line boundaries when they
+ * exceed `maxChars`. A truncated result ends with a marker that states which
+ * lines were shown and the exact `offset` to pass next, so reads can be
+ * chained without gaps or overlap.
+ */
+function formatReadOutput(contentLines, { firstLineNo, totalLines, maxChars }) {
+  const fullBody = contentLines.join("\n");
+  if (fullBody.length <= maxChars) {
+    const lastShown = firstLineNo + contentLines.length - 1;
+    const nextOffset = contentLines.length > 0 && lastShown < totalLines ? lastShown + 1 : null;
+    return { text: fullBody, truncated: false, lines: contentLines.length, nextOffset };
+  }
+
+  const nextHint = (lastLineNo) =>
+    lastLineNo < totalLines ? `call read_file with offset=${lastLineNo + 1} to continue` : "end of file";
+  const marker = (lastLineNo, extra = "") =>
+    `\n\n[read_file output truncated${extra}: showing lines ${firstLineNo}-${lastLineNo} of ${totalLines}; ${nextHint(lastLineNo)}]`;
+
+  let body = "";
+  let shown = 0;
+  for (let i = 0; i < contentLines.length; i++) {
+    const candidate = (i > 0 ? "\n" : "") + contentLines[i];
+    const lastLineNo = firstLineNo + i;
+    if (body.length + candidate.length + marker(lastLineNo).length > maxChars) break;
+    body += candidate;
+    shown = i + 1;
+  }
+
+  if (shown > 0) {
+    const lastLineNo = firstLineNo + shown - 1;
+    return {
+      text: body + marker(lastLineNo),
+      truncated: true,
+      lines: shown,
+      nextOffset: lastLineNo < totalLines ? lastLineNo + 1 : null,
+    };
+  }
+
+  // Even the first line plus the marker does not fit: clip the first line and say so.
+  const lineNo = firstLineNo;
+  const line = contentLines[0] ?? "";
+  const clippedMarker = `\n\n[read_file: line ${lineNo} of ${totalLines} is ${line.length} chars and was clipped; ${nextHint(lineNo)}]`;
+  const room = Math.max(0, maxChars - clippedMarker.length);
+  return {
+    text: line.slice(0, room) + clippedMarker,
+    truncated: true,
+    lines: 1,
+    nextOffset: lineNo < totalLines ? lineNo + 1 : null,
+  };
+}
+
 export function createReadFileTool({ config }) {
+  // Per-file state for the current version of each file (keyed on mtime and
+  // size). It records the range of lines the previous windowed read actually
+  // returned, so an overlapping follow-up read is rejected with the exact
+  // offset to continue from instead of silently duplicating lines.
+  const fileState = new Map();
+
+  function stateFor(absolutePath, stats) {
+    const existing = fileState.get(absolutePath);
+    if (existing && existing.mtimeMs === stats.mtimeMs && existing.size === stats.size) {
+      return existing;
+    }
+    const fresh = { mtimeMs: stats.mtimeMs, size: stats.size, last: null };
+    fileState.set(absolutePath, fresh);
+    return fresh;
+  }
+
   return {
     name: "read_file",
     parallelSafe: true,
     description:
-      "Read the contents of a text file inside the workspace. Optionally read a slice using 1-based line numbers.",
+      "Read a text file inside the workspace. Omit offset and limit to read the whole file in one call; that is " +
+      "the normal way to inspect a file. Use offset/limit only to continue a file too large for one call: a " +
+      "truncated result ends with a marker stating which lines were shown and the exact `offset` to pass next. " +
+      "Always continue from that reported offset; never request overlapping ranges.",
     parameters: {
       type: "object",
       properties: {
         path: { type: "string", description: "Path to the file, relative to the workspace root or absolute inside it." },
-        offset: { type: "integer", minimum: 1, description: "Optional 1-based line number to start reading from." },
-        limit: { type: "integer", minimum: 1, description: "Optional maximum number of lines to return." },
+        offset: {
+          type: "integer",
+          minimum: 1,
+          description:
+            "Optional 1-based line number to start from. Omit to read the whole file. When a previous read was truncated, pass the offset reported by its marker.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          description: "Optional maximum number of lines to return. Omit to read through the end of the file.",
+        },
       },
       required: ["path"],
       additionalProperties: false,
@@ -59,7 +139,10 @@ export function createReadFileTool({ config }) {
       }
 
       const text = buffer.toString("utf8");
-      let lines = text.split(/\r?\n/);
+      const allLines = text.split(/\r?\n/);
+      const endsWithNewline = /\r?\n$/.test(text);
+      const totalLines = text.length === 0 ? 0 : endsWithNewline ? allLines.length - 1 : allLines.length;
+
       const offsetRaw = args?.offset;
       const limitRaw = args?.limit;
       if (offsetRaw !== undefined && (!Number.isInteger(offsetRaw) || offsetRaw < 1)) {
@@ -68,14 +151,75 @@ export function createReadFileTool({ config }) {
       if (limitRaw !== undefined && (!Number.isInteger(limitRaw) || limitRaw < 1)) {
         throw new ToolError("Invalid limit: expected a positive integer.");
       }
-      if (offsetRaw !== undefined || limitRaw !== undefined) {
-        const start = (offsetRaw ?? 1) - 1;
-        const end = limitRaw !== undefined ? start + limitRaw : lines.length;
-        lines = lines.slice(start, end);
+
+      const hasWindow = offsetRaw !== undefined || limitRaw !== undefined;
+      const start = (offsetRaw ?? 1) - 1;
+      if (offsetRaw !== undefined && start >= totalLines) {
+        throw new ToolError(
+          totalLines === 0
+            ? `offset ${offsetRaw} is past the end of file: ${args.path} is empty.`
+            : `offset ${offsetRaw} is past the end of file: ${args.path} has ${totalLines} line${totalLines === 1 ? "" : "s"}.`,
+        );
       }
 
-      const result = lines.join("\n");
-      return truncateOutput(result, config.maxToolOutputChars).text;
+      const state = stateFor(absolutePath, stats);
+      if (hasWindow && state.last) {
+        const reqFirst = start + 1;
+        const reqLast = limitRaw !== undefined ? Math.min(start + limitRaw, totalLines) : totalLines;
+        const { first, last, next } = state.last;
+        if (reqFirst <= last && reqLast >= first) {
+          const continueHint =
+            next === null
+              ? `The file has ${totalLines} line${totalLines === 1 ? "" : "s"}; omit offset and limit to read the whole file again.`
+              : next > totalLines
+                ? `The file has ${totalLines} line${totalLines === 1 ? "" : "s"}; omit offset and limit to read the whole file.`
+                : `Continue with offset=${next}, or omit offset and limit to read the whole file.`;
+          throw new ToolError(
+            `Overlapping read of ${args.path}: lines ${reqFirst}-${reqLast} overlap lines ${first}-${last}, which ` +
+              `the previous read_file call already returned. ${continueHint}`,
+          );
+        }
+      }
+
+      let contentLines;
+      let firstLineNo;
+      if (!hasWindow) {
+        // Whole-file read: the entire file when it fits, otherwise a prefix
+        // that ends with the exact offset for the next call.
+        contentLines = allLines.slice(0, totalLines);
+        firstLineNo = 1;
+      } else {
+        const end = limitRaw !== undefined ? start + limitRaw : allLines.length;
+        const selectedRaw = allLines.slice(start, end);
+        // A final newline leaves a trailing empty segment; it is not a line of its own.
+        const phantom = endsWithNewline && start + selectedRaw.length === allLines.length ? 1 : 0;
+        contentLines = selectedRaw.slice(0, selectedRaw.length - phantom);
+        firstLineNo = start + 1;
+      }
+
+      const formatted = formatReadOutput(contentLines, {
+        firstLineNo,
+        totalLines,
+        maxChars: config.maxToolOutputChars,
+      });
+      const shownLines = Math.max(0, formatted.lines);
+      const shownFirst = firstLineNo;
+      const shownLast = firstLineNo + shownLines - 1;
+
+      if (!hasWindow) {
+        // A whole-file read satisfies the file; a follow-up windowed read is
+        // not an overlap error (it may re-check a region). A truncated
+        // whole-file read leaves a continuation point.
+        state.last = formatted.truncated && formatted.nextOffset !== null
+          ? { first: shownFirst, last: shownLast, next: formatted.nextOffset }
+          : null;
+      } else {
+        state.last = shownLines > 0 ? { first: shownFirst, last: shownLast, next: formatted.nextOffset } : null;
+      }
+
+      // Preserve an exact trailing newline for untruncated whole-file reads.
+      if (!formatted.truncated && !hasWindow) return text;
+      return formatted.text;
     },
   };
 }

@@ -435,6 +435,68 @@ test("aborting during tool execution pairs every tool call with a result", async
   assert.equal(await agent.run("continue"), "after abort");
 });
 
+test("an interrupted run can be continued: the next request carries a resume nudge, fresh runs do not", async (t) => {
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) {
+      return toolCallsResponse([{ id: "c1", name: "execute_command", arguments: { command: "sleep 5" } }]);
+    }
+    return textResponse(`answer ${index}`);
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { commandTimeoutMs: 10_000 });
+  const agent = createAgent({ config });
+  assert.equal(agent.canContinue, false);
+  await assert.rejects(() => agent.continueRun(), /Nothing to continue/);
+
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 100);
+  await assert.rejects(() => agent.run("do the work", { signal: controller.signal }), /aborted/);
+  assert.equal(agent.canContinue, true);
+
+  assert.equal(await agent.continueRun(), "answer 1");
+  assert.equal(agent.canContinue, false);
+  const resumed = server.requests[1].body.messages;
+  // History is intact (task, assistant tool call, aborted tool result) and the
+  // resume instruction is appended after it, before the model is asked again.
+  assert.deepEqual(
+    resumed.map((m) => m.role),
+    ["user", "assistant", "tool", "user", "system"],
+  );
+  assert.equal(resumed[0].content, "do the work");
+  assert.match(resumed[2].content, /aborted: true/);
+  assert.equal(resumed[3].content, "Continue the interrupted work from where it stopped.");
+  assert.match(resumed[4].content, /interrupted or failed\. Continue from where it stopped/);
+  // The nudge is request-only; it is not persisted in the history.
+  assert.ok(!agent.messages.some((m) => m.role === "system" && /interrupted or failed/.test(m.content)));
+
+  // Subsequent runs are normal: no nudge.
+  assert.equal(await agent.run("next"), "answer 2");
+  assert.ok(!server.requests[2].body.messages.some((m) => m.role === "system"));
+
+  // A failure that made progress is also resumable via a plain follow-up run,
+  // and a custom continue message is honoured.
+  const failing = await startMockLlm((body, index) => {
+    if (index === 0) return toolCallsResponse([{ id: "x1", name: "search", arguments: { pattern: "nothing" } }]);
+    if (index === 1) return { status: 500, body: { error: "boom" } };
+    return textResponse("recovered");
+  });
+  t.after(() => failing.close());
+  const config2 = await makeConfig(t, failing.url, { llm: { url: failing.url, model: "m", stream: false, maxRetries: 0 } });
+  const agent2 = createAgent({ config: config2 });
+  await assert.rejects(() => agent2.run("search then fail"), /HTTP 500/);
+  assert.equal(agent2.canContinue, true);
+  assert.equal(await agent2.continueRun({ message: "keep going" }), "recovered");
+  const req = failing.requests.at(-1).body.messages;
+  assert.equal(req.at(-2).content, "keep going");
+  assert.equal(req.at(-1).role, "system");
+
+  // reset() discards the resumable state.
+  agent2._pendingNudge = true;
+  agent2.reset();
+  assert.equal(agent2.canContinue, false);
+});
+
 // ---------------------------------------------------------------------------
 // Multi-turn conversations
 // ---------------------------------------------------------------------------
@@ -1000,4 +1062,103 @@ test("delegate_to_subagent validates task/tasks arguments", async (t) => {
   assert.equal(await createAgent({ config }).run("validate"), "validated");
   // Validation failures never started a subagent request.
   assert.equal(server.requests.length, 2);
+});
+
+// ---------------------------------------------------------------------------
+// Subagent progress events
+// ---------------------------------------------------------------------------
+
+test("subagent events carry ids, progress, running count, and durations in order", async (t) => {
+  const dir = await makeTempDir(t);
+  let releaseFirst;
+  const firstStarted = new Promise((resolve) => (releaseFirst = resolve));
+  let startedCount = 0;
+  const server = await startMockLlm(async (body) => {
+    const userMessage = body.messages.find((m) => m.role === "user")?.content ?? "";
+    if (userMessage.startsWith("IDTASK")) {
+      startedCount += 1;
+      if (startedCount === 2) releaseFirst();
+      await Promise.race([firstStarted, new Promise((resolve) => setTimeout(resolve, 1500))]);
+      return textResponse(`report ${userMessage}`);
+    }
+    const tools = body.messages.filter((m) => m.role === "tool");
+    if (tools.length === 0) {
+      return toolCallsResponse([
+        { id: "f1", name: "delegate_to_subagent", arguments: { tasks: ["IDTASK one", "IDTASK two", "IDTASK three"] } },
+      ]);
+    }
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { subagent: { maxConcurrency: 2, maxSteps: 3 } }, dir);
+  const events = [];
+  const agent = createAgent({ config, onEvent: (e) => events.push(e) });
+  assert.equal(await agent.run("go"), "done");
+
+  const starts = events.filter((e) => e.type === "subagent_start");
+  const queued = events.filter((e) => e.type === "subagent_queued");
+  const ends = events.filter((e) => e.type === "subagent_end");
+  assert.equal(starts.length, 3);
+  assert.equal(ends.length, 3);
+  assert.equal(queued.length, 1, "the third task waits for a slot");
+  assert.equal(queued[0].subagentId, "sub-3");
+  assert.equal(queued[0].index, 3);
+  assert.equal(queued[0].total, 3);
+  assert.equal(queued[0].maxConcurrency, 2);
+  assert.deepEqual(
+    starts.map((e) => [e.subagentId, e.index, e.total, e.task]),
+    [
+      ["sub-1", 1, 3, "IDTASK one"],
+      ["sub-2", 2, 3, "IDTASK two"],
+      ["sub-3", 3, 3, "IDTASK three"],
+    ],
+  );
+  // First two start immediately; the third starts after one finishes.
+  assert.equal(starts[0].running, 1);
+  assert.equal(starts[1].running, 2);
+  assert.equal(starts[2].running, 2);
+  const firstEnd = events.findIndex((e) => e.type === "subagent_end");
+  const thirdStart = events.findIndex((e) => e.type === "subagent_start" && e.subagentId === "sub-3");
+  assert.ok(firstEnd < thirdStart, "third subagent starts only after a slot frees up");
+  for (const end of ends) {
+    assert.equal(end.ok, true);
+    assert.ok(Number.isFinite(end.durationMs) && end.durationMs >= 0);
+    assert.equal(typeof end.task, "string");
+    assert.ok(end.reportChars > 0);
+  }
+  assert.deepEqual(ends.map((e) => e.subagentId).sort(), ["sub-1", "sub-2", "sub-3"]);
+
+  // Events emitted from inside a subagent are tagged with its id.
+  const inner = events.find((e) => e.type === "llm_request" && e.agentDepth === 1);
+  assert.ok(inner);
+  assert.match(inner.subagentId, /^sub-[123]$/);
+});
+
+test("sequential tasks (parallel:false) emit start/end back-to-back with no queuing", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body) => {
+    const userMessage = body.messages.find((m) => m.role === "user")?.content ?? "";
+    if (userMessage.startsWith("SEQTASK")) return textResponse(`r ${userMessage}`);
+    const tools = body.messages.filter((m) => m.role === "tool");
+    if (tools.length === 0) {
+      return toolCallsResponse([
+        {
+          id: "f1",
+          name: "delegate_to_subagent",
+          arguments: { tasks: ["SEQTASK a", "SEQTASK b"], parallel: false },
+        },
+      ]);
+    }
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { subagent: { maxConcurrency: 4, maxSteps: 3 } }, dir);
+  const events = [];
+  assert.equal(await createAgent({ config, onEvent: (e) => events.push(e) }).run("go"), "done");
+  const lifecycle = events
+    .filter((e) => ["subagent_queued", "subagent_start", "subagent_end"].includes(e.type) && e.agentDepth === undefined)
+    .map((e) => `${e.type}:${e.subagentId}`);
+  assert.deepEqual(lifecycle, ["subagent_start:sub-1", "subagent_end:sub-1", "subagent_start:sub-2", "subagent_end:sub-2"]);
 });
