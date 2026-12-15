@@ -1,0 +1,260 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { createTools, runTool, toOpenAiTools } from "../src/tools/index.js";
+
+function makeConfig(workspace, overrides = {}) {
+  return {
+    workspace,
+    maxToolOutputChars: 24_000,
+    commandTimeoutMs: 5_000,
+    subagent: { maxDepth: 1, maxSteps: 3 },
+    ...overrides,
+  };
+}
+
+async function makeWorkspace(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tca-tools-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function toolByName(tools, name) {
+  return tools.find((tool) => tool.name === name);
+}
+
+test("exactly five tools are exposed with OpenAI-compatible schemas", async (t) => {
+  const workspace = await makeWorkspace(t);
+  const tools = createTools({ config: makeConfig(workspace), runSubagent: async () => "ok" });
+  assert.deepEqual(
+    tools.map((tool) => tool.name),
+    ["read_file", "create_or_edit_file", "search", "execute_command", "delegate_to_subagent"],
+  );
+  const openAi = toOpenAiTools(tools);
+  assert.equal(openAi.length, 5);
+  for (const entry of openAi) {
+    assert.equal(entry.type, "function");
+    assert.equal(typeof entry.function.description, "string");
+    assert.equal(entry.function.parameters.type, "object");
+  }
+});
+
+test("read_file reads text, supports offset/limit, and rejects bad paths", async (t) => {
+  const workspace = await makeWorkspace(t);
+  await fs.writeFile(path.join(workspace, "hello.txt"), "one\ntwo\nthree\nfour\n", "utf8");
+  await fs.mkdir(path.join(workspace, "sub"));
+  await fs.writeFile(path.join(workspace, "sub", "nested.txt"), "nested content", "utf8");
+  await fs.writeFile(path.join(workspace, "bin.dat"), Buffer.from([0x00, 0x01, 0x02, 0x41]));
+
+  const tools = createTools({ config: makeConfig(workspace), runSubagent: async () => "" });
+  const read = toolByName(tools, "read_file");
+
+  assert.equal(await read.execute({ path: "hello.txt" }), "one\ntwo\nthree\nfour\n");
+  assert.equal(await read.execute({ path: "sub/nested.txt" }), "nested content");
+  assert.equal(await read.execute({ path: path.join(workspace, "hello.txt") }), "one\ntwo\nthree\nfour\n");
+  assert.equal(await read.execute({ path: "hello.txt", offset: 2, limit: 2 }), "two\nthree");
+
+  await assert.rejects(() => read.execute({ path: "nope.txt" }), /File not found/);
+  await assert.rejects(() => read.execute({ path: "sub" }), /is a directory/);
+  await assert.rejects(() => read.execute({ path: "../outside.txt" }), /outside the workspace/);
+  await assert.rejects(() => read.execute({ path: "/etc/passwd" }), /outside the workspace/);
+  await assert.rejects(() => read.execute({ path: "bin.dat" }), /binary/);
+  await assert.rejects(() => read.execute({ path: "" }), /non-empty string path/);
+  await assert.rejects(() => read.execute({ path: "hello.txt", offset: 0 }), /positive integer/);
+  await assert.rejects(() => read.execute({ path: "hello.txt", limit: -2 }), /positive integer/);
+});
+
+test("read_file respects maxToolOutputChars", async (t) => {
+  const workspace = await makeWorkspace(t);
+  await fs.writeFile(path.join(workspace, "large.txt"), "a".repeat(500), "utf8");
+  const tools = createTools({
+    config: makeConfig(workspace, { maxToolOutputChars: 100 }),
+    runSubagent: async () => "",
+  });
+  const output = await toolByName(tools, "read_file").execute({ path: "large.txt" });
+  assert.ok(output.length > 100);
+  assert.ok(output.startsWith("a".repeat(100)));
+  assert.match(output, /output truncated: 500 characters total/);
+});
+
+test("create_or_edit_file creates, overwrites, and edits files", async (t) => {
+  const workspace = await makeWorkspace(t);
+  const tools = createTools({ config: makeConfig(workspace), runSubagent: async () => "" });
+  const edit = toolByName(tools, "create_or_edit_file");
+
+  const created = await edit.execute({ path: "deep/dir/new.txt", content: "hello world" });
+  assert.match(created, /^Created deep\/dir\/new\.txt/);
+  assert.equal(await fs.readFile(path.join(workspace, "deep/dir/new.txt"), "utf8"), "hello world");
+
+  const overwritten = await edit.execute({ path: "deep/dir/new.txt", content: "completely new" });
+  assert.match(overwritten, /^Wrote deep\/dir\/new\.txt/);
+  assert.equal(await fs.readFile(path.join(workspace, "deep/dir/new.txt"), "utf8"), "completely new");
+
+  const edited = await edit.execute({ path: "deep/dir/new.txt", old_text: "completely", new_text: "brand" });
+  assert.equal(edited, "Edited deep/dir/new.txt (1 replacement).");
+  assert.equal(await fs.readFile(path.join(workspace, "deep/dir/new.txt"), "utf8"), "brand new");
+
+  // Multiple occurrences require replace_all.
+  await edit.execute({ path: "dup.txt", content: "x x x" });
+  await assert.rejects(
+    () => edit.execute({ path: "dup.txt", old_text: "x", new_text: "y" }),
+    /matches 3 locations/,
+  );
+  await edit.execute({ path: "dup.txt", old_text: "x", new_text: "y", replace_all: true });
+  assert.equal(await fs.readFile(path.join(workspace, "dup.txt"), "utf8"), "y y y");
+
+  // Deleting matched text with an empty replacement.
+  await edit.execute({ path: "dup.txt", old_text: " y", new_text: "", replace_all: true });
+  assert.equal(await fs.readFile(path.join(workspace, "dup.txt"), "utf8"), "y");
+
+  await assert.rejects(() => edit.execute({ path: "missing.txt", old_text: "a", new_text: "b" }), /does not exist/);
+  await assert.rejects(() => edit.execute({ path: "dup.txt", old_text: "zzz", new_text: "b" }), /not found/);
+  await assert.rejects(() => edit.execute({ path: "dup.txt" }), /Nothing to do/);
+  await assert.rejects(
+    () => edit.execute({ path: "dup.txt", content: "a", old_text: "y", new_text: "z" }),
+    /not both/,
+  );
+  await assert.rejects(() => edit.execute({ path: "dup.txt", old_text: "", new_text: "z" }), /non-empty string/);
+  await assert.rejects(() => edit.execute({ path: "../escape.txt", content: "x" }), /outside the workspace/);
+  await assert.rejects(() => edit.execute({ path: ".", content: "x" }), /workspace directory itself/);
+});
+
+test("search finds content literally, case-insensitively, and by regex; lists by glob", async (t) => {
+  const workspace = await makeWorkspace(t);
+  await fs.mkdir(path.join(workspace, "src"), { recursive: true });
+  await fs.mkdir(path.join(workspace, "node_modules", "pkg"), { recursive: true });
+  await fs.writeFile(path.join(workspace, "README.md"), "Hello World\nsecond line\n", "utf8");
+  await fs.writeFile(path.join(workspace, "src", "app.js"), "function hello() {}\nconst x = 42;\n", "utf8");
+  await fs.writeFile(path.join(workspace, "src", "util.ts"), "export const helloWorld = 1;\n", "utf8");
+  await fs.writeFile(path.join(workspace, "node_modules", "pkg", "index.js"), "hello from deps\n", "utf8");
+  await fs.writeFile(path.join(workspace, "binary.bin"), Buffer.from([0, 104, 101, 108, 108, 111]));
+
+  const tools = createTools({ config: makeConfig(workspace), runSubagent: async () => "" });
+  const search = toolByName(tools, "search");
+
+  const literal = await search.execute({ pattern: "hello" });
+  assert.match(literal, /README\.md:1: Hello World/);
+  assert.match(literal, /src\/app\.js:1: function hello/);
+  assert.match(literal, /src\/util\.ts:1: export const helloWorld/);
+  assert.ok(!literal.includes("node_modules"));
+  assert.ok(!literal.includes("binary.bin"));
+
+  const sensitive = await search.execute({ pattern: "Hello", caseSensitive: true });
+  assert.match(sensitive, /README\.md:1/);
+  assert.ok(!sensitive.includes("src/app.js"));
+
+  const regex = await search.execute({ pattern: "x = \\d+", regex: true });
+  assert.match(regex, /src\/app\.js:2: const x = 42;/);
+
+  const scoped = await search.execute({ pattern: "hello", path: "src" });
+  assert.ok(scoped.includes("src/app.js"));
+  assert.ok(!scoped.includes("README.md"));
+
+  const globbed = await search.execute({ pattern: "hello", glob: "*.ts" });
+  assert.ok(globbed.includes("src/util.ts"));
+  assert.ok(!globbed.includes("src/app.js"));
+
+  const listing = await search.execute({ glob: "*.js" });
+  assert.match(listing, /src\/app\.js/);
+  assert.ok(!listing.includes("node_modules"));
+
+  const listingAll = await search.execute({ glob: "src/*" });
+  assert.match(listingAll, /src\/app\.js/);
+  assert.match(listingAll, /src\/util\.ts/);
+
+  const none = await search.execute({ pattern: "definitely-not-present" });
+  assert.match(none, /No matches/);
+
+  const noneListed = await search.execute({ glob: "*.nope" });
+  assert.equal(noneListed, "No files found.");
+
+  await assert.rejects(() => search.execute({ pattern: "(", regex: true }), /Invalid regular expression/);
+  await assert.rejects(() => search.execute({ pattern: "x", maxResults: 0 }), /Invalid maxResults/);
+  await assert.rejects(() => search.execute({ pattern: "x", path: "missing-dir" }), /Search path not found/);
+  await assert.rejects(() => search.execute({ pattern: "x", path: "../" }), /outside the workspace/);
+
+  const capped = await search.execute({ pattern: "hello", maxResults: 1 });
+  assert.match(capped, /\(1 match shown, \d+ more;/);
+});
+
+test("execute_command runs in the workspace, reports exit codes, and enforces timeout", async (t) => {
+  const workspace = await makeWorkspace(t);
+  const tools = createTools({
+    config: makeConfig(workspace, { commandTimeoutMs: 2000 }),
+    runSubagent: async () => "",
+  });
+  const exec = toolByName(tools, "execute_command");
+
+  const ok = await exec.execute({ command: "pwd && echo hi && echo err >&2" });
+  assert.match(ok, /exit_code: 0/);
+  assert.ok(ok.includes(path.resolve(workspace)), "cwd is the workspace");
+  assert.match(ok, /stdout:\n.*\nhi/);
+  assert.match(ok, /stderr:\nerr/);
+
+  const failing = await exec.execute({ command: "exit 7" });
+  assert.match(failing, /exit_code: 7/);
+  assert.match(failing, /\(no output\)/);
+
+  const silent = await exec.execute({ command: "true" });
+  assert.match(silent, /exit_code: 0/);
+
+  const timedOut = await exec.execute({ command: "sleep 5", timeoutMs: 150 });
+  assert.match(timedOut, /timed_out: true \(killed after 150ms\)/);
+
+  await assert.rejects(() => exec.execute({ command: "" }), /non-empty string/);
+  await assert.rejects(() => exec.execute({ command: "true", timeoutMs: 0 }), /Invalid timeoutMs/);
+  await assert.rejects(() => exec.execute({ command: "true", timeoutMs: 10_000_000 }), /Invalid timeoutMs/);
+});
+
+test("delegate_to_subagent forwards task, validates input, and enforces maxDepth", async (t) => {
+  const workspace = await makeWorkspace(t);
+  const calls = [];
+  const tools = createTools({
+    config: makeConfig(workspace, { subagent: { maxDepth: 1, maxSteps: 3 } }),
+    depth: 0,
+    runSubagent: async (task, depth) => {
+      calls.push({ task, depth });
+      return `report for: ${task}`;
+    },
+  });
+  const delegate = toolByName(tools, "delegate_to_subagent");
+
+  assert.equal(await delegate.execute({ task: "  investigate x  " }), "report for: investigate x");
+  assert.deepEqual(calls, [{ task: "investigate x", depth: 1 }]);
+
+  await assert.rejects(() => delegate.execute({ task: "   " }), /non-empty string/);
+  await assert.rejects(() => delegate.execute({}), /non-empty string/);
+
+  // A subagent at maxDepth cannot delegate further.
+  const nestedTools = createTools({
+    config: makeConfig(workspace, { subagent: { maxDepth: 1, maxSteps: 3 } }),
+    depth: 1,
+    runSubagent: async () => "should not run",
+  });
+  await assert.rejects(
+    () => toolByName(nestedTools, "delegate_to_subagent").execute({ task: "more" }),
+    /Delegation limit reached: subagent\.maxDepth is 1/,
+  );
+});
+
+test("runTool wraps errors and validates tool arguments", async (t) => {
+  const workspace = await makeWorkspace(t);
+  const tools = createTools({ config: makeConfig(workspace), runSubagent: async () => "" });
+
+  const unknown = await runTool(tools, "delete_everything", {});
+  assert.equal(unknown.ok, false);
+  assert.match(unknown.output, /Unknown tool "delete_everything".*read_file, create_or_edit_file, search, execute_command, delegate_to_subagent/);
+
+  const parseError = await runTool(tools, "read_file", { __parseError: "Invalid JSON in tool arguments: {" });
+  assert.deepEqual(parseError, { ok: false, output: "Invalid JSON in tool arguments: {" });
+
+  const missing = await runTool(tools, "read_file", {});
+  assert.equal(missing.ok, false);
+  assert.match(missing.output, /^Error: Invalid path/);
+
+  const good = await runTool(tools, "create_or_edit_file", { path: "ok.txt", content: "ok" });
+  assert.equal(good.ok, true);
+});

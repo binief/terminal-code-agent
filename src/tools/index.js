@@ -1,0 +1,71 @@
+import { ToolError } from "../errors.js";
+import { createReadFileTool, createCreateOrEditFileTool } from "./file-tools.js";
+import { createSearchTool } from "./search.js";
+import { createExecuteCommandTool } from "./shell.js";
+import { createDelegateTool } from "./subagent.js";
+
+export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./paths.js";
+
+/**
+ * Create the agent's tool set. There are exactly five tools, grouped into the
+ * categories: read files, create/edit files, search, execute commands, and
+ * delegate to subagents.
+ *
+ * @param {{ config: object, depth?: number, runSubagent: (task: string, depth: number) => Promise<string> }} options
+ */
+export function createTools({ config, depth = 0, runSubagent }) {
+  const tools = [
+    createReadFileTool({ config }),
+    createCreateOrEditFileTool({ config }),
+    createSearchTool({ config }),
+    createExecuteCommandTool({ config }),
+    createDelegateTool({ config, depth, runSubagent }),
+  ];
+  return tools;
+}
+
+/**
+ * Convert tools to the OpenAI-compatible `tools` request payload.
+ * @param {Array<{name: string, description: string, parameters: object}>} tools
+ */
+export function toOpenAiTools(tools) {
+  return tools.map((tool) => ({
+    type: "function",
+    function: {
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+    },
+  }));
+}
+
+/**
+ * Execute a tool by name and return a string result. Tool errors are caught
+ * and returned as a structured failure message so the model can recover.
+ *
+ * @param {Array<{name: string, execute: (args: object) => Promise<string>}>} tools
+ * @param {string} name
+ * @param {object} args
+ * @returns {Promise<{ ok: boolean, output: string }>}
+ */
+export async function runTool(tools, name, args) {
+  const tool = tools.find((candidate) => candidate.name === name);
+  if (!tool) {
+    return {
+      ok: false,
+      output: `Unknown tool "${name}". Available tools: ${tools.map((t) => t.name).join(", ")}.`,
+    };
+  }
+  if (args && typeof args === "object" && Object.prototype.hasOwnProperty.call(args, "__parseError")) {
+    return { ok: false, output: args.__parseError };
+  }
+  try {
+    const output = await tool.execute(args ?? {});
+    return { ok: true, output: typeof output === "string" ? output : JSON.stringify(output) };
+  } catch (error) {
+    if (error instanceof ToolError) {
+      return { ok: false, output: `Error: ${error.message}` };
+    }
+    return { ok: false, output: `Error: ${error?.message ?? String(error)}` };
+  }
+}
