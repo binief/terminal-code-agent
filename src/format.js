@@ -24,6 +24,12 @@ export function summarizeToolCall(name, args = {}) {
   const a = args && typeof args === "object" ? args : {};
   switch (name) {
     case "read_file": {
+      if (typeof a.purpose === "string") {
+        const target = Array.isArray(a.paths)
+          ? `${a.paths.length} file${a.paths.length === 1 ? "" : "s"}: ${clip(a.paths.join(", "), 60)}`
+          : clip(a.path, 60);
+        return `${target} — ${clip(a.purpose, 70)}`;
+      }
       const path = clip(a.path, 70);
       if (Number.isInteger(a.offset) || Number.isInteger(a.limit)) {
         const start = Number.isInteger(a.offset) ? a.offset : 1;

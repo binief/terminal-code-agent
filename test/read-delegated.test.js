@@ -1,0 +1,276 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { createAgent } from "../src/agent.js";
+import { resolveConfig } from "../src/config.js";
+import { ConfigError } from "../src/errors.js";
+import { chunkLines, DEFAULT_READ_PROMPT } from "../src/tools/read-delegated.js";
+import { startMockLlm, textResponse, toolCallsResponse } from "../test-support/mock-llm.js";
+
+async function makeTempDir(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tca-read-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function makeConfig(t, llmUrl, extra = {}, dir) {
+  const workspace = dir ?? (await makeTempDir(t));
+  return resolveConfig(
+    { llm: { url: llmUrl, model: "mock-model", stream: false, timeoutMs: 5_000 }, workspace, ...extra },
+    { baseDir: workspace },
+  );
+}
+
+const isReaderRequest = (body) => !body.tools || body.tools.length === 0;
+const readTool = (agent) => agent.tools.find((tool) => tool.name === "read_file");
+
+test("top-level read_file goes through a reader subagent that returns only purpose-relevant details", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "instr.md"), "MAIN RULES", "utf8");
+  await fs.writeFile(
+    path.join(dir, "db.py"),
+    ["import os", "", "def connect(url):", "    return Driver(url)", "", "def close(conn):", "    conn.close()", ""].join("\n"),
+    "utf8",
+  );
+  const server = await startMockLlm((body) => {
+    if (isReaderRequest(body)) {
+      return textResponse("connect(url) is defined at line 3 and returns Driver(url) (line 4).");
+    }
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    if (toolMessages.length === 0) {
+      return toolCallsResponse([
+        { id: "r1", name: "read_file", arguments: { path: "db.py", purpose: "What does connect() return? Cite the line." } },
+      ]);
+    }
+    return textResponse(`answer: ${toolMessages[0].content}`);
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { instructions: ["instr.md"] }, dir);
+  const events = [];
+  const agent = createAgent({ config, onEvent: (e) => events.push(e) });
+  assert.equal(readTool(agent).delegated, true);
+  assert.deepEqual(readTool(agent).parameters.required, ["purpose"]);
+
+  const answer = await agent.run("inspect db");
+  assert.equal(answer, "answer: connect(url) is defined at line 3 and returns Driver(url) (line 4).");
+
+  // The reader request: system = the (sub)agent instructions, user = prompt + numbered file; no tools offered.
+  const reader = server.requests.find((r) => isReaderRequest(r.body)).body;
+  assert.equal(reader.messages[0].role, "system");
+  assert.equal(reader.messages[0].content, "MAIN RULES");
+  const prompt = reader.messages[1].content;
+  assert.ok(prompt.startsWith(DEFAULT_READ_PROMPT.replace("{path}", "db.py").replace("{range}", "").replace("{purpose}", "What does connect() return? Cite the line.")));
+  assert.match(prompt, /\n1: import os\n2: \n3: def connect\(url\):\n4: {5}return Driver\(url\)\n/);
+  assert.match(prompt, /7: {5}conn\.close\(\)$/);
+  assert.equal(reader.stream, false);
+
+  // The main agent never saw raw file content, only the report.
+  const main = server.requests.filter((r) => !isReaderRequest(r.body)).at(-1).body;
+  const toolMsg = main.messages.find((m) => m.role === "tool");
+  assert.equal(toolMsg.content, "connect(url) is defined at line 3 and returns Driver(url) (line 4).");
+  assert.ok(!JSON.stringify(main.messages).includes("Driver(url)\\n"), "raw content must not reach the main agent");
+
+  // Lifecycle events are those of a subagent, flagged as a read.
+  const start = events.find((e) => e.type === "subagent_start");
+  assert.equal(start.kind, "read");
+  assert.equal(start.subagentId, "sub-1");
+  assert.equal(start.depth, 1);
+  assert.equal(start.task, "read db.py: What does connect() return? Cite the line.");
+  const end = events.find((e) => e.type === "subagent_end");
+  assert.equal(end.ok, true);
+  assert.equal(end.kind, "read");
+  assert.ok(events.some((e) => e.type === "llm_request" && e.subagentId === "sub-1" && e.tools.length === 0));
+});
+
+test("delegated reads reject duplicate purpose on an unchanged file, allow new purposes, and reset after edits", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "a.txt"), "alpha\nbeta\n", "utf8");
+  let readerCalls = 0;
+  const server = await startMockLlm((body) => {
+    if (isReaderRequest(body)) {
+      readerCalls += 1;
+      const purpose = body.messages.at(-1).content.match(/nothing else:\n\n(.*)\n\nRules/s)[1];
+      return textResponse(`report#${readerCalls} for "${purpose}"`);
+    }
+    return textResponse("unused");
+  });
+  t.after(() => server.close());
+  const agent = createAgent({ config: await makeConfig(t, server.url, {}, dir) });
+  const read = readTool(agent);
+
+  assert.equal(await read.execute({ path: "a.txt", purpose: "list words" }), 'report#1 for "list words"');
+  await assert.rejects(
+    () => read.execute({ path: "a.txt", purpose: "list words" }),
+    /Duplicate read of a\.txt: the file is unchanged and was already read for this exact purpose; reuse that earlier result/,
+  );
+  assert.equal(readerCalls, 1, "no second reader call for the duplicate");
+
+  // A different purpose is a new extraction (file served from the in-memory cache).
+  assert.equal(await read.execute({ path: "a.txt", purpose: "count lines" }), 'report#2 for "count lines"');
+
+  // Editing the file invalidates both caches.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await fs.writeFile(path.join(dir, "a.txt"), "alpha\nbeta\ngamma\n", "utf8");
+  assert.equal(await read.execute({ path: "a.txt", purpose: "list words" }), 'report#3 for "list words"');
+  const last = server.requests.at(-1).body.messages.at(-1).content;
+  assert.match(last, /3: gamma$/);
+
+  // Argument validation.
+  await assert.rejects(() => read.execute({ path: "a.txt" }), /Invalid purpose/);
+  await assert.rejects(() => read.execute({ purpose: "x" }), /Invalid path/);
+  await assert.rejects(() => read.execute({ path: "a.txt", paths: ["a.txt"], purpose: "x" }), /either `path`.*or `paths`/);
+  await assert.rejects(() => read.execute({ paths: [], purpose: "x" }), /Invalid paths/);
+  await assert.rejects(() => read.execute({ path: "nope.txt", purpose: "x" }), /File not found: nope\.txt/);
+  await assert.rejects(() => read.execute({ path: "../outside", purpose: "x" }), /outside|workspace/i);
+});
+
+test("large files are split into non-overlapping chunks that each get their own reader subagent", async (t) => {
+  const dir = await makeTempDir(t);
+  const lines = Array.from({ length: 400 }, (_, i) => `line ${String(i + 1).padStart(3, "0")} ${"x".repeat(40)}`);
+  await fs.writeFile(path.join(dir, "big.log"), lines.join("\n") + "\n", "utf8");
+  const server = await startMockLlm(async (body) => {
+    if (isReaderRequest(body)) {
+      const content = body.messages.at(-1).content;
+      const range = content.match(/\(lines (\d+)-(\d+) of (\d+)\)/);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      return textResponse(`chunk ${range[1]}-${range[2]}/${range[3]} ok`);
+    }
+    return textResponse("unused");
+  });
+  t.after(() => server.close());
+
+  // ~400 lines * ~60 bytes = ~24k bytes = ~6k tokens; a 3000-token reader
+  // context forces several chunks.
+  const config = await makeConfig(t, server.url, { subagent: { contextLimit: 3000, maxConcurrency: 2 } }, dir);
+  const events = [];
+  const agent = createAgent({ config, onEvent: (e) => events.push(e) });
+  const report = await readTool(agent).execute({ path: "big.log", purpose: "find errors" });
+
+  const ranges = [...report.matchAll(/### lines (\d+)-(\d+)\nchunk \1-\2\/400 ok/g)].map((m) => [Number(m[1]), Number(m[2])]);
+  assert.ok(ranges.length >= 2, `expected multiple chunks, got ${ranges.length}`);
+  assert.equal(ranges[0][0], 1);
+  assert.equal(ranges.at(-1)[1], 400);
+  for (let i = 1; i < ranges.length; i++) {
+    assert.equal(ranges[i][0], ranges[i - 1][1] + 1, "chunks must be contiguous and non-overlapping");
+  }
+
+  // Every chunk's prompt stays within the reader budget and the numbered
+  // lines are contiguous across chunk boundaries.
+  const readerBodies = server.requests.filter((r) => isReaderRequest(r.body)).map((r) => r.body.messages.at(-1).content);
+  assert.equal(readerBodies.length, ranges.length);
+  for (const body of readerBodies) assert.ok(Buffer.byteLength(body) < 3000 * 4);
+
+  // Chunks ran through the subagent limiter (maxConcurrency 2) with (i/n) labels.
+  const starts = events.filter((e) => e.type === "subagent_start" && e.kind === "read");
+  assert.equal(starts.length, ranges.length);
+  assert.ok(starts.every((e) => e.total === ranges.length));
+  assert.ok(events.some((e) => e.type === "subagent_queued" && e.kind === "read"));
+  assert.ok(starts.every((e) => e.running <= 2));
+});
+
+test("paths reads several files in parallel for one purpose, isolating per-file failures", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "one.js"), "export const one = 1;\n", "utf8");
+  await fs.writeFile(path.join(dir, "two.js"), "export const two = 2;\n", "utf8");
+  await fs.writeFile(path.join(dir, "empty.js"), "", "utf8");
+  const server = await startMockLlm((body) => {
+    const content = body.messages.at(-1).content;
+    const file = content.match(/reading the file (\S+)/)[1];
+    return textResponse(`exports in ${file}`);
+  });
+  t.after(() => server.close());
+  const agent = createAgent({ config: await makeConfig(t, server.url, {}, dir) });
+
+  const out = await readTool(agent).execute({
+    paths: ["one.js", "two.js", "two.js", "missing.js", "empty.js"],
+    purpose: "list exports",
+  });
+  assert.match(out, /^## one\.js \(1 lines\)\nexports in one\.js/m);
+  assert.match(out, /^## two\.js \(1 lines\)\nexports in two\.js/m);
+  assert.match(out, /^## missing\.js \(failed\)\nFile not found: missing\.js/m);
+  assert.match(out, /^## empty\.js \(0 lines\)\nempty\.js is empty \(0 lines\)\./m);
+  // Duplicate path in the same call is read once; empty files need no reader.
+  assert.equal(server.requests.length, 2);
+});
+
+test("subagents read directly; delegateReads=false or disabled subagents restore the direct reader everywhere", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "n.txt"), "note\n", "utf8");
+  const server = await startMockLlm(() => textResponse("unused"));
+  t.after(() => server.close());
+
+  const main = createAgent({ config: await makeConfig(t, server.url, {}, dir) });
+  assert.equal(readTool(main).delegated, true);
+  // A subagent (depth 1 of maxDepth 2) reads directly: it is the reader.
+  const { buildSubagentConfig, Agent } = await import("../src/agent.js");
+  const sub = new Agent({ config: buildSubagentConfig(main.config), depth: 1 });
+  assert.notEqual(readTool(sub).delegated, true);
+  assert.equal(await readTool(sub).execute({ path: "n.txt" }), "note\n");
+
+  const off = createAgent({ config: await makeConfig(t, server.url, { subagent: { delegateReads: false } }, dir) });
+  assert.notEqual(readTool(off).delegated, true);
+  assert.equal(await readTool(off).execute({ path: "n.txt" }), "note\n");
+
+  const disabled = createAgent({ config: await makeConfig(t, server.url, { subagent: { enabled: false } }, dir) });
+  assert.notEqual(readTool(disabled).delegated, true);
+
+  const noDepth = createAgent({ config: await makeConfig(t, server.url, { subagent: { maxDepth: 0 } }, dir) });
+  assert.notEqual(readTool(noDepth).delegated, true);
+  assert.equal(server.requests.length, 0);
+});
+
+test("subagent.readPrompt overrides the reader prompt and is validated", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "f.txt"), "x\n", "utf8");
+  const server = await startMockLlm(() => textResponse("custom report"));
+  t.after(() => server.close());
+
+  const config = await makeConfig(
+    t,
+    server.url,
+    { subagent: { readPrompt: "FILE {path}{range} PURPOSE {purpose}\n" } },
+    dir,
+  );
+  assert.equal(config.subagent.delegateReads, true);
+  const agent = createAgent({ config });
+  assert.equal(await readTool(agent).execute({ path: "f.txt", purpose: "why" }), "custom report");
+  assert.equal(server.requests[0].body.messages.at(-1).content, "FILE f.txt PURPOSE why\n1: x");
+
+  await assert.rejects(
+    makeConfig(t, server.url, { subagent: { readPrompt: "no placeholder" } }, dir),
+    (e) => e instanceof ConfigError && /readPrompt must contain the \{purpose\} placeholder/.test(e.message),
+  );
+  await assert.rejects(
+    makeConfig(t, server.url, { subagent: { readPrompt: "" } }, dir),
+    (e) => e instanceof ConfigError && /readPrompt must be a non-empty string/.test(e.message),
+  );
+  await assert.rejects(
+    makeConfig(t, server.url, { subagent: { delegateReads: "yes" } }, dir),
+    (e) => e instanceof ConfigError && /delegateReads must be a boolean/.test(e.message),
+  );
+  const defaults = await makeConfig(t, server.url, {}, dir);
+  assert.equal(defaults.subagent.readPrompt, null);
+});
+
+test("chunkLines covers every line exactly once within the byte budget", () => {
+  const lines = Array.from({ length: 50 }, (_, i) => `l${i}`);
+  const chunks = chunkLines(lines, 40);
+  assert.equal(chunks[0].first, 1);
+  assert.equal(chunks.at(-1).last, 50);
+  let expectedFirst = 1;
+  let covered = 0;
+  for (const chunk of chunks) {
+    assert.equal(chunk.first, expectedFirst);
+    assert.equal(chunk.lines.length, chunk.last - chunk.first + 1);
+    const bytes = chunk.lines.reduce((sum, line, i) => sum + Buffer.byteLength(`${chunk.first + i}: ${line}`) + 1, 0);
+    assert.ok(bytes <= 40 || chunk.lines.length === 1);
+    covered += chunk.lines.length;
+    expectedFirst = chunk.last + 1;
+  }
+  assert.equal(covered, 50);
+  assert.deepEqual(chunkLines([], 100), [{ first: 1, last: 0, lines: [] }]);
+});

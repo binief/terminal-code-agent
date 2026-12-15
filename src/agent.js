@@ -1,6 +1,6 @@
 import { AgentError } from "./errors.js";
 import { chatCompletion, streamChatCompletion } from "./llm.js";
-import { trimMessages } from "./context.js";
+import { estimateMessagesTokens, trimMessages } from "./context.js";
 import { createTools, runTool, toOpenAiTools } from "./tools/index.js";
 
 /**
@@ -176,6 +176,7 @@ export class Agent {
       depth,
       runSubagent: (task, nextDepth) => this.runSubagent(task, nextDepth),
       runSubagents: (tasks, nextDepth) => this.runSubagents(tasks, nextDepth),
+      readWithSubagent: (spec) => this.readWithSubagent(spec),
     });
     this.openAiTools = toOpenAiTools(this.tools);
   }
@@ -625,6 +626,98 @@ export class Agent {
       throw new AgentError(`Subagent depth ${depth} exceeds subagent.maxDepth (${this.config.subagent.maxDepth}).`);
     }
     return this._launchSubagent(task, depth, meta);
+  }
+
+  /**
+   * Run a *reader* subagent: a single tool-less LLM call that receives a file
+   * (or a chunk of one) and returns only the details relevant to the stated
+   * purpose. Used by the delegated `read_file` tool so raw file content
+   * never enters this agent's context. Reader subagents share the
+   * `subagent.maxConcurrency` limiter and the lifecycle events of regular
+   * subagents (`subagent_queued`/`subagent_start`/`subagent_end` with
+   * `kind: "read"`).
+   *
+   * @param {{
+   *   path: string, purpose: string, prompt: string,
+   *   firstLine: number, lastLine: number, totalLines: number,
+   *   index: number, total: number, signal?: AbortSignal,
+   * }} spec
+   * @returns {Promise<string>}
+   */
+  async readWithSubagent(spec) {
+    if (!this.config.subagent.enabled) {
+      throw new AgentError("Subagents are disabled by configuration (subagent.enabled is false).");
+    }
+    const depth = this.depth + 1;
+    if (depth > this.config.subagent.maxDepth) {
+      throw new AgentError(`Subagent depth ${depth} exceeds subagent.maxDepth (${this.config.subagent.maxDepth}).`);
+    }
+    const id = this._allocateSubagentId();
+    const range = spec.total > 1 ? ` lines ${spec.firstLine}-${spec.lastLine} of ${spec.totalLines}` : "";
+    const task = `read ${spec.path}${range}: ${spec.purpose}`;
+    const meta = spec.total > 1 ? { index: spec.index, total: spec.total } : {};
+    const limiter = this._subagentLimiter;
+    if (limiter.activeCount() >= limiter.limit) {
+      this.emit({ type: "subagent_queued", subagentId: id, id, depth, kind: "read", task, ...meta, maxConcurrency: limiter.limit });
+    }
+    return limiter(async () => {
+      const startedAt = Date.now();
+      const running = Math.max(1, limiter.activeCount());
+      this.emit({ type: "subagent_start", subagentId: id, id, depth, kind: "read", task, ...meta, running });
+      const instructionsText = this.config.subagent.instructionsText ?? this.config.instructionsText ?? "";
+      const messages = [];
+      if (instructionsText.length > 0) messages.push({ role: "system", content: instructionsText });
+      messages.push({ role: "user", content: spec.prompt });
+      const tag = { agentDepth: depth, subagentId: id };
+      try {
+        this.emit({
+          type: "llm_request",
+          ...tag,
+          step: 1,
+          maxSteps: 1,
+          messages: messages.length,
+          tokens: estimateMessagesTokens(messages),
+          stream: false,
+          tools: [],
+        });
+        const response = await chatCompletion({
+          llm: this.config.llm,
+          messages,
+          fetchImpl: this.fetchImpl,
+          signal: spec.signal,
+          onRetry: (info) => this.emit({ type: "llm_retry", ...tag, ...info }),
+        });
+        this.emit({ type: "llm_response", ...tag, step: 1, usage: response.usage, finishReason: response.finishReason });
+        const report = (response.content ?? "").trim();
+        this.emit({
+          type: "subagent_end",
+          subagentId: id,
+          id,
+          depth,
+          kind: "read",
+          ok: true,
+          task,
+          ...meta,
+          durationMs: Date.now() - startedAt,
+          reportChars: report.length,
+        });
+        return report;
+      } catch (error) {
+        this.emit({
+          type: "subagent_end",
+          subagentId: id,
+          id,
+          depth,
+          kind: "read",
+          ok: false,
+          task,
+          ...meta,
+          durationMs: Date.now() - startedAt,
+          error: error?.message ?? String(error),
+        });
+        throw error;
+      }
+    });
   }
 
   /**

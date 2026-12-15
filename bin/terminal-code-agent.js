@@ -154,7 +154,7 @@ function formatEvent(event) {
     case "context_trimmed":
       return `[context]${tag} trimmed ${event.dropped} message(s)${event.truncated ? " and truncated content" : ""}; ~${event.tokens}/${event.contextLimit} tokens`;
     case "llm_request":
-      return `[llm]${tag} request (step ${event.step}/${event.maxSteps}, ~${event.tokens} tokens${event.stream ? ", streaming" : ""}${Array.isArray(event.tools) ? `, tools: ${event.tools.join(", ")}` : ""})`;
+      return `[llm]${tag} request (step ${event.step}/${event.maxSteps}, ~${event.tokens} tokens${event.stream ? ", streaming" : ""}${Array.isArray(event.tools) ? `, tools: ${event.tools.length > 0 ? event.tools.join(", ") : "none"}` : ""})`;
     case "delegate_explicit":
       return `[subagent] explicit delegation of ${event.tasks.length} task(s): ${event.tasks.join(" | ")}`;
     case "llm_retry":
@@ -297,8 +297,10 @@ function splitDelegateTasks(text) {
 function describeTools(agent) {
   const names = agent.tools.map((tool) => tool.name);
   const subagent = agent.config.subagent ?? {};
+  const readsDelegated = agent.tools.some((tool) => tool.name === "read_file" && tool.delegated === true);
   const delegation = names.includes("delegate_to_subagent")
-    ? `subagents enabled (maxDepth ${subagent.maxDepth}, maxConcurrency ${subagent.maxConcurrency}, maxSteps ${subagent.maxSteps})`
+    ? `subagents enabled (maxDepth ${subagent.maxDepth}, maxConcurrency ${subagent.maxConcurrency}, maxSteps ${subagent.maxSteps}); ` +
+      (readsDelegated ? "file reads go through reader subagents" : "file reads are direct")
     : "subagents disabled (subagent.enabled is false)";
   return `Tools: ${names.join(", ")} — ${delegation}.`;
 }

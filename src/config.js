@@ -18,6 +18,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     maxConcurrency: 4,
     contextLimit: undefined, // inherits top-level contextLimit when unset
     maxReportChars: 4_000,
+    delegateReads: true,
+    readPrompt: null, // null = built-in DEFAULT_READ_PROMPT
   }),
   llm: Object.freeze({ timeoutMs: 120_000, maxRetries: 0, stream: true }),
 });
@@ -43,6 +45,8 @@ const SUBAGENT_KEYS = new Set([
   "contextLimit",
   "instructions",
   "maxReportChars",
+  "delegateReads",
+  "readPrompt",
 ]);
 
 function isPlainObject(value) {
@@ -365,6 +369,27 @@ export async function resolveConfig(raw, options = {}) {
     }
     subagentEnabled = subagentRaw.enabled;
   }
+  let delegateReads = DEFAULT_CONFIG.subagent.delegateReads;
+  if (subagentRaw.delegateReads !== undefined) {
+    if (typeof subagentRaw.delegateReads !== "boolean") {
+      throw new ConfigError(
+        `Invalid configuration: subagent.delegateReads must be a boolean. Received ${JSON.stringify(subagentRaw.delegateReads)}.`,
+      );
+    }
+    delegateReads = subagentRaw.delegateReads;
+  }
+  let readPrompt = DEFAULT_CONFIG.subagent.readPrompt;
+  if (subagentRaw.readPrompt !== undefined && subagentRaw.readPrompt !== null) {
+    if (typeof subagentRaw.readPrompt !== "string" || subagentRaw.readPrompt.trim().length === 0) {
+      throw new ConfigError("Invalid configuration: subagent.readPrompt must be a non-empty string.");
+    }
+    if (!subagentRaw.readPrompt.includes("{purpose}")) {
+      throw new ConfigError(
+        "Invalid configuration: subagent.readPrompt must contain the {purpose} placeholder (optional: {path}, {range}).",
+      );
+    }
+    readPrompt = subagentRaw.readPrompt;
+  }
   const subagentContextLimit =
     subagentRaw.contextLimit === undefined
       ? contextLimit
@@ -389,6 +414,8 @@ export async function resolveConfig(raw, options = {}) {
       DEFAULT_CONFIG.subagent.maxReportChars,
       { min: 100, max: 1_000_000 },
     ),
+    delegateReads,
+    readPrompt,
   };
 
   const instructionFiles = await loadInstructionFiles(raw.instructions, baseDir);

@@ -66,6 +66,49 @@ function formatReadOutput(contentLines, { firstLineNo, totalLines, maxChars }) {
   };
 }
 
+/**
+ * Read a workspace text file with the same validation every read path uses
+ * (existence, regular file, size cap, binary detection). Returns the text and
+ * its line structure; `totalLines` excludes the phantom empty segment after a
+ * trailing newline.
+ *
+ * @param {string} absolutePath
+ * @param {string} displayPath Path as the caller gave it (for messages).
+ */
+export async function loadTextFile(absolutePath, displayPath) {
+  let stats;
+  try {
+    stats = await fs.stat(absolutePath);
+  } catch (error) {
+    if (error?.code === "ENOENT") throw new ToolError(`File not found: ${displayPath}`);
+    if (error?.code === "EACCES") throw new ToolError(`Permission denied reading file: ${displayPath}`);
+    throw new ToolError(`Could not access file ${displayPath}: ${error?.message ?? error}`);
+  }
+  if (stats.isDirectory()) throw new ToolError(`Path is a directory, not a file: ${displayPath}`);
+  if (!stats.isFile()) throw new ToolError(`Path is not a regular file: ${displayPath}`);
+  if (stats.size > MAX_READ_BYTES) {
+    throw new ToolError(
+      `File is too large to read (${stats.size} bytes; maximum ${MAX_READ_BYTES}). Use search or read a smaller file.`,
+    );
+  }
+
+  let buffer;
+  try {
+    buffer = await fs.readFile(absolutePath);
+  } catch (error) {
+    throw new ToolError(`Could not read file ${displayPath}: ${error?.message ?? error}`);
+  }
+  if (isProbablyBinary(buffer)) {
+    throw new ToolError(`File appears to be binary and cannot be read as text: ${displayPath}`);
+  }
+
+  const text = buffer.toString("utf8");
+  const allLines = text.split(/\r?\n/);
+  const endsWithNewline = /\r?\n$/.test(text);
+  const totalLines = text.length === 0 ? 0 : endsWithNewline ? allLines.length - 1 : allLines.length;
+  return { stats, text, allLines, endsWithNewline, totalLines };
+}
+
 export function createReadFileTool({ config }) {
   // Per-file state for the current version of each file (keyed on mtime and
   // size). It records the range of lines the previous windowed read actually
@@ -112,36 +155,7 @@ export function createReadFileTool({ config }) {
     },
     async execute(args) {
       const absolutePath = resolveWorkspacePath(config.workspace, args?.path, "path");
-      let stats;
-      try {
-        stats = await fs.stat(absolutePath);
-      } catch (error) {
-        if (error?.code === "ENOENT") throw new ToolError(`File not found: ${args.path}`);
-        if (error?.code === "EACCES") throw new ToolError(`Permission denied reading file: ${args.path}`);
-        throw new ToolError(`Could not access file ${args.path}: ${error?.message ?? error}`);
-      }
-      if (stats.isDirectory()) throw new ToolError(`Path is a directory, not a file: ${args.path}`);
-      if (!stats.isFile()) throw new ToolError(`Path is not a regular file: ${args.path}`);
-      if (stats.size > MAX_READ_BYTES) {
-        throw new ToolError(
-          `File is too large to read (${stats.size} bytes; maximum ${MAX_READ_BYTES}). Use search or read a smaller file.`,
-        );
-      }
-
-      let buffer;
-      try {
-        buffer = await fs.readFile(absolutePath);
-      } catch (error) {
-        throw new ToolError(`Could not read file ${args.path}: ${error?.message ?? error}`);
-      }
-      if (isProbablyBinary(buffer)) {
-        throw new ToolError(`File appears to be binary and cannot be read as text: ${args.path}`);
-      }
-
-      const text = buffer.toString("utf8");
-      const allLines = text.split(/\r?\n/);
-      const endsWithNewline = /\r?\n$/.test(text);
-      const totalLines = text.length === 0 ? 0 : endsWithNewline ? allLines.length - 1 : allLines.length;
+      const { stats, text, allLines, endsWithNewline, totalLines } = await loadTextFile(absolutePath, args.path);
 
       const offsetRaw = args?.offset;
       const limitRaw = args?.limit;
