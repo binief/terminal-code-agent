@@ -10,6 +10,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   maxSteps: 24,
   commandTimeoutMs: 30_000,
   maxToolOutputChars: 24_000,
+  parallelToolCalls: true,
   subagent: Object.freeze({ maxDepth: 2, maxSteps: 12 }),
   llm: Object.freeze({ timeoutMs: 120_000, maxRetries: 0, stream: true }),
 });
@@ -22,6 +23,7 @@ const TOP_LEVEL_KEYS = new Set([
   "maxSteps",
   "commandTimeoutMs",
   "maxToolOutputChars",
+  "parallelToolCalls",
   "subagent",
 ]);
 
@@ -190,54 +192,58 @@ async function loadInstructionFiles(rawInstructions, baseDir) {
     }
   }
 
-  const loaded = [];
-  for (let i = 0; i < rawInstructions.length; i++) {
-    const entry = rawInstructions[i];
-    const label = `instructions[${i}]`;
-    const resolvedPath = path.resolve(baseDir, entry);
+  // Load instruction files concurrently; results keep array order and the
+  // error reported is always the one for the lowest array index.
+  const settled = await Promise.allSettled(
+    rawInstructions.map(async (entry, i) => {
+      const label = `instructions[${i}]`;
+      const resolvedPath = path.resolve(baseDir, entry);
 
-    let stats;
-    try {
-      stats = await fs.stat(resolvedPath);
-    } catch (error) {
-      if (error?.code === "ENOENT") {
-        throw new ConfigError(
-          `Instruction file not found: ${resolvedPath} (from ${label} = ${JSON.stringify(entry)}). ` +
-            `Relative paths are resolved against ${baseDir}.`,
-          { cause: error },
-        );
-      }
-      if (error?.code === "EACCES") {
-        throw new ConfigError(`Instruction file is not accessible: ${resolvedPath} (permission denied).`, {
+      let stats;
+      try {
+        stats = await fs.stat(resolvedPath);
+      } catch (error) {
+        if (error?.code === "ENOENT") {
+          throw new ConfigError(
+            `Instruction file not found: ${resolvedPath} (from ${label} = ${JSON.stringify(entry)}). ` +
+              `Relative paths are resolved against ${baseDir}.`,
+            { cause: error },
+          );
+        }
+        if (error?.code === "EACCES") {
+          throw new ConfigError(`Instruction file is not accessible: ${resolvedPath} (permission denied).`, {
+            cause: error,
+          });
+        }
+        throw new ConfigError(`Instruction file could not be accessed: ${resolvedPath} (${error?.message ?? error}).`, {
           cause: error,
         });
       }
-      throw new ConfigError(`Instruction file could not be accessed: ${resolvedPath} (${error?.message ?? error}).`, {
-        cause: error,
-      });
-    }
 
-    if (stats.isDirectory()) {
-      throw new ConfigError(`Instruction path is a directory, not a file: ${resolvedPath} (from ${label}).`);
-    }
-    if (!stats.isFile()) {
-      throw new ConfigError(`Instruction path is not a regular file: ${resolvedPath} (from ${label}).`);
-    }
+      if (stats.isDirectory()) {
+        throw new ConfigError(`Instruction path is a directory, not a file: ${resolvedPath} (from ${label}).`);
+      }
+      if (!stats.isFile()) {
+        throw new ConfigError(`Instruction path is not a regular file: ${resolvedPath} (from ${label}).`);
+      }
 
-    let content;
-    try {
-      content = await fs.readFile(resolvedPath, "utf8");
-    } catch (error) {
-      throw new ConfigError(
-        `Instruction file could not be read: ${resolvedPath} (${error?.code ?? error?.message ?? error}).`,
-        { cause: error },
-      );
-    }
+      let content;
+      try {
+        content = await fs.readFile(resolvedPath, "utf8");
+      } catch (error) {
+        throw new ConfigError(
+          `Instruction file could not be read: ${resolvedPath} (${error?.code ?? error?.message ?? error}).`,
+          { cause: error },
+        );
+      }
 
-    loaded.push({ path: entry, resolvedPath, content });
+      return { path: entry, resolvedPath, content };
+    }),
+  );
+  for (const outcome of settled) {
+    if (outcome.status === "rejected") throw outcome.reason;
   }
-
-  return loaded;
+  return settled.map((outcome) => outcome.value);
 }
 
 /**
@@ -319,6 +325,16 @@ export async function resolveConfig(raw, options = {}) {
     { min: 100, max: 10_000_000 },
   );
 
+  let parallelToolCalls = DEFAULT_CONFIG.parallelToolCalls;
+  if (raw.parallelToolCalls !== undefined) {
+    if (typeof raw.parallelToolCalls !== "boolean") {
+      throw new ConfigError(
+        `Invalid configuration: parallelToolCalls must be a boolean. Received ${JSON.stringify(raw.parallelToolCalls)}.`,
+      );
+    }
+    parallelToolCalls = raw.parallelToolCalls;
+  }
+
   let subagentRaw = raw.subagent ?? {};
   if (!isPlainObject(subagentRaw)) {
     throw new ConfigError("Invalid configuration: subagent must be an object.");
@@ -354,6 +370,7 @@ export async function resolveConfig(raw, options = {}) {
     maxSteps,
     commandTimeoutMs,
     maxToolOutputChars,
+    parallelToolCalls,
     subagent,
     source,
   };

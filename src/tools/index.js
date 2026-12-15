@@ -11,6 +11,13 @@ export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./pat
  * categories: read files, create/edit files, search, execute commands, and
  * delegate to subagents.
  *
+ * Each tool carries a `parallelSafe` flag used by the agent to schedule
+ * independent calls from the same assistant turn concurrently:
+ *   - `read_file`, `search`, `delegate_to_subagent` are read-only / isolated
+ *     and may run in parallel;
+ *   - `create_or_edit_file` and `execute_command` mutate the workspace and
+ *     always run one at a time, in the model's requested order.
+ *
  * @param {{ config: object, depth?: number, runSubagent: (task: string, depth: number) => Promise<string> }} options
  */
 export function createTools({ config, depth = 0, runSubagent }) {

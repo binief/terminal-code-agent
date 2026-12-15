@@ -1,5 +1,5 @@
 export { loadConfig, resolveConfig, combineInstructions, DEFAULT_CONFIG } from "./config.js";
-export { Agent, createAgent } from "./agent.js";
+export { Agent, createAgent, groupToolCalls } from "./agent.js";
 export {
   estimateTokens,
   estimateMessageTokens,

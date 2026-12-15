@@ -507,3 +507,188 @@ test("a failed turn rolls back only the unanswered message, preserving earlier t
     ["turn one", "ok 0", "turn two retry"],
   );
 });
+
+// ---------------------------------------------------------------------------
+// Parallel tool execution
+// ---------------------------------------------------------------------------
+
+import { groupToolCalls } from "../src/agent.js";
+
+test("groupToolCalls batches consecutive parallel-safe calls and isolates writes/commands", async (t) => {
+  const config = await makeConfig(t, "http://127.0.0.1:9/unused");
+  const agent = createAgent({ config });
+  const calls = [
+    { id: "1", name: "read_file" },
+    { id: "2", name: "search" },
+    { id: "3", name: "create_or_edit_file" },
+    { id: "4", name: "read_file" },
+    { id: "5", name: "execute_command" },
+    { id: "6", name: "delegate_to_subagent" },
+    { id: "7", name: "read_file" },
+    { id: "8", name: "unknown_tool" },
+  ];
+  const groups = groupToolCalls(calls, agent.tools, true);
+  assert.deepEqual(
+    groups.map((g) => ({ parallel: g.parallel, ids: g.calls.map((c) => c.id) })),
+    [
+      { parallel: true, ids: ["1", "2"] },
+      { parallel: false, ids: ["3"] },
+      { parallel: true, ids: ["4"] }, // lone read-only call: safe group, runs alone
+      { parallel: false, ids: ["5"] },
+      { parallel: true, ids: ["6", "7"] },
+      { parallel: false, ids: ["8"] }, // unknown tools are treated as unsafe
+    ],
+  );
+  // Disabled: every call runs sequentially in order.
+  const serial = groupToolCalls(calls, agent.tools, false);
+  assert.deepEqual(
+    serial.map((g) => g.calls.map((c) => c.id)),
+    [["1"], ["2"], ["3"], ["4"], ["5"], ["6"], ["7"], ["8"]],
+  );
+  assert.ok(serial.every((g) => g.parallel === false));
+});
+
+test("agent runs independent read/search/delegate calls in parallel and keeps result order", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "a.txt"), "needle a\n", "utf8");
+  await fs.writeFile(path.join(dir, "b.txt"), "needle b\n", "utf8");
+
+  let subagentRequests = 0;
+  let releaseBoth;
+  const bothStarted = new Promise((resolve) => (releaseBoth = resolve));
+  const server = await startMockLlm(async (body, index) => {
+    const userMessage = body.messages.find((m) => m.role === "user")?.content ?? "";
+    if (userMessage === "SUB A" || userMessage === "SUB B") {
+      subagentRequests += 1;
+      if (subagentRequests === 2) releaseBoth();
+      // If the two subagents do not run concurrently, the first one blocks
+      // here until this timeout and the test fails.
+      const waited = await Promise.race([
+        bothStarted.then(() => true),
+        new Promise((resolve) => setTimeout(() => resolve(false), 1500)),
+      ]);
+      if (!waited) return { status: 500, body: { error: "subagents did not run concurrently" } };
+      if (userMessage === "SUB A") await new Promise((resolve) => setTimeout(resolve, 120));
+      return textResponse(`report ${userMessage}`);
+    }
+    if (index === 0) {
+      return toolCallsResponse([
+        { id: "c1", name: "read_file", arguments: { path: "a.txt" } },
+        { id: "c2", name: "search", arguments: { pattern: "needle" } },
+        { id: "c3", name: "delegate_to_subagent", arguments: { task: "SUB A" } },
+        { id: "c4", name: "delegate_to_subagent", arguments: { task: "SUB B" } },
+      ]);
+    }
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    assert.equal(toolMessages.length, 4);
+    assert.equal(toolMessages[0].tool_call_id, "c1");
+    assert.equal(toolMessages[0].content, "needle a\n");
+    return textResponse("parallel done");
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { subagent: { maxDepth: 1, maxSteps: 3 } }, dir);
+  const events = [];
+  const agent = createAgent({ config, onEvent: (e) => events.push(e) });
+  const answer = await agent.run("read both and delegate");
+  assert.equal(answer, "parallel done");
+
+  const toolEvents = events.filter((e) => e.type === "tool_call" && e.agentDepth === undefined);
+  assert.equal(toolEvents.length, 4);
+  assert.ok(toolEvents.every((e) => e.parallel === true), "all four calls are marked parallel");
+  // All calls were announced before any top-level result arrived.
+  const firstResultIndex = events.findIndex((e) => e.type === "tool_result" && e.agentDepth === undefined);
+  const lastCallIndex = events.map((e) => e.type === "tool_call" && e.agentDepth === undefined).lastIndexOf(true);
+  assert.ok(lastCallIndex < firstResultIndex, "calls are announced up-front in a parallel batch");
+
+  // Results are stored in the model's requested order even though SUB B
+  // finished before SUB A.
+  const toolMessages = agent.messages.filter((m) => m.role === "tool");
+  assert.deepEqual(
+    toolMessages.map((m) => m.tool_call_id),
+    ["c1", "c2", "c3", "c4"],
+  );
+  assert.equal(toolMessages[0].content, "needle a\n");
+  assert.match(toolMessages[1].content, /needle/);
+  assert.equal(toolMessages[2].content, "report SUB A");
+  assert.equal(toolMessages[3].content, "report SUB B");
+});
+
+test("agent serializes writes and commands between parallel read batches", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "x.txt"), "one\n", "utf8");
+
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) {
+      return toolCallsResponse([
+        { id: "c1", name: "read_file", arguments: { path: "x.txt" } },
+        { id: "c2", name: "create_or_edit_file", arguments: { path: "x.txt", content: "two\n" } },
+        { id: "c3", name: "read_file", arguments: { path: "x.txt" } },
+        { id: "c4", name: "execute_command", arguments: { command: "cat x.txt" } },
+        { id: "c5", name: "read_file", arguments: { path: "x.txt" } },
+      ]);
+    }
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    assert.deepEqual(
+      toolMessages.map((m) => m.tool_call_id),
+      ["c1", "c2", "c3", "c4", "c5"],
+    );
+    assert.equal(toolMessages[0].content, "one\n");
+    assert.equal(toolMessages[2].content, "two\n");
+    assert.match(toolMessages[3].content, /stdout:\ntwo/);
+    assert.equal(toolMessages[4].content, "two\n");
+    return textResponse("ordered");
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, {}, dir);
+  const events = [];
+  const agent = createAgent({ config, onEvent: (e) => events.push(e) });
+  assert.equal(await agent.run("edit with reads around it"), "ordered");
+
+  // Each call is its own group here (lone read, write, read, command, read),
+  // so everything runs sequentially in the model's requested order.
+  const top = events.filter((e) => e.agentDepth === undefined && (e.type === "tool_call" || e.type === "tool_result"));
+  assert.deepEqual(
+    top.map((e) => `${e.type}:${e.id}:${e.parallel}`),
+    [
+      "tool_call:c1:false",
+      "tool_result:c1:false",
+      "tool_call:c2:false",
+      "tool_result:c2:false",
+      "tool_call:c3:false",
+      "tool_result:c3:false",
+      "tool_call:c4:false",
+      "tool_result:c4:false",
+      "tool_call:c5:false",
+      "tool_result:c5:false",
+    ],
+  );
+});
+
+test("parallelToolCalls: false in config forces fully sequential execution", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "a.txt"), "A\n", "utf8");
+  await fs.writeFile(path.join(dir, "b.txt"), "B\n", "utf8");
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) {
+      return toolCallsResponse([
+        { id: "c1", name: "read_file", arguments: { path: "a.txt" } },
+        { id: "c2", name: "read_file", arguments: { path: "b.txt" } },
+      ]);
+    }
+    return textResponse("serial done");
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { parallelToolCalls: false }, dir);
+  assert.equal(config.parallelToolCalls, false);
+  const events = [];
+  const agent = createAgent({ config, onEvent: (e) => events.push(e) });
+  assert.equal(await agent.run("read both"), "serial done");
+  const top = events.filter((e) => e.agentDepth === undefined && (e.type === "tool_call" || e.type === "tool_result"));
+  assert.deepEqual(
+    top.map((e) => `${e.type}:${e.id}:${e.parallel}`),
+    ["tool_call:c1:false", "tool_result:c1:false", "tool_call:c2:false", "tool_result:c2:false"],
+  );
+});

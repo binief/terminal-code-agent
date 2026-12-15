@@ -16,6 +16,40 @@ function normalizeRawArguments(rawArguments, args) {
 }
 
 /**
+ * Group tool calls from one assistant turn into execution batches.
+ *
+ * Consecutive parallel-safe calls (tools marked `parallelSafe: true`, i.e.
+ * read_file, search, delegate_to_subagent) share one concurrent batch.
+ * Non-parallel-safe tools (writes, shell commands) always run alone, in the
+ * order the model requested them.
+ *
+ * @param {Array<{id: string, name: string}>} toolCalls
+ * @param {Array<{name: string, parallelSafe?: boolean}>} tools
+ * @param {boolean} parallelEnabled
+ * @returns {Array<{ parallel: boolean, calls: Array<object> }>}
+ */
+export function groupToolCalls(toolCalls, tools, parallelEnabled = true) {
+  const toolByName = new Map(tools.map((tool) => [tool.name, tool]));
+  const groups = [];
+  let current = null;
+  for (const call of toolCalls) {
+    const safe = parallelEnabled && toolByName.get(call.name)?.parallelSafe === true;
+    if (safe) {
+      if (current && current.parallel) {
+        current.calls.push(call);
+      } else {
+        current = { parallel: true, calls: [call] };
+        groups.push(current);
+      }
+    } else {
+      current = { parallel: false, calls: [call] };
+      groups.push(current);
+    }
+  }
+  return groups;
+}
+
+/**
  * A coding agent backed by an OpenAI-compatible chat completions endpoint.
  *
  * The agent has NO built-in system instructions: `config.instructionsText`
@@ -188,36 +222,15 @@ export class Agent {
         this.emit({ type: "assistant", step: step + 1, content: response.content });
       }
 
-      let aborted = false;
-      for (const call of toolCalls) {
-        if (aborted || signal?.aborted) {
-          // Keep every tool_call_id paired with a tool result so the
-          // conversation history stays valid for the next turn.
-          aborted = true;
-          this.messages.push({
-            role: "tool",
-            tool_call_id: call.id,
-            name: call.name,
-            content: "Error: Command aborted by the user.",
-          });
-          continue;
-        }
-        this.emit({ type: "tool_call", step: step + 1, id: call.id, name: call.name, arguments: call.arguments });
-        const result = await runTool(this.tools, call.name, call.arguments, { signal });
-        if (signal?.aborted) aborted = true;
-        this.emit({
-          type: "tool_result",
-          step: step + 1,
-          id: call.id,
-          name: call.name,
-          ok: result.ok,
-          output: result.output,
-        });
+      const { results, aborted } = await this._executeToolCalls(toolCalls, { step: step + 1, signal });
+      // Always append tool results in the order the model requested the calls,
+      // regardless of the order concurrent calls finished in.
+      for (const { call, output } of results) {
         this.messages.push({
           role: "tool",
           tool_call_id: call.id,
           name: call.name,
-          content: result.output,
+          content: output,
         });
       }
       if (aborted) {
@@ -229,6 +242,81 @@ export class Agent {
       `Agent exceeded maxSteps (${maxSteps}) without producing a final answer. ` +
         `Increase ${this.depth === 0 ? "maxSteps" : "subagent.maxSteps"} or narrow the task.`,
     );
+  }
+
+  /**
+   * Execute all tool calls for one assistant turn, running independent
+   * parallel-safe calls concurrently while preserving the model's call order
+   * in the returned results.
+   *
+   * @param {Array<{id: string, name: string, arguments: object}>} toolCalls
+   * @param {{ step: number, signal?: AbortSignal }} options
+   * @returns {Promise<{ results: Array<{ call: object, ok: boolean, output: string }>, aborted: boolean }>}
+   */
+  async _executeToolCalls(toolCalls, { step, signal }) {
+    const groups = groupToolCalls(toolCalls, this.tools, this.config.parallelToolCalls !== false);
+    const results = new Array(toolCalls.length);
+    let position = 0;
+    let aborted = false;
+
+    for (const group of groups) {
+      const start = position;
+      position += group.calls.length;
+
+      if (aborted || signal?.aborted) {
+        aborted = true;
+        for (let i = 0; i < group.calls.length; i++) {
+          // Keep every tool_call_id paired with a tool result so the
+          // conversation history stays valid for the next turn.
+          results[start + i] = {
+            call: group.calls[i],
+            ok: false,
+            output: "Error: Command aborted by the user.",
+          };
+        }
+        continue;
+      }
+
+      const concurrent = group.parallel && group.calls.length > 1;
+      // Announce every call in the batch before starting it, so progress output
+      // shows what is running in parallel.
+      for (const call of group.calls) {
+        this.emit({
+          type: "tool_call",
+          step,
+          id: call.id,
+          name: call.name,
+          arguments: call.arguments,
+          parallel: concurrent,
+        });
+      }
+
+      const runOne = async (call, index) => {
+        const result = await runTool(this.tools, call.name, call.arguments, { signal });
+        this.emit({
+          type: "tool_result",
+          step,
+          id: call.id,
+          name: call.name,
+          ok: result.ok,
+          output: result.output,
+          parallel: concurrent,
+        });
+        results[start + index] = { call, ok: result.ok, output: result.output };
+      };
+
+      if (concurrent) {
+        await Promise.all(group.calls.map((call, index) => runOne(call, index)));
+      } else {
+        for (let index = 0; index < group.calls.length; index++) {
+          await runOne(group.calls[index], index);
+        }
+      }
+
+      if (signal?.aborted) aborted = true;
+    }
+
+    return { results, aborted };
   }
 
   /**

@@ -17,6 +17,7 @@ function isProbablyBinary(buffer) {
 export function createReadFileTool({ config }) {
   return {
     name: "read_file",
+    parallelSafe: true,
     description:
       "Read the contents of a text file inside the workspace. Optionally read a slice using 1-based line numbers.",
     parameters: {
@@ -82,6 +83,7 @@ export function createReadFileTool({ config }) {
 export function createCreateOrEditFileTool({ config }) {
   return {
     name: "create_or_edit_file",
+    parallelSafe: false,
     description:
       "Create a new file or edit an existing file inside the workspace. " +
       "Provide `content` to write the entire file (creating parent directories as needed), " +

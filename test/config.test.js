@@ -318,3 +318,16 @@ test("llm.stream is validated and defaults to true", async (t) => {
     (e) => e instanceof ConfigError && /llm\.stream must be a boolean/.test(e.message),
   );
 });
+
+test("parallelToolCalls is validated and defaults to true", async (t) => {
+  const dir = await makeTempDir(t);
+  const base = { llm: { url: "https://example.test/chat" } };
+  const defaulted = await resolveConfig(base, { baseDir: dir });
+  assert.equal(defaulted.parallelToolCalls, true);
+  const off = await resolveConfig({ ...base, parallelToolCalls: false }, { baseDir: dir });
+  assert.equal(off.parallelToolCalls, false);
+  await assert.rejects(
+    resolveConfig({ ...base, parallelToolCalls: "yes" }, { baseDir: dir }),
+    (e) => e instanceof ConfigError && /parallelToolCalls must be a boolean/.test(e.message),
+  );
+});

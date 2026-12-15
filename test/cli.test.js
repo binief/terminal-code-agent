@@ -347,3 +347,37 @@ test("CLI status lines summarize tool calls and flag failed tools (non-verbose)"
   // No verbose-only lines in normal mode.
   assert.ok(!result.stderr.includes("[tool]"));
 });
+
+test("CLI prints parallel batch tool calls up-front and still handles them in order", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "one.txt"), "1\n", "utf8");
+  await fs.writeFile(path.join(dir, "two.txt"), "2\n", "utf8");
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) {
+      return toolCallsResponse([
+        { id: "c1", name: "read_file", arguments: { path: "one.txt" } },
+        { id: "c2", name: "read_file", arguments: { path: "two.txt" } },
+        { id: "c3", name: "search", arguments: { pattern: "2", glob: "*.txt" } },
+      ]);
+    }
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    assert.deepEqual(toolMessages.map((m) => m.tool_call_id), ["c1", "c2", "c3"]);
+    return textResponse("read all");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }),
+    "utf8",
+  );
+  const result = await runCli(["read both"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "read all");
+  const stderr = result.stderr;
+  // All three summaries are printed before the answer, in requested order.
+  const i1 = stderr.indexOf("· read_file: one.txt");
+  const i2 = stderr.indexOf("· read_file: two.txt");
+  const i3 = stderr.indexOf('· search: "2" glob=*.txt');
+  assert.ok(i1 !== -1 && i2 !== -1 && i3 !== -1, stderr);
+  assert.ok(i1 < i2 && i2 < i3);
+});

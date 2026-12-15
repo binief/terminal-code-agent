@@ -68,6 +68,7 @@ export function matchGlob(glob, relPath, baseName) {
 export function createSearchTool({ config }) {
   return {
     name: "search",
+    parallelSafe: true,
     description:
       "Search files inside the workspace. With `pattern`, performs a text or regular-expression content search and returns matching lines. " +
       "Without `pattern`, lists files matching an optional `glob` (for example \"*.js\" or \"src/**/*.ts\").",
@@ -138,35 +139,64 @@ export function createSearchTool({ config }) {
         matcher = (line) => (input.caseSensitive === true ? line : line.toLowerCase()).includes(needle);
       }
 
-      const results = [];
-      let matchCount = 0;
-      let filesScanned = 0;
-      scan: for (const file of files) {
+      // Scan files with bounded concurrency, but assemble matches in walk
+      // order so output stays deterministic. Stops scheduling new files once
+      // enough matches are found.
+      const scanOne = async (file) => {
         let fileStats;
         try {
           fileStats = await fs.stat(file);
         } catch {
-          continue;
+          return null;
         }
-        if (fileStats.size > MAX_FILE_BYTES) continue;
+        if (fileStats.size > MAX_FILE_BYTES) return null;
         let buffer;
         try {
           buffer = await fs.readFile(file);
         } catch {
-          continue;
+          return null;
         }
-        if (buffer.includes(0)) continue;
-        filesScanned += 1;
+        if (buffer.includes(0)) return null;
         const lines = buffer.toString("utf8").split(/\r?\n/);
         const rel = relativeToWorkspace(config.workspace, file);
+        const hits = [];
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i];
           const matched = typeof matcher === "function" ? matcher(line) : matcher.test(line);
           if (!matched) continue;
-          matchCount += 1;
-          if (results.length >= maxResults) break scan;
           const clipped = line.length > 300 ? `${line.slice(0, 300)}…` : line;
-          results.push(`${rel}:${i + 1}: ${clipped}`);
+          hits.push(`${rel}:${i + 1}: ${clipped}`);
+        }
+        return { hits };
+      };
+
+      const CONCURRENCY = 16;
+      const results = [];
+      const allHits = []; // per-file hit lists in walk order
+      let matchCount = 0;
+      let filesScanned = 0;
+      let stopped = false;
+
+      for (let batchStart = 0; batchStart < files.length && !stopped; batchStart += CONCURRENCY) {
+        const batch = files.slice(batchStart, batchStart + CONCURRENCY);
+        const batchResults = await Promise.all(batch.map((file) => scanOne(file)));
+        for (const entry of batchResults) {
+          if (!entry) continue;
+          filesScanned += 1;
+          if (entry.hits.length === 0) continue;
+          allHits.push(entry.hits);
+          matchCount += entry.hits.length;
+          if (matchCount > maxResults) {
+            stopped = true;
+            break;
+          }
+        }
+      }
+
+      outer: for (const hits of allHits) {
+        for (const hit of hits) {
+          if (results.length >= maxResults) break outer;
+          results.push(hit);
         }
       }
 
