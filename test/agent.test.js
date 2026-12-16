@@ -336,7 +336,7 @@ test("agent reports LLM errors and validates the task", async (t) => {
   assert.throws(() => new Agent(), /requires a resolved config/);
 });
 
-test("agent passes tool definitions with the six requested tools on every request", async (t) => {
+test("agent passes tool definitions with the seven requested tools on every request", async (t) => {
   const server = await startMockLlm(() => textResponse("ok"));
   t.after(() => server.close());
   const config = await makeConfig(t, server.url);
@@ -345,6 +345,7 @@ test("agent passes tool definitions with the six requested tools on every reques
   assert.deepEqual(toolNames, [
     "create_or_edit_file",
     "delegate_to_subagent",
+    "delete_path",
     "execute_command",
     "list_files",
     "read_file",
@@ -882,12 +883,12 @@ test("subagent.enabled: false removes the delegation tool and disables runSubage
   const agent = createAgent({ config });
   assert.deepEqual(
     agent.tools.map((tool) => tool.name),
-    ["read_file", "create_or_edit_file", "search", "list_files", "execute_command"],
+    ["read_file", "create_or_edit_file", "delete_path", "search", "list_files", "execute_command"],
   );
   await agent.run("hello");
   assert.deepEqual(
     server.requests[0].body.tools.map((tool) => tool.function.name).sort(),
-    ["create_or_edit_file", "execute_command", "list_files", "read_file", "search"],
+    ["create_or_edit_file", "delete_path", "execute_command", "list_files", "read_file", "search"],
   );
   await assert.rejects(() => agent.runSubagent("task", 1), /Subagents are disabled/);
   await assert.rejects(() => agent.runSubagents(["a"], 1), /Subagents are disabled/);
@@ -1325,4 +1326,113 @@ test("agent appends loop-guard notes to tool results: shell file reads and ident
   assert.equal(await agent.run("again"), "done");
   const secondRun = agent.messages.filter((m) => m.role === "tool").map((m) => m.content).slice(6);
   assert.ok(secondRun.every((content) => !content.includes("[loop guard")), secondRun.join("\n---\n"));
+});
+
+test("tools under approval: \"ask\" wait for the approve handler; declined calls never run and the model is told not to retry", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "old.txt"), "old", "utf8");
+  await fs.writeFile(path.join(dir, "keep.txt"), "keep", "utf8");
+  let calls = 0;
+  const server = await startMockLlm(() => {
+    calls += 1;
+    if (calls === 1) {
+      return toolCallsResponse([
+        { id: "d1", name: "delete_path", arguments: { path: "old.txt" } },
+        { id: "d2", name: "delete_path", arguments: { path: "keep.txt" } },
+        { id: "e1", name: "execute_command", arguments: { command: "echo ran" } },
+      ]);
+    }
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { approval: { execute_command: "ask" } }, dir);
+  const asked = [];
+  const events = [];
+  const agent = createAgent({
+    config,
+    onEvent: (event) => events.push(event),
+    approve: async (request) => {
+      asked.push(request);
+      return request.arguments.path === "old.txt";
+    },
+  });
+  assert.equal(agent.requiresApproval("delete_path"), true);
+  assert.equal(agent.requiresApproval("execute_command"), true);
+  assert.equal(agent.requiresApproval("read_file"), false);
+  assert.equal(await agent.run("clean up"), "done");
+
+  assert.deepEqual(
+    asked.map((r) => [r.name, r.summary, r.agentDepth]),
+    [["delete_path", "old.txt", 0], ["delete_path", "keep.txt", 0], ["execute_command", "echo ran", 0]],
+  );
+  await assert.rejects(() => fs.access(path.join(dir, "old.txt")), "approved delete ran");
+  assert.equal(await fs.readFile(path.join(dir, "keep.txt"), "utf8"), "keep", "declined delete did not run");
+
+  const toolMessages = server.requests[1].body.messages.filter((m) => m.role === "tool");
+  assert.equal(toolMessages[0].content, "Deleted file old.txt (3 B).");
+  assert.equal(
+    toolMessages[1].content,
+    "Error: The user declined delete_path (keep.txt). Do not retry the same call. Explain what you intended to do and why, then ask the user how to proceed or continue without it.",
+  );
+  assert.match(toolMessages[2].content, /^Error: The user declined execute_command \(echo ran\)\./);
+
+  const requests = events.filter((e) => e.type === "approval_request");
+  const results = events.filter((e) => e.type === "approval_result");
+  assert.deepEqual(requests.map((e) => e.id), ["d1", "d2", "e1"]);
+  assert.deepEqual(results.map((e) => [e.id, e.approved]), [["d1", true], ["d2", false], ["e1", false]]);
+  assert.ok(events.filter((e) => e.type === "tool_result").every((e) => e.parallel === false), "approval-gated calls run one at a time");
+});
+
+test("without an approve handler, calls that need approval are refused with an explanation; approval: never skips the prompt", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "old.txt"), "old", "utf8");
+  const server = await startMockLlm((body) =>
+    body.messages.some((m) => m.role === "tool")
+      ? textResponse("done")
+      : toolCallsResponse([{ id: "d1", name: "delete_path", arguments: { path: "old.txt" } }]),
+  );
+  t.after(() => server.close());
+
+  const strict = createAgent({ config: await makeConfig(t, server.url, {}, dir) });
+  assert.equal(await strict.run("delete old.txt"), "done");
+  assert.equal(await fs.readFile(path.join(dir, "old.txt"), "utf8"), "old");
+  assert.equal(
+    server.requests[1].body.messages.find((m) => m.role === "tool").content,
+    "Error: delete_path (old.txt) needs the user's approval before it runs, but nobody could be asked (this run has no approval handler). " +
+      "Do not retry it. Tell the user exactly what you wanted to do so they can approve it in an interactive run, allow it with --yes, or set approval.delete_path to \"never\".",
+  );
+
+  const open = createAgent({ config: await makeConfig(t, server.url, { approval: { delete_path: "never" } }, dir), approve: () => assert.fail("must not ask") });
+  assert.equal(open.requiresApproval("delete_path"), false);
+  assert.equal(await open.run("delete old.txt"), "done");
+  await assert.rejects(() => fs.access(path.join(dir, "old.txt")));
+});
+
+test("approval requests from subagents reach the root handler tagged with the subagent id", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "tmp.log"), "x", "utf8");
+  const server = await startMockLlm((body) => {
+    const user = body.messages.find((m) => m.role === "user")?.content ?? "";
+    const done = body.messages.some((m) => m.role === "tool");
+    if (user.includes("SUB:")) {
+      return done ? textResponse(`sub result: ${body.messages.find((m) => m.role === "tool").content}`) : toolCallsResponse([{ id: "s1", name: "delete_path", arguments: { path: "tmp.log" } }]);
+    }
+    return done ? textResponse("main done") : toolCallsResponse([{ id: "m1", name: "delegate_to_subagent", arguments: { task: "SUB: remove tmp.log" } }]);
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { subagent: { maxDepth: 2, maxSteps: 4, delegateReads: false } }, dir);
+  const asked = [];
+  const agent = createAgent({
+    config,
+    approve: (request) => {
+      asked.push(request);
+      return true;
+    },
+  });
+  assert.equal(await agent.run("tidy"), "main done");
+  assert.equal(asked.length, 1);
+  assert.equal(asked[0].name, "delete_path");
+  assert.equal(asked[0].subagentId, "sub-1");
+  assert.equal(asked[0].agentDepth, 1);
+  await assert.rejects(() => fs.access(path.join(dir, "tmp.log")));
 });

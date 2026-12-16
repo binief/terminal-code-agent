@@ -44,6 +44,8 @@ export function summarizeToolCall(name, args = {}) {
       const glob = a.glob ? ` glob=${clip(a.glob, 30)}` : "";
       return `${where}${depth}${glob}`;
     }
+    case "delete_path":
+      return `${clip(a.path ?? "", 80)}${a.recursive === true ? " (recursive)" : ""}`;
     case "create_or_edit_file": {
       const path = clip(a.path, 60);
       if (typeof a.content === "string") {

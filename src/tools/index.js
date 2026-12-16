@@ -2,19 +2,31 @@ import { ToolError } from "../errors.js";
 import { createReadFileTool, createCreateOrEditFileTool } from "./file-tools.js";
 import { createSearchTool } from "./search.js";
 import { createListFilesTool } from "./list-files.js";
+import { createDeletePathTool } from "./delete.js";
 import { createExecuteCommandTool } from "./shell.js";
 import { createDelegateTool } from "./subagent.js";
 import { createDelegatedReadFileTool } from "./read-delegated.js";
 
 export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./paths.js";
 
+/** Names of every tool the agent can expose, in registration order. */
+export const TOOL_NAMES = Object.freeze([
+  "read_file",
+  "create_or_edit_file",
+  "delete_path",
+  "search",
+  "list_files",
+  "execute_command",
+  "delegate_to_subagent",
+]);
+
 /**
- * Create the agent's tool set. There are six tools in total, grouped into
- * the categories: read files, create/edit files, search, list files,
- * execute commands, and delegate to subagents.
+ * Create the agent's tool set. There are seven tools in total, grouped into
+ * the categories: read files, create/edit files, delete files/directories,
+ * search, list files, execute commands, and delegate to subagents.
  *
  * `delegate_to_subagent` is only registered when `config.subagent.enabled` is
- * not `false`; with subagents disabled the agent exposes the four remaining
+ * not `false`; with subagents disabled the agent exposes the six remaining
  * tools and the model never sees a delegation tool.
  *
  * `read_file` comes in two flavours. When subagents are enabled,
@@ -30,8 +42,8 @@ export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./pat
  * independent calls from the same assistant turn concurrently:
  *   - `read_file`, `search`, `list_files`, `delegate_to_subagent` are
  *     read-only / isolated and may run in parallel;
- *   - `create_or_edit_file` and `execute_command` mutate the workspace and
- *     always run one at a time, in the model's requested order.
+ *   - `create_or_edit_file`, `delete_path` and `execute_command` mutate the
+ *     workspace and always run one at a time, in the model's requested order.
  *
  * @param {{
  *   config: object,
@@ -52,6 +64,7 @@ export function createTools({ config, depth = 0, runSubagent, runSubagents, read
   const tools = [
     delegateReads ? createDelegatedReadFileTool({ config, readWithSubagent }) : createReadFileTool({ config }),
     createCreateOrEditFileTool({ config }),
+    createDeletePathTool({ config }),
     createSearchTool({ config }),
     createListFilesTool({ config }),
     createExecuteCommandTool({ config, delegatedReads: delegateReads }),

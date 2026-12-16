@@ -17,8 +17,8 @@
 import { detectShellFileRead } from "./loop-guard.js";
 
 export const COMMAND_POLICY_ACTIONS = Object.freeze(["block", "warn", "allow"]);
-export const COMMAND_POLICY_KINDS = Object.freeze(["fileReads", "fileWrites", "search", "listing"]);
-export const DEFAULT_COMMAND_POLICY = Object.freeze({ fileReads: "block", fileWrites: "block", search: "warn", listing: "block" });
+export const COMMAND_POLICY_KINDS = Object.freeze(["fileReads", "fileWrites", "deletes", "search", "listing"]);
+export const DEFAULT_COMMAND_POLICY = Object.freeze({ fileReads: "block", fileWrites: "block", deletes: "block", search: "warn", listing: "block" });
 
 const FILE_TOKEN = String.raw`(?:"[^"]+"|'[^']+'|[^\s;&|<>"']+)`;
 const NULL_SINKS = /^(?:\/dev\/null|nul|\$null)$/i;
@@ -169,9 +169,91 @@ export function detectShellListing(command) {
 }
 
 /**
- * @returns {{ kind: "fileWrites" | "fileReads" | "search" | "listing", paths: string[], via: string } | null}
+ * Detect a shell command that deletes files or directories: `rm`, `rmdir`,
+ * `del`/`erase`/`rd`, `Remove-Item`/`ri`, `unlink`, `shred`, `find … -delete`,
+ * `… | xargs rm`, and Python/Node one-liners calling os.remove, shutil.rmtree,
+ * fs.rmSync and friends. Deletions go through `delete_path`, which the user
+ * approves; the shell must not be a way around that prompt.
+ * @returns {{ paths: string[], via: string } | null}
+ */
+export function detectShellDelete(command) {
+  if (typeof command !== "string") return null;
+  const text = command.trim();
+  if (text.length === 0) return null;
+
+  const py = /^(?:python3?|py)\s+-c\s+(["'])([\s\S]*)\1\s*$/.exec(text);
+  if (py) {
+    const call = /\b(?:os\.(?:remove|unlink|rmdir|removedirs)|shutil\.rmtree|rmtree|Path\([^)]*\)\.(?:unlink|rmdir))\s*\(/.exec(py[2]);
+    if (!call) return null;
+    const arg = /\(\s*(?:r|u)?(["'])([^"']+)\1/.exec(py[2].slice(call.index));
+    return { paths: arg ? [arg[2]] : [], via: "python" };
+  }
+  const node = /^node\s+(?:-e|--eval|-p)\s+(["'])([\s\S]*)\1\s*$/.exec(text);
+  if (node) {
+    const call = /\b(?:rmSync|rmdirSync|unlinkSync|rm|rmdir|unlink)\(\s*(["'`])([^"'`]+)\1/.exec(node[2]);
+    return call ? { paths: [call[2]], via: "node" } : null;
+  }
+
+  const segments = text.split(/\s*(?:;|&&|\|\|)\s*/);
+  const paths = [];
+  let via = null;
+  for (const segment of segments) {
+    const stages = segment.split(/\s*\|\s*/).map((stage) => stage.trim());
+    for (let i = 0; i < stages.length; i++) {
+      let stage = stages[i];
+      if (i > 0) {
+        // `find … | xargs rm`, `ls *.tmp | xargs -0 rm -f`
+        const xargs = /^xargs\b(?:\s+-\S+)*\s+(.*)$/.exec(stage);
+        if (!xargs) continue;
+        stage = xargs[1];
+      }
+      let match;
+      let rest = null;
+      if ((match = /^(?:sudo\s+)?(rm|rmdir|unlink|shred)\b(.*)$/.exec(stage))) {
+        via = via ?? match[1];
+        rest = match[2];
+      } else if ((match = /^(del|erase|rd)\b(.*)$/i.exec(stage))) {
+        via = via ?? match[1].toLowerCase();
+        rest = match[2];
+      } else if ((match = /^(?:Remove-Item|ri)\b(.*)$/i.exec(stage))) {
+        via = via ?? "Remove-Item";
+        rest = match[1];
+      } else if (/^find\b.*\s-delete\b/.test(stage)) {
+        via = via ?? "find -delete";
+        const dir = /^find\s+(\S+)/.exec(stage);
+        if (dir && !dir[1].startsWith("-")) paths.push(unquote(dir[1]));
+        continue;
+      } else {
+        continue;
+      }
+      const tokens = rest.match(new RegExp(FILE_TOKEN, "g")) ?? [];
+      let skipNext = false;
+      for (const token of tokens) {
+        const name = unquote(token);
+        if (skipNext) {
+          skipNext = false;
+          continue;
+        }
+        if (/^-(?:Path|LiteralPath)$/i.test(name)) continue;
+        if (/^-(?:Filter|Include|Exclude)$/i.test(name)) {
+          skipNext = true;
+          continue;
+        }
+        if (name.startsWith("-") || /^\/[a-z]+$/i.test(name)) continue;
+        paths.push(name);
+      }
+    }
+  }
+  if (!via) return null;
+  return { paths: [...new Set(paths)], via };
+}
+
+/**
+ * @returns {{ kind: "fileWrites" | "deletes" | "fileReads" | "search" | "listing", paths: string[], via: string } | null}
  */
 export function classifyCommand(command) {
+  const deletion = detectShellDelete(command);
+  if (deletion) return { kind: "deletes", paths: deletion.paths, via: deletion.via };
   const write = detectShellFileWrite(command);
   if (write) return { kind: "fileWrites", paths: write.paths, via: write.via };
   const search = detectShellSearch(command);
@@ -186,6 +268,7 @@ export function classifyCommand(command) {
 const TOOL_FOR_KIND = {
   fileReads: "read_file",
   fileWrites: "create_or_edit_file",
+  deletes: "delete_path",
   search: "search",
   listing: "list_files",
 };
@@ -204,6 +287,11 @@ function adviceFor(kind, classification, { delegatedReads }) {
       return (
         `execute_command is not for writing or editing files${files}. Use create_or_edit_file instead: ` +
         "{ path, content } to create or overwrite a file, or { path, old_text, new_text } to make an exact edit (it keeps the file's line endings and reports mismatches precisely)."
+      );
+    case "deletes":
+      return (
+        `execute_command is not for deleting files or directories${files}. Use delete_path instead: ` +
+        "delete_path { path, recursive? } removes one file or directory after the user approves it."
       );
     case "search":
       return (
@@ -224,7 +312,7 @@ function adviceFor(kind, classification, { delegatedReads }) {
  * Decide what to do with a command under the configured policy.
  *
  * @param {string} command
- * @param {{ fileReads?: string, fileWrites?: string, search?: string, listing?: string } | undefined} policy
+ * @param {{ fileReads?: string, fileWrites?: string, deletes?: string, search?: string, listing?: string } | undefined} policy
  * @param {{ delegatedReads?: boolean }} [context]
  * @returns {{ action: "allow" } | { action: "warn" | "block", kind: string, tool: string, message: string, via: string, paths: string[] }}
  */

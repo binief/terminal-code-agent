@@ -511,7 +511,7 @@ test("CLI /delegate, --delegate and /tools make subagent use explicit and visibl
   const input = ["/tools", "/delegate", "/delegate SUB one | SUB two", "/delegate SUB three", "/exit"].join("\n") + "\n";
   const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input });
   assert.equal(result.code, 0, result.stderr);
-  assert.match(result.stderr, /Tools: read_file, create_or_edit_file, search, list_files, execute_command, delegate_to_subagent — subagents enabled \(maxDepth 2, maxConcurrency 4, maxSteps 3\); file reads go through reader subagents\./);
+  assert.match(result.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, delegate_to_subagent — subagents enabled \(maxDepth 2, maxConcurrency 4, maxSteps 3\); file reads go through reader subagents\./);
   assert.match(result.stderr, /Usage: \/delegate <task>/);
   assert.match(result.stderr, /· delegate_to_subagent: 2 tasks in parallel|· delegate_to_subagent: .*SUB one/);
   assert.match(result.stderr, /▶ sub-1 \(1\/2\) started .*: SUB one/);
@@ -539,7 +539,7 @@ test("CLI /delegate, --delegate and /tools make subagent use explicit and visibl
   );
   const disabled = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "/tools\n/delegate SUB x\n/exit\n" });
   assert.equal(disabled.code, 0, disabled.stderr);
-  assert.match(disabled.stderr, /Tools: read_file, create_or_edit_file, search, list_files, execute_command — subagents disabled/);
+  assert.match(disabled.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command — subagents disabled/);
   assert.match(disabled.stderr, /Cannot delegate: subagents are disabled/);
 });
 
@@ -1244,4 +1244,88 @@ test("CLI: the command policy refuses shell file reads/writes with the right too
   assert.match(result.stderr, /· execute_command: Get-Content app\.py\n  ✗ execute_command is not for reading files \(app\.py\)\. Use read_file instead: read_file \{ path \} for the whole file, or read_file \{ path, offset, limit \} for exactly those lines, verbatim and untruncated…\n· read_file: app\.py \(lines 1-1\)/);
   assert.match(result.stderr, /· execute_command: echo "y = 2" >> app\.py\n  ✗ execute_command is not for writing or editing files \(app\.py\)\. Use create_or_edit_file instead/);
   assert.equal(await fs.readFile(path.join(dir, "app.py"), "utf8"), "x = 1\n");
+});
+
+test("CLI asks before delete_path: y runs it, n declines it, a allows the tool for the session, /approve reports the state", async (t) => {
+  const dir = await makeTempDir(t);
+  for (const name of ["a.txt", "b.txt", "c.txt", "d.txt"]) await fs.writeFile(path.join(dir, name), name, "utf8");
+  const server = await startMockLlm((body) => {
+    const user = body.messages.filter((m) => m.role === "user").at(-1)?.content ?? "";
+    const target = /delete (\w\.txt)/.exec(user)?.[1];
+    if (target && !body.messages.some((m) => m.role === "tool" && m.content.includes(target))) {
+      return toolCallsResponse([{ id: `del-${target}`, name: "delete_path", arguments: { path: target } }]);
+    }
+    const last = body.messages.at(-1);
+    return textResponse(last.role === "tool" ? `result: ${last.content}` : "ok");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }), "utf8");
+
+  const input = [
+    "/approve",
+    "delete a.txt",
+    "y",
+    "delete b.txt",
+    "maybe", // not an answer: ignored, asked again
+    "n",
+    "delete c.txt",
+    "a",
+    "delete d.txt", // no prompt: allowed for the session
+    "/approve",
+    "/exit",
+  ].join("\n") + "\n";
+  const result = await runCli(["--chat", "--no-stream", "--no-color"], { cwd: dir, input });
+  assert.equal(result.code, 0, result.stderr);
+
+  assert.match(result.stderr, /Approval — asks before: delete_path\. \/approve <tool> stops asking for that tool until \/exit\./);
+  assert.match(result.stderr, /\? delete_path: a\.txt — approve\? \[y\]es \/ \[n\]o \/ \[a\]lways for delete_path /);
+  assert.match(result.stdout, /result: Deleted file a\.txt \(5 B\)\./);
+  assert.match(result.stderr, /\(ignored "maybe" — answer y, n or a\)/);
+  assert.match(result.stderr, /✗ The user declined delete_path \(b\.txt\)\./);
+  assert.match(result.stdout, /result: Error: The user declined delete_path \(b\.txt\)\. Do not retry the same call\./);
+  assert.match(result.stderr, /✓ delete_path is allowed without asking for the rest of this session/);
+  assert.match(result.stdout, /result: Deleted file c\.txt \(5 B\)\./);
+  assert.match(result.stderr, /✓ delete_path: d\.txt — approved \(always allowed for this session\)/);
+  assert.match(result.stdout, /result: Deleted file d\.txt \(5 B\)\./);
+  assert.match(result.stderr, /Approval — allowed for this session: delete_path\./);
+  assert.equal((result.stderr.match(/approve\? \[y\]es/g) ?? []).length, 4, "a.txt, b.txt (twice), c.txt prompted; d.txt did not");
+
+  await assert.rejects(() => fs.access(path.join(dir, "a.txt")));
+  assert.equal(await fs.readFile(path.join(dir, "b.txt"), "utf8"), "b.txt", "declined delete left the file alone");
+  await assert.rejects(() => fs.access(path.join(dir, "c.txt")));
+  await assert.rejects(() => fs.access(path.join(dir, "d.txt")));
+});
+
+test("CLI single-run mode without a terminal declines approval-gated calls unless --yes is given; shell deletions are refused", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "old.txt"), "old", "utf8");
+  const server = await startMockLlm((body) => {
+    const tools = body.messages.filter((m) => m.role === "tool");
+    if (tools.length === 0) return toolCallsResponse([{ id: "sh", name: "execute_command", arguments: { command: "rm -f old.txt" } }]);
+    if (tools.length === 1) return toolCallsResponse([{ id: "d1", name: "delete_path", arguments: { path: "old.txt" } }]);
+    return textResponse(`final: ${tools.at(-1).content}`);
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }), "utf8");
+
+  const declined = await runCli(["--once", "--no-stream", "--no-color", "remove old.txt"], { cwd: dir });
+  assert.equal(declined.code, 0, declined.stderr);
+  assert.match(declined.stderr, /✗ execute_command is not for deleting files or directories \(old\.txt\)\. Use delete_path instead/);
+  assert.match(declined.stderr, /✗ delete_path: old\.txt — needs approval, but there is no terminal to ask on; declined \(run interactively, pass --yes, or set approval\.delete_path to "never"\)/);
+  assert.match(declined.stdout, /final: Error: delete_path \(old\.txt\) needs the user's approval before it runs, but nobody could be asked \(no terminal to ask on\)\. Do not retry it\. Tell the user exactly what you wanted to do/);
+  assert.equal(await fs.readFile(path.join(dir, "old.txt"), "utf8"), "old");
+
+  const approved = await runCli(["--once", "--no-stream", "--no-color", "--yes", "remove old.txt"], { cwd: dir });
+  assert.equal(approved.code, 0, approved.stderr);
+  assert.match(approved.stderr, /✓ delete_path: old\.txt — approved \(--yes\)/);
+  assert.match(approved.stdout, /final: Deleted file old\.txt \(3 B\)\./);
+  await assert.rejects(() => fs.access(path.join(dir, "old.txt")));
+
+  // approval.<tool>: "never" in config removes the prompt entirely.
+  await fs.writeFile(path.join(dir, "old.txt"), "old", "utf8");
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, approval: { delete_path: "never" } }), "utf8");
+  const silent = await runCli(["--once", "--no-stream", "--no-color", "remove old.txt"], { cwd: dir });
+  assert.equal(silent.code, 0, silent.stderr);
+  assert.ok(!/needs approval|approve\?|approved \(/.test(silent.stderr), silent.stderr);
+  assert.match(silent.stdout, /final: Deleted file old\.txt \(3 B\)\./);
 });

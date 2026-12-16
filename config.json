@@ -23,8 +23,12 @@
   "commandPolicy": {
     "fileReads": "block",
     "fileWrites": "block",
+    "deletes": "block",
     "search": "warn",
     "listing": "block"
+  },
+  "approval": {
+    "delete_path": "ask"
   },
   "loopGuard": {
     "maxUnproductiveCalls": 10

@@ -26,10 +26,12 @@ const CHAT_HELP = `Commands:
   /continue        Resume the last interrupted or failed task from where it stopped
   /delegate <task> Run the task through subagents explicitly; separate parallel tasks with " | "
   /tools           List the tools offered to the model (shows whether subagents are enabled)
+  /approve [tool]  Show which tools need your approval, or stop asking for one tool this session
   /stream [on|off] Show or set streaming mode
   /thinking [on|off] Show or hide the model's thinking (reasoning) blocks
   /exit            Leave the chat (also /quit; Ctrl-D also exits)
 Ctrl-C interrupts a running task; at an idle prompt it exits the chat.
+When a tool needs approval (by default delete_path), answer y (yes), n (no) or a (always allow this tool for the session).
 After an interruption, /continue (or any follow-up message) resumes the work; /new discards it.`;
 
 function printUsage(stream) {
@@ -58,6 +60,7 @@ function printUsage(stream) {
       "      --once             Single-run mode: run the task (or piped stdin) once, print the answer, and exit",
       "      --chat             Stay in chat mode after the task even when stdin is not a TTY",
       "      --delegate         Run the task through subagents explicitly (split parallel tasks with \" | \")",
+      "  -y, --yes              Approve every tool call that would otherwise ask for confirmation (\"approval\" in config)",
       "  -h, --help             Show this help",
       "  -V, --version          Show the version",
       "",
@@ -68,6 +71,8 @@ function printUsage(stream) {
       "  • When stdin is not a TTY (piped/redirected), the task is read from stdin (or the",
       "    task argument), run once, and the process exits.",
       "  • Use --once in scripts/CI even when stdin is a terminal.",
+      "  • Tools listed under \"approval\": \"ask\" in config (default: delete_path) wait for your y/n at the",
+      "    prompt; without a terminal they are refused unless --yes is given.",
       "",
       "GitHub Copilot:",
       "  copilot login      Sign in to GitHub (device flow) and authorize Copilot; stores the token",
@@ -129,6 +134,7 @@ function parseArgv(argv) {
     else if (arg === "--once") options.once = true;
     else if (arg === "--chat") options.chat = true;
     else if (arg === "--delegate") options.delegate = true;
+    else if (arg === "--yes" || arg === "-y") options.yes = true;
     else if (arg === "--timeout") options.timeoutMs = Math.max(1, parseMs(arg, argv[++i]));
     else if (arg.startsWith("--timeout=")) options.timeoutMs = Math.max(1, parseMs("--timeout", arg.slice("--timeout=".length)));
     else if (arg === "--connect-timeout") options.connectTimeoutMs = parseMs(arg, argv[++i]);
@@ -445,6 +451,13 @@ function createOutput({ color = "auto", markdown = undefined, markdownDefault = 
       process.stderr.write(`${text}\n`);
       lastKind = "status";
     },
+    /** A prompt that waits for input on the same line (no trailing newline). */
+    question(text) {
+      clearWaitingLine();
+      ensureStdoutLineStart();
+      process.stderr.write(text);
+      lastKind = "status";
+    },
     /** Informational line in the "rail" style (banner, hints, confirmations). */
     infoLine(text) {
       this.statusLine(dim(text));
@@ -615,6 +628,10 @@ function formatEvent(event) {
       return `[tool]${tag} ${event.name} ${JSON.stringify(event.arguments)}`;
     case "tool_result":
       return `[tool]${tag} ${event.name} ${event.ok ? "ok" : "error"} (${event.output.length} chars)`;
+    case "approval_request":
+      return `[approval]${tag} ${event.name} ${event.summary ? `${event.summary} ` : ""}— waiting for the user`;
+    case "approval_result":
+      return `[approval]${tag} ${event.name} ${event.approved ? "approved" : `declined${event.reason ? ` (${event.reason})` : ""}`}`;
     case "loop_guard":
       return `[tool]${tag} ${event.name} loop guard: ${event.notes.map((note) => clip(note.replace(/^\[|\]$/g, ""), 200)).join(" | ")}`;
     case "subagent_queued":
@@ -1177,6 +1194,22 @@ function handleCommand(input, { agent, session, output }) {
     case "tools":
       output.statusLine(describeTools(agent));
       return "continue";
+    case "approve": {
+      const name = args[0];
+      if (!name) {
+        output.statusLine(describeApproval(agent, session));
+        return "continue";
+      }
+      if (!agent.tools.some((tool) => tool.name === name)) {
+        output.statusLine(`Unknown tool "${name}". Tools: ${agent.tools.map((tool) => tool.name).join(", ")}.`);
+      } else if (!agent.requiresApproval(name)) {
+        output.statusLine(`${name} never asks for approval (approval.${name} is "never").`);
+      } else {
+        (session.approvedTools ?? (session.approvedTools = new Set())).add(name);
+        output.statusLine(`${name} is allowed without asking for the rest of this session.`);
+      }
+      return "continue";
+    }
     case "delegate": {
       const rest = input.slice(1 + rawCmd.length).trim();
       const tasks = splitDelegateTasks(rest);
@@ -1242,12 +1275,92 @@ function createLineQueue(rl) {
     while (waiters.length > 0) waiters.shift()(null);
   });
   return {
-    async next() {
+    /**
+     * Next line, or `null` when input is closed or `signal` aborts first
+     * (an abandoned waiter is removed so the line it would have taken is
+     * kept for the next reader).
+     */
+    async next(signal) {
       if (queue.length > 0) return queue.shift();
       if (closed) return null;
-      return new Promise((resolve) => waiters.push(resolve));
+      if (signal?.aborted) return null;
+      return new Promise((resolve) => {
+        const waiter = (line) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(line);
+        };
+        const onAbort = () => {
+          const index = waiters.indexOf(waiter);
+          if (index >= 0) waiters.splice(index, 1);
+          resolve(null);
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        waiters.push(waiter);
+      });
     },
   };
+}
+
+/**
+ * The approval prompt for tools under `approval: "ask"`. Requests are
+ * answered one at a time (parallel subagents may ask concurrently); `y`
+ * runs the call, `n` (or an empty answer) declines it, `a` allows that tool
+ * for the rest of the session. `--yes` approves everything. Without a way to
+ * read an answer (piped stdin in single-run mode) every request is declined
+ * and the model is told why.
+ */
+function createApprover({ output, session, readLine, yes = false }) {
+  const c = output.c;
+  const always = session.approvedTools ?? (session.approvedTools = new Set());
+  let chain = Promise.resolve();
+  const ask = async ({ name, summary, subagentId, signal }) => {
+    const tag = subagentId ? `[${subagentId}] ` : "";
+    const what = `${name}${summary ? `: ${summary}` : ""}`;
+    if (yes || always.has(name)) {
+      output.infoLine(`  ✓ ${tag}${what} — approved (${yes ? "--yes" : `always allowed for this session`})`);
+      return true;
+    }
+    if (!readLine) {
+      output.errorLine(`  ✗ ${tag}${what} — needs approval, but there is no terminal to ask on; declined (run interactively, pass --yes, or set approval.${name} to "never")`);
+      throw new Error("no terminal to ask on");
+    }
+    while (true) {
+      output.question(`${c.prompt("?")} ${tag}${c.bold(what)} — approve? ${c.rail("[y]es / [n]o / [a]lways for " + name)} `);
+      const line = await readLine(signal);
+      if (line === null) {
+        process.stderr.write("\n");
+        return false;
+      }
+      // A terminal echoes the typed answer itself; piped input does not, so
+      // the transcript shows what was answered.
+      if (!process.stdin.isTTY) process.stderr.write(`${line.trim()}\n`);
+      const answer = line.trim().toLowerCase();
+      if (answer === "y" || answer === "yes") return true;
+      if (answer === "" || answer === "n" || answer === "no") return false;
+      if (answer === "a" || answer === "always") {
+        always.add(name);
+        output.infoLine(`  ✓ ${name} is allowed without asking for the rest of this session (/approve to review)`);
+        return true;
+      }
+      output.statusLine(c.rail(`  (ignored "${clip(line.trim(), 40)}" — answer y, n or a)`));
+    }
+  };
+  return (request) => {
+    const run = chain.then(() => ask(request));
+    chain = run.catch(() => {});
+    return run;
+  };
+}
+
+function describeApproval(agent, session) {
+  const asked = agent.tools.map((tool) => tool.name).filter((name) => agent.requiresApproval(name));
+  if (asked.length === 0) return "No tool needs approval (approval in config is \"never\" for every tool).";
+  const allowed = asked.filter((name) => session.approvedTools?.has(name));
+  const waiting = asked.filter((name) => !session.approvedTools?.has(name));
+  const parts = [];
+  if (waiting.length > 0) parts.push(`asks before: ${waiting.join(", ")}`);
+  if (allowed.length > 0) parts.push(`allowed for this session: ${allowed.join(", ")}`);
+  return `Approval — ${parts.join("; ")}. /approve <tool> stops asking for that tool until /exit.`;
 }
 
 /**
@@ -1270,12 +1383,15 @@ async function runChat({ agent, options, session, output, initialTask }) {
     if (session.activeAbort) session.activeAbort.abort();
     else rl.close();
   });
+  // Approval answers are read from the same input as chat messages.
+  agent.approve = createApprover({ output, session, yes: options.yes, readLine: (signal) => lines.next(signal) });
 
   if (interactive) {
     output.infoLine(
       `terminal-code-agent ${VERSION} — chat mode (streaming ${session.stream ? "on" : "off"}). /help for commands, /exit or Ctrl-D to quit.`,
     );
     output.infoLine(describeTools(agent));
+    if (!options.yes && agent.tools.some((tool) => agent.requiresApproval(tool.name))) output.infoLine(describeApproval(agent, session));
   }
 
   if (initialTask) {
@@ -1409,6 +1525,7 @@ async function main() {
     thinkingShownStep: null,
     trimAnswerStart: false,
     subStreams: new Map(),
+    approvedTools: new Set(),
   };
   const agent = createAgent({
     config,
@@ -1422,6 +1539,21 @@ async function main() {
     return;
   }
 
+  // Single-run mode: approval answers come from the terminal when there is
+  // one; with piped stdin there is nobody to ask, so such calls are declined
+  // unless --yes was given.
+  let approvalInput = null;
+  agent.approve = createApprover({
+    output,
+    session,
+    yes: options.yes,
+    readLine: stdinIsTTY
+      ? (signal) => {
+          approvalInput ??= createLineQueue(createInterface({ input: process.stdin, terminal: false }));
+          return approvalInput.next(signal);
+        }
+      : null,
+  });
   const result = await executeTurn(agent, task, {
     session,
     output,

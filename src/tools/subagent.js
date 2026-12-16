@@ -63,7 +63,7 @@ export function createDelegateTool({ config, depth, runSubagent, runSubagents })
     name: "delegate_to_subagent",
     parallelSafe: true,
     description:
-      "Delegate work to subagents: independent coding agents with the same workspace tools (read_file, create_or_edit_file, search, list_files, execute_command). " +
+      "Delegate work to subagents: independent coding agents with the same workspace tools (read_file, create_or_edit_file, delete_path, search, list_files, execute_command). " +
       "Each subagent starts with a fresh context, works until done, and returns a concise report; only the report enters your context. " +
       "USE THIS TOOL whenever a task splits into independent parts, for example: investigating or summarizing several files/modules/directories, " +
       "making the same kind of change in several places, running tests or builds while you keep working, or any exploration that would otherwise " +

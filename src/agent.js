@@ -211,10 +211,15 @@ export class Agent {
    * @param {typeof fetch} [options.fetchImpl] Optional fetch override (for tests/proxies).
    * @param {(event: object) => void} [options.onEvent] Optional progress callback.
    * @param {boolean} [options.stream] Stream responses (defaults to config.llm.stream, which defaults to true).
+   * @param {(request: { name: string, arguments: object, summary: string, agentDepth: number, subagentId?: string, signal?: AbortSignal }) => Promise<boolean> | boolean} [options.approve]
+   *   Asked before every call of a tool whose `config.approval[name]` is
+   *   `"ask"`; return `true` to run it. Without a handler such calls are
+   *   refused (the model is told the run cannot ask). Subagents reuse the
+   *   root agent's handler.
    */
   constructor(options = {}) {
     let { config } = options ?? {};
-    const { depth = 0, fetchImpl, onEvent, stream, subagentIds } = options ?? {};
+    const { depth = 0, fetchImpl, onEvent, stream, subagentIds, approve } = options ?? {};
     if (!config || typeof config !== "object") {
       throw new AgentError("Agent requires a resolved config object. Use loadConfig() first.");
     }
@@ -228,6 +233,7 @@ export class Agent {
     this.depth = depth;
     this.fetchImpl = fetchImpl;
     this.onEvent = onEvent;
+    this.approve = typeof approve === "function" ? approve : null;
     this.stream = typeof stream === "boolean" ? stream : config.llm?.stream ?? true;
     // Sequence shared by an agent and all of its nested subagents, used to
     // label subagent events (`sub-1`, `sub-2`, ...).
@@ -251,8 +257,54 @@ export class Agent {
       readWithSubagent: (spec) => this.readWithSubagent(spec),
     });
     this.openAiTools = toOpenAiTools(this.tools);
+    // Tools whose every call the user must approve (`approval.<tool>: "ask"`).
+    // They are scheduled one at a time so prompts never interleave with other
+    // tool output.
+    this._approvalTools = new Set(
+      this.tools.map((tool) => tool.name).filter((name) => config.approval?.[name] === "ask"),
+    );
+    this._schedulingTools = this.tools.map((tool) => (this._approvalTools.has(tool.name) ? { ...tool, parallelSafe: false } : tool));
     // Per-run loop guard (identical repeated calls, files read via the shell).
     this._ledger = null;
+  }
+
+  /** Whether calls of `name` are shown to the user for approval first. */
+  requiresApproval(name) {
+    return this._approvalTools.has(name);
+  }
+
+  /**
+   * Ask the approval handler about one tool call. Resolves to `null` when the
+   * call may run, otherwise to the error text returned to the model.
+   */
+  async _requestApproval(call, { step, signal }) {
+    const summary = summarizeToolCall(call.name, call.arguments);
+    const request = { name: call.name, arguments: call.arguments, summary, agentDepth: this.depth, signal };
+    this.emit({ type: "approval_request", step, id: call.id, ...request });
+    let approved = false;
+    let failure = null;
+    if (!this.approve) {
+      failure = "this run has no approval handler";
+    } else {
+      try {
+        approved = (await this.approve(request)) === true;
+      } catch (error) {
+        failure = error?.message ?? String(error);
+      }
+    }
+    this.emit({ type: "approval_result", step, id: call.id, name: call.name, summary, approved, reason: failure ?? undefined });
+    if (approved) return null;
+    const what = summary ? `${call.name} (${summary})` : call.name;
+    if (failure) {
+      // Nobody could be asked (no handler, or the prompt failed — e.g. no
+      // terminal): tell the model how the user can allow it.
+      return (
+        `Error: ${what} needs the user's approval before it runs, but nobody could be asked (${failure}). ` +
+        `Do not retry it. Tell the user exactly what you wanted to do so they can approve it in an interactive run, ` +
+        `allow it with --yes, or set approval.${call.name} to "never".`
+      );
+    }
+    return `Error: The user declined ${what}. Do not retry the same call. Explain what you intended to do and why, then ask the user how to proceed or continue without it.`;
   }
 
   /**
@@ -603,7 +655,7 @@ export class Agent {
    * @returns {Promise<{ results: Array<{ call: object, ok: boolean, output: string }>, aborted: boolean }>}
    */
   async _executeToolCalls(toolCalls, { step, signal }) {
-    const groups = groupToolCalls(toolCalls, this.tools, this.config.parallelToolCalls !== false);
+    const groups = groupToolCalls(toolCalls, this._schedulingTools, this.config.parallelToolCalls !== false);
     const results = new Array(toolCalls.length);
     let position = 0;
     let aborted = false;
@@ -641,11 +693,18 @@ export class Agent {
       }
 
       const runOne = async (call, index) => {
-        const result = await runTool(this.tools, call.name, call.arguments, {
-          signal,
-          callId: call.id,
-          coverage: this._ledger?.coverage ?? null,
-        });
+        // Tools under `approval: "ask"` wait for the user's answer first; a
+        // declined call becomes an error result and nothing runs.
+        const refusal = this.requiresApproval(call.name) && !signal?.aborted ? await this._requestApproval(call, { step, signal }) : null;
+        const result = refusal
+          ? { ok: false, output: refusal, code: "denied" }
+          : signal?.aborted && this.requiresApproval(call.name)
+            ? { ok: false, output: "Error: Command aborted by the user.", code: "aborted" }
+            : await runTool(this.tools, call.name, call.arguments, {
+                signal,
+                callId: call.id,
+                coverage: this._ledger?.coverage ?? null,
+              });
         // Loop guard notes ride along with the tool output so the model sees
         // them exactly where the wasted call happened.
         const notes =
@@ -715,6 +774,9 @@ export class Agent {
       fetchImpl: this.fetchImpl,
       stream: this.stream,
       subagentIds: this._subagentIds,
+      // Approval prompts from nested agents reach the same handler, tagged
+      // with the subagent that asked.
+      approve: this.approve ? (request) => this.approve({ ...request, subagentId: request.subagentId ?? id }) : undefined,
       onEvent: (event) =>
         this.emit({
           ...event,

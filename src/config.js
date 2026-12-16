@@ -4,6 +4,16 @@ import path from "node:path";
 import { ConfigError } from "./errors.js";
 import { estimateMessagesTokens } from "./context.js";
 import { COMMAND_POLICY_ACTIONS, COMMAND_POLICY_KINDS, DEFAULT_COMMAND_POLICY } from "./command-policy.js";
+import { TOOL_NAMES } from "./tools/index.js";
+
+/**
+ * `approval` modes per tool: `ask` — every call is shown to the user, who
+ * must approve it before it runs (declined calls return an error to the
+ * model); `never` — the tool runs without asking.
+ */
+export const APPROVAL_MODES = Object.freeze(["ask", "never"]);
+/** Default `approval`: only deletions need the user's approval. */
+export const DEFAULT_APPROVAL = Object.freeze({ delete_path: "ask" });
 
 export const DEFAULT_CONFIG = Object.freeze({
   contextLimit: 128_000,
@@ -16,6 +26,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   color: "auto",
   markdown: true,
   commandPolicy: DEFAULT_COMMAND_POLICY,
+  approval: DEFAULT_APPROVAL,
   loopGuard: Object.freeze({
     // End a run after this many consecutive tool calls that only repeated
     // work already done (identical call+result, or a read refused because
@@ -49,6 +60,7 @@ const TOP_LEVEL_KEYS = new Set([
   "color",
   "markdown",
   "commandPolicy",
+  "approval",
   "loopGuard",
   "subagent",
 ]);
@@ -496,6 +508,27 @@ export async function resolveConfig(raw, options = {}) {
   }
   commandPolicy = Object.freeze(commandPolicy);
 
+  // Per-tool approval: which tools must be confirmed by the user before each
+  // call. Keys are tool names; unknown names are rejected so a typo cannot
+  // silently leave a tool unguarded.
+  const approval = {};
+  for (const name of TOOL_NAMES) approval[name] = DEFAULT_APPROVAL[name] ?? "never";
+  if (raw.approval !== undefined) {
+    if (!isPlainObject(raw.approval)) {
+      throw new ConfigError(`Invalid configuration: approval must be an object mapping tool names to "ask" or "never". Received ${JSON.stringify(raw.approval)}.`);
+    }
+    for (const key of Object.keys(raw.approval)) {
+      if (!TOOL_NAMES.includes(key)) {
+        throw new ConfigError(`Invalid configuration: unknown key "approval.${key}". Allowed keys (tool names): ${TOOL_NAMES.join(", ")}.`);
+      }
+      const value = raw.approval[key];
+      if (!APPROVAL_MODES.includes(value)) {
+        throw new ConfigError(`Invalid configuration: approval.${key} must be "ask" or "never". Received ${JSON.stringify(value)}.`);
+      }
+      approval[key] = value;
+    }
+  }
+
   let loopGuard = { ...DEFAULT_CONFIG.loopGuard };
   if (raw.loopGuard !== undefined) {
     if (!isPlainObject(raw.loopGuard)) {
@@ -633,6 +666,7 @@ export async function resolveConfig(raw, options = {}) {
     color,
     markdown,
     commandPolicy,
+    approval: Object.freeze(approval),
     loopGuard,
     subagent,
     source,

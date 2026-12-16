@@ -66,3 +66,8 @@ test("summarizeToolCall describes list_files calls", () => {
   assert.equal(summarizeToolCall("list_files", {}), "workspace");
   assert.equal(summarizeToolCall("list_files", { path: "src", depth: 3, glob: "**/*.js" }), "src depth=3 glob=**/*.js");
 });
+
+test("summarizeToolCall describes delete_path calls", () => {
+  assert.equal(summarizeToolCall("delete_path", { path: "build" }), "build");
+  assert.equal(summarizeToolCall("delete_path", { path: "build", recursive: true }), "build (recursive)");
+});
