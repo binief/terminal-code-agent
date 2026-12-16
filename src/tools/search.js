@@ -70,7 +70,9 @@ export function createSearchTool({ config }) {
     name: "search",
     parallelSafe: true,
     description:
-      "Search files inside the workspace. With `pattern`, performs a text or regular-expression content search and returns matching lines. " +
+      "Search files inside the workspace. This is the ONLY way to find text or files (never grep, rg, findstr, Select-String, " +
+      "git grep, or find -name through execute_command). With `pattern`, performs a text or regular-expression content search " +
+      "and returns matching lines with file paths and line numbers (use those numbers with read_file offset/limit). " +
       "Without `pattern`, lists files matching an optional `glob` (for example \"*.js\" or \"src/**/*.ts\").",
     parameters: {
       type: "object",

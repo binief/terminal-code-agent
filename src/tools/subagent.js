@@ -71,7 +71,7 @@ export function createDelegateTool({ config, depth, runSubagent, runSubagents })
       "use `task` (a single string) for one subagent. Write every task so it can be done without your conversation: name the files or directories, " +
       "say what to do, and say what to report back. Example: " +
       '{"tasks": ["Read src/db/ and report every public function with a one-line purpose", "Run `npm test` and report failing tests with their error messages"]}.' +
-      " Do not delegate trivial single-file edits or a single quick read.",
+      " Do not delegate trivial work (a single quick read, one small edit, one command). When the reports come back, use them directly; do not redo the subagents' work yourself.",
     parameters: {
       type: "object",
       properties: {

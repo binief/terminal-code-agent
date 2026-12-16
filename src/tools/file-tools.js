@@ -131,12 +131,14 @@ export function createReadFileTool({ config }) {
     name: "read_file",
     parallelSafe: true,
     description:
-      "Read a text file inside the workspace. Omit offset and limit to read the whole file in one call; that is " +
-      "the normal way to inspect a file. Pass offset and limit to get exactly that line range, verbatim and never " +
-      "truncated (use this for the specific lines you need, e.g. before an edit). A read without limit that is too " +
-      "large for one call ends with a marker stating which lines were shown and the exact `offset` to pass next; " +
-      "always continue from that offset and never request overlapping ranges. Never read files through " +
-      "execute_command (cat, sed, type, python -c …): this tool is faster and tracks what you already read.",
+      "Read a text file inside the workspace. This is the ONLY way to read files (never cat, type, head, tail, sed -n, " +
+      "Get-Content, or python -c print(open(...).read()) through execute_command). Omit offset and limit to read the " +
+      "whole file in one call; that is the normal way to inspect a file. Pass offset and limit to get exactly that line " +
+      "range, verbatim and never truncated — use it with line numbers from search results or earlier reads, e.g. to get " +
+      "the exact text of a function before editing it. Read each file or range once and work from what is already in the " +
+      "conversation; do not page through a file in slices or re-read ranges you have seen. A read without limit that is " +
+      "too large for one call ends with a marker stating which lines were shown and the exact `offset` to pass next; " +
+      "always continue from that offset, never from a guessed one, and never request overlapping ranges.",
     parameters: {
       type: "object",
       properties: {
@@ -318,9 +320,11 @@ export function createCreateOrEditFileTool({ config }) {
     name: "create_or_edit_file",
     parallelSafe: false,
     description:
-      "Create a new file or edit an existing file inside the workspace. " +
+      "Create a new file or edit an existing file inside the workspace. This is the ONLY way to write or change files " +
+      "(never echo > file, tee, sed -i, Set-Content, Out-File, or python/node one-liners through execute_command). " +
       "Provide `content` to write the entire file (creating parent directories as needed), " +
-      "or provide `old_text` and `new_text` to replace an exact occurrence of text in an existing file. " +
+      "or provide `old_text` and `new_text` to replace an exact occurrence of text in an existing file; prefer a targeted " +
+      "old_text/new_text edit over rewriting a whole file, and copy old_text verbatim from a read_file result. " +
       "Line endings are handled for you: old_text is matched regardless of LF/CRLF, and edits keep the file's existing " +
       "line-ending style; new files use the configured style (default: the operating system's). Indentation and other " +
       "whitespace must still match exactly.",

@@ -40,7 +40,8 @@ export function createExecuteCommandTool({ config, delegatedReads = false }) {
       "scripts, and other programs. Returns exit code, stdout, and stderr. Commands are non-interactive and time out after " +
       "the configured limit." +
       (excluded.length > 0
-        ? ` NOT for: ${excluded.join("; ")}.${blocked.length > 0 ? " Such commands are refused and must be done with the named tool." : ""}`
+        ? ` NOT for: ${excluded.join("; ")}.${blocked.length > 0 ? " Such commands are refused; when that happens, do the same thing with the named tool instead of rephrasing the command." : ""}` +
+          " If a result ends with a [policy note: …], [loop guard: …] or [hint: …], follow it."
         : ""),
     parameters: {
       type: "object",
