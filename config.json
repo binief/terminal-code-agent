@@ -8,6 +8,7 @@
     "model": "qwen2.5-coder:7b",
     "stream": true,
     "timeoutMs": 120000,
+    "connectTimeoutMs": 10000,
     "maxRetries": 0
   },
   "contextLimit": 128000,

@@ -64,12 +64,13 @@ node bin/terminal-code-agent.js "Summarize README.md"
 | `-v, --verbose` | Print LLM requests, context trimming, full tool-call arguments and results to stderr (instead of the short per-tool summaries). |
 | `-s, --stream` / `--no-stream` | Force streaming on/off for this run (default comes from `llm.stream`, which defaults to `true`). |
 | `--no-thinking` | Hide the model's thinking (reasoning) blocks; they are shown by default. See [Thinking and answer blocks](#thinking-and-answer-blocks). |
+| `--timeout <ms>` / `--connect-timeout <ms>` | Override `llm.timeoutMs` / `llm.connectTimeoutMs` for this run (see [Timeouts and unavailable servers](#timeouts-and-unavailable-servers)). |
 | `--once` | Single-run mode: run the task (or piped stdin) once, print the answer, and exit — even on a terminal. |
 | `--chat` | Stay in chat mode after the task even when stdin is not a terminal (useful for scripted multi-turn tests). |
 | `--delegate` | Run the task through subagents explicitly instead of letting the model decide: `terminal-code-agent --delegate "Summarize src/db/ | Run npm test and report failures"` fans out one subagent per ` \| `-separated part, then the model integrates the reports. See [Making the model delegate](#making-the-model-delegate). |
 | `-h, --help` / `-V, --version` | Help / version. |
 
-Exit codes: `2` configuration error, `3` LLM error, `4` agent error (e.g. step limit reached), `1` unexpected, `130` interrupted.
+Exit codes: `2` configuration error, `3` LLM error (including unreachable servers and timeouts), `4` agent error (e.g. step limit reached), `1` unexpected, `130` interrupted.
 
 ### Modes: chat vs single-run
 
@@ -185,7 +186,8 @@ Configuration is a JSON object, supplied as a file (`loadConfig({ configFile })`
 | `llm.apiKey` | `string` | no | — | Literal API key, sent as `Authorization: Bearer <key>`. Avoid committing secrets. |
 | `llm.apiKeyEnv` | `string` | no | — | Name of an environment variable to read the API key from. If set but missing/empty at load time, config loading fails. Mutually exclusive with `apiKey`. |
 | `llm.headers` | `object<string,string>` | no | `{}` | Extra request headers. `Authorization` is only added from the key if not already present (case-insensitive). |
-| `llm.timeoutMs` | `integer ≥ 1` | no | `120000` | Per-request timeout in milliseconds. |
+| `llm.timeoutMs` | `integer ≥ 1` | no | `120000` | Response timeout in milliseconds: time allowed for the server to start answering (non-streaming: the whole response; streaming: inactivity between chunks). Reported as `no response within …ms (llm.timeoutMs)`. |
+| `llm.connectTimeoutMs` | `integer ≥ 0` | no | `10000` | TCP connect timeout in milliseconds, checked before every request so an unreachable or down server fails in seconds instead of after `timeoutMs`. `0` disables the check. |
 | `llm.maxRetries` | `integer 0–10` | no | `0` | Retries for network errors and retryable HTTP statuses (408, 409, 425, 429, 5xx) with exponential backoff. |
 | `llm.stream` | `boolean` | no | `true` | Stream responses with `"stream": true` and Server-Sent Events. Set to `false` to wait for the full JSON response. The CLI `--stream`/`--no-stream` flags and `createAgent({ stream })` override this. |
 | `llm.extraBody` | `object` | no | — | Extra JSON fields merged into every chat-completions request body, for server-specific options such as Ollama's `think`/`options` or `reasoning_effort`. May not set `messages`, `model`, `stream`, `tools`, or `tool_choice`. |
@@ -195,6 +197,7 @@ Configuration is a JSON object, supplied as a file (`loadConfig({ configFile })`
 | `commandTimeoutMs` | `integer ≥ 1` | no | `30000` | Default timeout for `execute_command` (a tool call may override it per command, up to 600000 ms). |
 | `maxToolOutputChars` | `integer 100–10000000` | no | `24000` | Maximum characters returned to the model from a single tool result; longer output is truncated with a marker. For `read_file` the marker names the exact `offset` to continue from (see [Tools](#tools)). Raise it if files you expect to be read in one call are being split. |
 | `parallelToolCalls` | `boolean` | no | `true` | Run independent tool calls from the same assistant turn concurrently (see [Parallel execution](#parallel-execution)). Set to `false` to force every tool call to run one at a time. |
+| `lineEndings` | `"auto" \| "lf" \| "crlf"` | no | `"auto"` | Line-ending convention for files **created** by `create_or_edit_file` (`auto` = the operating system's, i.e. CRLF on Windows, LF elsewhere). Edits and overwrites always keep the existing file's convention. |
 | `subagent.enabled` | `boolean` | no | `true` | Enable subagents. When `false`, `delegate_to_subagent` is not registered at all (the agent exposes only the four file/search/command tools) and `runSubagent`/`runSubagents` reject. |
 | `subagent.maxDepth` | `integer 0–5` | no | `2` | Maximum delegation depth (how many levels of subagents may nest). `0` disables delegation with a clear tool error. |
 | `subagent.maxSteps` | `integer ≥ 1` | no | `12` | Maximum LLM calls for a subagent run. Also the step budget for fan-out subagents. |
@@ -245,6 +248,20 @@ and expects a standard chat-completions response: `{"choices":[{"message":{"role
 
 **Streaming:** with `llm.stream: true` (the default) requests set `"stream": true` and the client reads `text/event-stream` Server-Sent Events — `data: {"choices":[{"delta":{…}}]}` chunks terminated by `data: [DONE]`. Content deltas are emitted as they arrive; tool-call fragments are reassembled per index into complete tool calls (`id`, `name`, `arguments`). Comments (`: keep-alive`), `event:`/`id:` lines, and missing `[DONE]` markers are tolerated. If a server ignores `stream: true` and answers with a plain JSON completion, that response is accepted and emitted as a single delta. With `stream: false`, requests send `"stream": false` and expect a single JSON body. `llm.timeoutMs` bounds the whole request when non-streaming and the connection setup plus inactivity between chunks when streaming. Tests can pass any `fetchImpl` to `chatCompletion`/`streamChatCompletion`/`createAgent`.
 
+## Timeouts and unavailable servers
+
+A run never hangs silently on a missing or stuck LLM server. Three mechanisms, all per request (top-level, subagent, and reader-subagent calls alike):
+
+| Situation | What happens | Controlled by |
+| --- | --- | --- |
+| Nothing listening (`ECONNREFUSED`), unknown host, TLS error | Fails immediately: `Could not reach LLM endpoint <url>: connection refused (connect ECONNREFUSED 127.0.0.1:11434). Is the LLM server running and llm.url correct?` | — |
+| Host does not answer the TCP handshake (firewall, wrong IP, machine off) | Fails after the connect timeout: `connection timed out after 10000ms (llm.connectTimeoutMs). Is the LLM server running and llm.url correct?` | `llm.connectTimeoutMs` (default 10 s), `--connect-timeout` |
+| Server accepts but never answers (model still loading, overloaded, stuck proxy) | Fails after the response timeout: `no response within 120000ms (llm.timeoutMs). The server accepted the connection but did not answer in time: it may still be loading the model or be overloaded. Increase llm.timeoutMs if the model is slow to start.` While streaming, the same timer applies to inactivity between chunks (`no data for …ms`). | `llm.timeoutMs` (default 120 s), `--timeout` |
+
+While a request is outstanding the CLI shows that it is alive: on a terminal a single dimmed line on stderr is updated every second — `⏳ waiting for qwen2.5-coder:7b… 12s (timeout 120s)` — and erased as soon as the first token, thinking, tool call, or error arrives; when stderr is not a terminal (logs, CI) one plain line is printed after 5 s and then every 30 s. Ctrl-C aborts the pending request at any time. When the run ends the process exits immediately, even if a half-open connection to an unreachable host is still pending.
+
+Tips: a local model's first request after startup may take longer than later ones because the server loads weights — keep `llm.timeoutMs` generous (the default 120 s is usually fine) and let the short `connectTimeoutMs` catch the "server is simply not running" case. `llm.maxRetries` retries connection failures and retryable HTTP statuses with backoff (never after streamed output has started). Exit code `3` signals an LLM error in single-run mode; in chat mode the error is printed and the session continues.
+
 ## Thinking and answer blocks
 
 Reasoning models ("thinking" models such as Qwen3, DeepSeek-R1, gpt-oss, or any model that emits `<think>` tags) return their reasoning separately from the answer. The agent understands all the common shapes:
@@ -268,7 +285,22 @@ Reasoning is **never sent back to the model**: `agent.messages` holds only the a
 connect(url: str, *, timeout: float = 5.0) -> Driver
 ```
 
-The text a model says *alongside* its tool calls ("Let me check the file first.") is part of the answer and is printed on stdout as well — streamed as it arrives, or as a block per step with `--no-stream` (previously it was dropped in non-streaming mode). `--no-thinking` (or `/thinking off` in chat) hides the thinking blocks; `--verbose` adds a `[llm] thinking (N chars): …` summary per step, including for subagents (`[llm] [sub-2] thinking …`), whose reasoning is otherwise not displayed. Because thinking goes to stderr, `terminal-code-agent "…" > answer.txt` still captures only the answer.
+The text a model says *alongside* its tool calls ("Let me check the file first.") is part of the answer and is printed on stdout as well — streamed as it arrives, or as a block per step with `--no-stream` (previously it was dropped in non-streaming mode). Because thinking goes to stderr, `terminal-code-agent "…" > answer.txt` still captures only the answer.
+
+**Subagents** (task subagents and reader subagents) show their thinking and their answers too, as complete per-step blocks on stderr with the same rail prefix as their tool lines, so parallel subagents stay readable:
+
+```text
+▶ sub-1 started (1 running): SUB one
+    │ sub-1 ┌ thinking
+    │ sub-1 │ Subtask: inspect db.py. Use read_file.
+    │ sub-1 └
+    │ sub-1 ▸ I will check the file.
+    │ sub-1 · read_file: db.py
+    │ sub-1 ▸ Report: db.py defines connect(url) returning Driver(url).
+✓ sub-1 finished in 1.2s: SUB one
+```
+
+`▸` lines are what the subagent said in that step (text alongside its tool calls) and its final report; a reader subagent's `▸` line is the report it returned to the main agent. In normal mode a block longer than 20 lines is cut with `… (N more lines; --verbose shows all)`. `--no-thinking` (or `/thinking off` in chat) hides thinking blocks everywhere (answers stay); `--verbose` additionally logs `[llm] [sub-2] thinking (N chars): …`, `[llm] [sub-2] says …`, and `[llm] [sub-2] report …` summary lines.
 
 **Programmatic.** `llm_thinking_delta` (`{ step, text }`) fires as reasoning streams; `llm_thinking` (`{ step, content, streamed }`) fires once per step with the complete reasoning, after `llm_response` and before that step's `tool_call` events. `streamChatCompletion` accepts `onReasoning(text)` next to `onDelta(text)`, and both `chatCompletion` and `streamChatCompletion` return `reasoning` next to `content`. `createThinkTagSplitter()` / `splitThinkTags()` are exported.
 
@@ -300,7 +332,7 @@ Each tool also declares `parallelSafe`: `read_file`, `search`, and `delegate_to_
 
 - **`read_file { path | paths, purpose }`** (top-level agent, default) — reads through reader subagents; see [Reads through subagents](#reads-through-subagents). The main agent never receives raw file content, only a report answering `purpose`; `paths` (1–8) reads several files for one purpose in parallel; an identical repeat read of an unchanged file is rejected as a duplicate.
 - **`read_file { path, offset?, limit? }`** (subagents, and the top-level agent with `subagent.delegateReads: false`) — reads up to 2 MiB of UTF-8 text. Rejects directories and binary files (NUL byte detected). Called with just `path` it returns the **whole file verbatim** whenever it fits in `maxToolOutputChars`; that is the normal way to inspect a file, and the tool description tells the model so. When the file is larger, the output is cut on a line boundary and ends with a marker such as `[read_file output truncated: showing lines 1-612 of 2104; call read_file with offset=613 to continue]`, so the next call picks up exactly where the previous one stopped — no gaps, no overlap. `offset`/`limit` are 1-based line numbers for such continuation (or for deliberately re-checking a region); a windowed read that is itself too long is truncated the same way, and a single over-long line is clipped with a marker naming the next offset. Requesting a window that overlaps lines the previous call already returned for the same (unchanged) file is rejected with `Overlapping read of <path>: lines a-b overlap lines c-d, which the previous read_file call already returned. Continue with offset=N, or omit offset and limit to read the whole file.` — this stops the "lines 710-809, 715-814, 720-819…" crawl pattern. The guard is per file version (mtime + size), so editing the file resets it, and a whole-file read is never rejected. `offset` past the end of the file is an error naming the file's line count.
-- **`create_or_edit_file { path, content? , old_text?, new_text?, replace_all? }`** — either write full `content` (creating parent directories, overwriting existing files) or replace `old_text` with `new_text` in an existing file. An edit requires `old_text` to match exactly once unless `replace_all` is `true`; zero matches is an error.
+- **`create_or_edit_file { path, content? , old_text?, new_text?, replace_all? }`** — either write full `content` (creating parent directories, overwriting existing files) or replace `old_text` with `new_text` in an existing file. An edit requires `old_text` to match exactly once unless `replace_all` is `true`; zero matches is an error. **Line endings are handled automatically:** `old_text` written with `\n` matches a CRLF file (and vice versa), the replacement is written in the file's existing convention, overwrites keep that convention, and new files use `lineEndings` (OS default). Indentation and other whitespace must still match exactly; when `old_text` is not found but a whitespace-only variant exists, the error names the line (`old_text was not found in x.py, but text that differs only in whitespace or indentation starts at line 42 …`) and says which line-ending style the file uses.
 - **`search { pattern?, path?, glob?, regex?, caseSensitive?, maxResults? }`** — searches files under `path` (default workspace root), skipping `.git`, `node_modules`, `.hg`, `.svn`, binary files, and files over 1 MiB. Literal text by default; set `regex: true` for a JavaScript regular expression. Without `pattern`, lists files matching `glob` (supports `*`, `**`, `?`). Returns `file:line: text` matches, capped at `maxResults` (default 50, max 200).
 - **`execute_command { command, timeoutMs? }`** — runs a shell command with `cwd` set to `workspace` and stdin closed. Returns `exit_code`, plus `stdout`/`stderr` sections and a `timed_out` flag. On timeout the process group is killed. Captured output is capped at `maxToolOutputChars`. The tool does not throw on non-zero exit codes; the code is reported in the result.
 - **`delegate_to_subagent { task?, tasks?, parallel? }`** — runs nested agents and returns their reports. Its description tells the model concretely when to delegate (several files/modules to inspect, repeated changes, tests to run while editing, long investigations) and prefers the parallel `tasks` form; see [Making the model delegate](#making-the-model-delegate) for why a small model may still not call it and how to delegate explicitly.
@@ -395,7 +427,7 @@ Configuration problems throw `ConfigError` (CLI exit code 2) with a specific mes
 - missing instruction file, instruction path is a directory, permission denied;
 - `llm.apiKeyEnv` referencing an unset/empty variable; both `apiKey` and `apiKeyEnv` set;
 - `llm.stream` not a boolean; `parallelToolCalls` not a boolean;
-- `llm.extraBody` not an object or setting a reserved field; `subagent.enabled` / `subagent.delegateReads` not a boolean; `subagent.readPrompt` empty or missing `{purpose}`; `subagent.maxConcurrency` out of range; `subagent.contextLimit` / `subagent.maxReportChars` invalid; subagent instruction files missing or larger than `subagent.contextLimit`;
+- `lineEndings` not `"auto"`/`"lf"`/`"crlf"`; `llm.extraBody` not an object or setting a reserved field; `subagent.enabled` / `subagent.delegateReads` not a boolean; `subagent.readPrompt` empty or missing `{purpose}`; `subagent.maxConcurrency` out of range; `subagent.contextLimit` / `subagent.maxReportChars` invalid; subagent instruction files missing or larger than `subagent.contextLimit`;
 - `workspace` not existing or not a directory;
 - instructions larger than `contextLimit`.
 
@@ -407,7 +439,7 @@ Runtime errors use `LlmError` (network failure, timeout, non-2xx response, inval
 npm test
 ```
 
-The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), thinking/reasoning (fields, split `<think>` tags, events, CLI blocks, `/thinking`, `--no-thinking`, `llm.extraBody`), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, `/continue` after an interruption, error recovery, `--once`/`--chat`), whole-file reads, gap-free `read_file` continuation and overlap rejection, delegated reads (reader subagents, chunking, duplicate rejection, `paths`, `readPrompt`), resumable runs, plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, explicit delegation via `run(msg, { delegate })`, `/delegate`, `--delegate`, `/tools`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures, subagent lifecycle events with ids/queueing/timings, CLI subagent status lines).
+The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), timeouts and unavailable servers (connect timeout, silent servers, cause-specific errors, CLI waiting notice, `--timeout`), thinking/reasoning (fields, split `<think>` tags, events, CLI blocks, `/thinking`, `--no-thinking`, `llm.extraBody`), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, `/continue` after an interruption, error recovery, `--once`/`--chat`), whole-file reads, gap-free `read_file` continuation and overlap rejection, delegated reads (reader subagents, chunking, duplicate rejection, `paths`, `readPrompt`), resumable runs, plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, explicit delegation via `run(msg, { delegate })`, `/delegate`, `--delegate`, `/tools`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures, subagent lifecycle events with ids/queueing/timings, CLI subagent status lines).
 
 ## Project layout
 

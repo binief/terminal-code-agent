@@ -1,4 +1,5 @@
 import { promises as fs } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { ToolError } from "../errors.js";
@@ -238,6 +239,64 @@ export function createReadFileTool({ config }) {
   };
 }
 
+/**
+ * Line-ending helpers. Models almost always produce "\n"; files on Windows
+ * (or checked out with autocrlf) use "\r\n". Edits therefore match and write
+ * in the *file's* existing convention, and new files use the convention
+ * selected by `lineEndings` ("auto" = the OS default).
+ */
+export function detectLineEnding(text) {
+  const crlf = (text.match(/\r\n/g) ?? []).length;
+  const lf = (text.match(/(?<!\r)\n/g) ?? []).length;
+  const cr = (text.match(/\r(?!\n)/g) ?? []).length;
+  if (crlf === 0 && lf === 0 && cr === 0) return null;
+  if (crlf >= lf && crlf >= cr) return "\r\n";
+  if (cr > lf) return "\r";
+  return "\n";
+}
+
+export function normalizeLineEndings(text, eol) {
+  const normalized = text.replace(/\r\n|\r|\n/g, "\n");
+  return eol === "\n" ? normalized : normalized.split("\n").join(eol);
+}
+
+function configuredEol(config) {
+  switch (config?.lineEndings) {
+    case "lf":
+      return "\n";
+    case "crlf":
+      return "\r\n";
+    default:
+      return os.EOL;
+  }
+}
+
+function eolName(eol) {
+  return eol === "\r\n" ? "CRLF" : eol === "\r" ? "CR" : "LF";
+}
+
+/** 1-based line number of a character offset. */
+function lineNumberAt(text, offset) {
+  let line = 1;
+  for (let i = 0; i < offset && i < text.length; i++) {
+    if (text[i] === "\n") line += 1;
+  }
+  return line;
+}
+
+/**
+ * Find `needle` in `haystack` ignoring differences in whitespace (indentation,
+ * tabs vs spaces, trailing spaces). Used only to explain a failed exact match.
+ * @returns {number|null} 1-based line of the near match, or null.
+ */
+function findIgnoringWhitespace(haystack, needle) {
+  const tokens = needle.split(/\s+/).filter((t) => t.length > 0);
+  if (tokens.length === 0) return null;
+  const pattern = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s*");
+  const match = new RegExp(pattern).exec(haystack);
+  return match ? lineNumberAt(haystack, match.index) : null;
+}
+
 export function createCreateOrEditFileTool({ config }) {
   return {
     name: "create_or_edit_file",
@@ -245,7 +304,10 @@ export function createCreateOrEditFileTool({ config }) {
     description:
       "Create a new file or edit an existing file inside the workspace. " +
       "Provide `content` to write the entire file (creating parent directories as needed), " +
-      "or provide `old_text` and `new_text` to replace an exact occurrence of text in an existing file.",
+      "or provide `old_text` and `new_text` to replace an exact occurrence of text in an existing file. " +
+      "Line endings are handled for you: old_text is matched regardless of LF/CRLF, and edits keep the file's existing " +
+      "line-ending style; new files use the configured style (default: the operating system's). Indentation and other " +
+      "whitespace must still match exactly.",
     parameters: {
       type: "object",
       properties: {
@@ -288,14 +350,26 @@ export function createCreateOrEditFileTool({ config }) {
 
       if (hasContent) {
         if (typeof args.content !== "string") throw new ToolError("Invalid content: expected a string.");
+        // Overwrites keep the file's existing line endings; new files use the
+        // configured convention (OS default unless lineEndings is set).
+        let eol = configuredEol(config);
+        if (existingStats) {
+          try {
+            eol = detectLineEnding(await fs.readFile(absolutePath, "utf8")) ?? eol;
+          } catch {
+            // Unreadable existing file: fall back to the configured convention.
+          }
+        }
+        const content = normalizeLineEndings(args.content, eol);
         try {
           await fs.mkdir(path.dirname(absolutePath), { recursive: true });
-          await fs.writeFile(absolutePath, args.content, "utf8");
+          await fs.writeFile(absolutePath, content, "utf8");
         } catch (error) {
           throw new ToolError(`Could not write ${relPath}: ${error?.message ?? error}`);
         }
         const action = existingStats ? "Wrote" : "Created";
-        return `${action} ${relPath} (${Buffer.byteLength(args.content, "utf8")} bytes).`;
+        const eolNote = content.includes(eol) && eol !== "\n" ? `, ${eolName(eol)} line endings` : "";
+        return `${action} ${relPath} (${Buffer.byteLength(content, "utf8")} bytes${eolNote}).`;
       }
 
       if (hasOld || hasNew) {
@@ -315,20 +389,39 @@ export function createCreateOrEditFileTool({ config }) {
           throw new ToolError(`Could not read ${relPath}: ${error?.message ?? error}`);
         }
 
-        const occurrences = countOccurrences(text, args.old_text);
+        // Match in the file's own line-ending convention: a model-supplied
+        // "\n" old_text must find "\r\n" text (and vice versa), and the
+        // replacement is written in the same convention.
+        const fileEol = detectLineEnding(text) ?? configuredEol(config);
+        let oldText = args.old_text;
+        let newText = args.new_text;
+        let occurrences = countOccurrences(text, oldText);
+        if (occurrences === 0 && /\r|\n/.test(oldText + text)) {
+          const converted = normalizeLineEndings(oldText, fileEol);
+          if (converted !== oldText && countOccurrences(text, converted) > 0) {
+            oldText = converted;
+            occurrences = countOccurrences(text, oldText);
+          }
+        }
         if (occurrences === 0) {
-          throw new ToolError(`old_text was not found in ${relPath}. Read the file and use an exact substring.`);
+          const near = findIgnoringWhitespace(text, args.old_text);
+          const eolHint = fileEol !== "\n" ? ` The file uses ${eolName(fileEol)} line endings (matched automatically).` : "";
+          throw new ToolError(
+            near === null
+              ? `old_text was not found in ${relPath}. Read the file and use an exact substring.${eolHint}`
+              : `old_text was not found in ${relPath}, but text that differs only in whitespace or indentation starts at line ${near}. ` +
+                  `Re-read that region and copy it exactly (tabs vs spaces, trailing spaces).${eolHint}`,
+          );
         }
         if (occurrences > 1 && args.replace_all !== true) {
           throw new ToolError(
             `old_text matches ${occurrences} locations in ${relPath}. Provide more surrounding context or set replace_all to true.`,
           );
         }
+        if (/\r|\n/.test(newText)) newText = normalizeLineEndings(newText, fileEol);
         const replacementCount = args.replace_all === true ? occurrences : 1;
         const updated =
-          args.replace_all === true
-            ? text.split(args.old_text).join(args.new_text)
-            : replaceFirst(text, args.old_text, args.new_text);
+          args.replace_all === true ? text.split(oldText).join(newText) : replaceFirst(text, oldText, newText);
         try {
           await fs.writeFile(absolutePath, updated, "utf8");
         } catch (error) {

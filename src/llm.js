@@ -6,6 +6,58 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+
+/**
+ * Fail fast when the LLM server cannot be reached at all. Opens a plain TCP
+ * connection to the endpoint's host:port with its own short timeout
+ * (`llm.connectTimeoutMs`), independent of the (long) response timeout, so
+ * an unreachable or down server is reported in seconds rather than after
+ * `llm.timeoutMs`. The connection is closed immediately; the real request
+ * follows. Skipped for `connectTimeoutMs <= 0`.
+ */
+export async function assertReachable(url, connectTimeoutMs, signal) {
+  if (!(connectTimeoutMs > 0)) return;
+  let target;
+  try {
+    target = new URL(url);
+  } catch {
+    return; // Let fetch report the malformed URL.
+  }
+  if (target.protocol !== "http:" && target.protocol !== "https:") return;
+  const port = Number(target.port) || (target.protocol === "https:" ? 443 : 80);
+  const host = target.hostname.replace(/^\[|\]$/g, "");
+  const { connect } = await import("node:net");
+  await new Promise((resolve, reject) => {
+    const socket = connect({ host, port });
+    let settled = false;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener?.("abort", onAbort);
+      socket.destroy();
+      if (error) reject(error);
+      else resolve();
+    };
+    const timer = setTimeout(() => {
+      const error = new Error(`Connect timeout: no TCP connection to ${host}:${port} within ${connectTimeoutMs}ms`);
+      error.code = "UND_ERR_CONNECT_TIMEOUT";
+      finish(error);
+    }, connectTimeoutMs);
+    const onAbort = () => {
+      const error = new Error("The operation was aborted");
+      error.name = "AbortError";
+      error.code = "ABORT_ERR";
+      finish(error);
+    };
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener?.("abort", onAbort, { once: true });
+    socket.once("connect", () => finish());
+    socket.once("error", (error) => finish(error));
+  });
+}
+
 function retryDelayMs(attempt) {
   return Math.min(500 * 2 ** attempt, 8_000);
 }
@@ -39,6 +91,57 @@ function buildHeaders(llm, accept = "application/json") {
     }
   }
   return headers;
+}
+
+/**
+ * Turn a failed `fetch` into a precise, actionable reason. Node's fetch
+ * reports every network failure as "fetch failed" with the real cause nested
+ * underneath (ECONNREFUSED, ENOTFOUND, undici connect timeout, TLS errors…).
+ */
+export function describeFetchFailure(error, { url, timeoutMs, connectTimeoutMs, timedOut = false } = {}) {
+  if (timedOut) {
+    return (
+      `no response within ${timeoutMs}ms (llm.timeoutMs). The server accepted the connection but did not answer in time: ` +
+      "it may still be loading the model or be overloaded. Increase llm.timeoutMs if the model is slow to start."
+    );
+  }
+  const chain = [];
+  let current = error;
+  while (current && chain.length < 5) {
+    chain.push(current);
+    current = current.cause;
+  }
+  const codes = chain.map((e) => e?.code).filter((code) => typeof code === "string");
+  const code = codes.at(-1) ?? codes[0];
+  const detail = chain.map((e) => e?.message).filter((m) => typeof m === "string" && m !== "fetch failed").at(-1);
+  const hint = "Is the LLM server running and llm.url correct?";
+  switch (code) {
+    case "ECONNREFUSED":
+      return `connection refused${detail ? ` (${detail})` : ""}. ${hint}`;
+    case "ENOTFOUND":
+    case "EAI_AGAIN":
+      return `host not found${detail ? ` (${detail})` : ""}. Check the hostname in llm.url.`;
+    case "UND_ERR_CONNECT_TIMEOUT":
+    case "ETIMEDOUT": {
+      const extra = detail && !/^Connect timeout/i.test(detail) ? ` (${detail})` : "";
+      return `connection timed out${connectTimeoutMs ? ` after ${connectTimeoutMs}ms (llm.connectTimeoutMs)` : ""}${extra}. ${hint}`;
+    }
+    case "ECONNRESET":
+    case "EPIPE":
+    case "UND_ERR_SOCKET":
+      return `connection closed by the server${detail ? ` (${detail})` : ""}. The server may have crashed or restarted.`;
+    case "ERR_TLS_CERT_ALTNAME_INVALID":
+    case "DEPTH_ZERO_SELF_SIGNED_CERT":
+    case "SELF_SIGNED_CERT_IN_CHAIN":
+    case "CERT_HAS_EXPIRED":
+    case "UNABLE_TO_VERIFY_LEAF_SIGNATURE":
+      return `TLS certificate error (${code}${detail ? `: ${detail}` : ""}).`;
+    default:
+      if (error?.name === "AbortError" || code === "ABORT_ERR") {
+        return `connection aborted${connectTimeoutMs ? ` after ${connectTimeoutMs}ms without connecting (llm.connectTimeoutMs). ${hint}` : "."}`;
+      }
+      return `${detail ?? error?.message ?? String(error)}${code ? ` (${code})` : ""}. ${hint}`;
+  }
 }
 
 function httpErrorFromResponse(url, response, responseText) {
@@ -281,16 +384,22 @@ export async function chatCompletion(options) {
     buildRequestBody({ model: llm.model, messages, tools, temperature, stream: false, extraBody: llm.extraBody }),
   );
   const timeoutMs = llm.timeoutMs ?? 120_000;
+  const connectTimeoutMs = llm.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const maxRetries = llm.maxRetries ?? 0;
 
   let lastError;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
     const unlink = linkExternalSignal(signal, controller);
     try {
       let response;
       try {
+        await assertReachable(llm.url, connectTimeoutMs, controller.signal);
         response = await fetchImpl(llm.url, {
           method: "POST",
           headers,
@@ -301,7 +410,7 @@ export async function chatCompletion(options) {
         if (signal?.aborted) {
           throw new LlmError("LLM request was aborted.", { cause: error });
         }
-        const reason = error?.name === "AbortError" ? `request timed out after ${timeoutMs}ms` : error?.message ?? String(error);
+        const reason = describeFetchFailure(error, { url: llm.url, timeoutMs, connectTimeoutMs, timedOut });
         lastError = new LlmError(`Could not reach LLM endpoint ${llm.url}: ${reason}`, { cause: error });
         if (attempt < maxRetries) {
           const delayMs = retryDelayMs(attempt);
@@ -312,7 +421,16 @@ export async function chatCompletion(options) {
         throw lastError;
       }
 
-      const responseText = await response.text();
+      let responseText;
+      try {
+        responseText = await response.text();
+      } catch (error) {
+        if (signal?.aborted) throw new LlmError("LLM request was aborted.", { cause: error });
+        const reason = timedOut
+          ? `response body did not complete within ${timeoutMs}ms (llm.timeoutMs)`
+          : describeFetchFailure(error, { url: llm.url, timeoutMs, connectTimeoutMs });
+        throw new LlmError(`LLM endpoint ${llm.url} failed while sending its response: ${reason}`, { cause: error });
+      }
 
       if (!response.ok) {
         lastError = httpErrorFromResponse(llm.url, response, responseText);
@@ -389,6 +507,7 @@ export async function streamChatCompletion(options) {
     buildRequestBody({ model: llm.model, messages, tools, temperature, stream: true, extraBody: llm.extraBody }),
   );
   const timeoutMs = llm.timeoutMs ?? 120_000;
+  const connectTimeoutMs = llm.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const maxRetries = llm.maxRetries ?? 0;
 
   let lastError;
@@ -436,6 +555,7 @@ export async function streamChatCompletion(options) {
     try {
       let response;
       try {
+        await assertReachable(llm.url, connectTimeoutMs, controller.signal);
         response = await fetchImpl(llm.url, {
           method: "POST",
           headers,
@@ -446,7 +566,7 @@ export async function streamChatCompletion(options) {
         if (signal?.aborted) {
           throw new LlmError("LLM request was aborted.", { cause: error });
         }
-        const reason = timedOut ? `request timed out after ${timeoutMs}ms` : error?.message ?? String(error);
+        const reason = describeFetchFailure(error, { url: llm.url, timeoutMs, connectTimeoutMs, timedOut });
         lastError = new LlmError(`Could not reach LLM endpoint ${llm.url}: ${reason}`, { cause: error });
         if (await retryOrThrow(lastError)) continue;
         throw lastError;
@@ -640,7 +760,9 @@ export async function streamChatCompletion(options) {
           throw new LlmError("LLM request was aborted.", { cause: error });
         }
         if (error instanceof LlmError) throw error;
-        const reason = timedOut ? `stream timed out after ${timeoutMs}ms of inactivity` : error?.message ?? String(error);
+        const reason = timedOut
+          ? `no data for ${timeoutMs}ms (llm.timeoutMs). The server stopped sending or is still loading the model; increase llm.timeoutMs if it is slow.`
+          : describeFetchFailure(error, { url: llm.url, timeoutMs, connectTimeoutMs });
         lastError = new LlmError(`LLM stream from ${llm.url} failed: ${reason}`, { cause: error });
         if (await retryOrThrow(lastError)) continue;
         throw lastError;

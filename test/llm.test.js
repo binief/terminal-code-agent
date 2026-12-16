@@ -150,7 +150,7 @@ test("chatCompletion enforces timeout", async (t) => {
   t.after(() => server.close());
   await assert.rejects(
     () => chatCompletion({ llm: llmFor(server.url, { timeoutMs: 100 }), messages: [] }),
-    (e) => e instanceof LlmError && /timed out after 100ms/.test(e.message),
+    (e) => e instanceof LlmError && /no response within 100ms \(llm\.timeoutMs\)/.test(e.message),
   );
 });
 
@@ -457,4 +457,95 @@ test("chatCompletion and streamChatCompletion surface reasoning and send llm.ext
   assert.equal(content.join(""), "\n\nAnswer");
   assert.equal(server.requests[1].body.think, true);
   assert.equal(server.requests[1].body.stream, true);
+});
+
+// ---------------------------------------------------------------------------
+// Unavailable servers and timeouts
+// ---------------------------------------------------------------------------
+
+import net from "node:net";
+import { assertReachable, describeFetchFailure, DEFAULT_CONNECT_TIMEOUT_MS } from "../src/llm.js";
+
+test("connection failures are reported with their real cause instead of 'fetch failed'", async () => {
+  // Closed port: refused immediately, named as such, with a hint.
+  await assert.rejects(
+    () => chatCompletion({ llm: llmFor("http://127.0.0.1:1/v1/chat/completions"), messages: [] }),
+    (e) =>
+      e instanceof LlmError &&
+      /Could not reach LLM endpoint http:\/\/127\.0\.0\.1:1\/v1\/chat\/completions: connection refused/.test(e.message) &&
+      /Is the LLM server running and llm\.url correct\?/.test(e.message),
+  );
+  await assert.rejects(
+    () => streamChatCompletion({ llm: llmFor("http://127.0.0.1:1/v1/chat/completions"), messages: [] }),
+    (e) => e instanceof LlmError && /connection refused/.test(e.message),
+  );
+  // Unknown host.
+  await assert.rejects(
+    () => chatCompletion({ llm: llmFor("http://no-such-host.invalid/v1/chat/completions", { connectTimeoutMs: 3000 }), messages: [] }),
+    (e) => e instanceof LlmError && /host not found/.test(e.message),
+  );
+
+  // describeFetchFailure maps nested causes the way Node's fetch nests them.
+  const refused = Object.assign(new Error("fetch failed"), {
+    cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:11434"), { code: "ECONNREFUSED" }),
+  });
+  assert.match(describeFetchFailure(refused), /^connection refused \(connect ECONNREFUSED 127\.0\.0\.1:11434\)\. Is the LLM server running/);
+  const connectTimeout = Object.assign(new Error("fetch failed"), {
+    cause: Object.assign(new Error("Connect Timeout Error"), { code: "UND_ERR_CONNECT_TIMEOUT" }),
+  });
+  assert.match(describeFetchFailure(connectTimeout, { connectTimeoutMs: 10_000 }), /^connection timed out after 10000ms \(llm\.connectTimeoutMs\)/);
+  assert.match(describeFetchFailure(new Error("fetch failed"), { timeoutMs: 5000, timedOut: true }), /^no response within 5000ms \(llm\.timeoutMs\)/);
+  assert.match(describeFetchFailure(Object.assign(new Error("boom"), { code: "EWEIRD" })), /^boom \(EWEIRD\)\. Is the LLM server running/);
+});
+
+test("llm.connectTimeoutMs fails fast when the server does not accept connections, independent of llm.timeoutMs", async () => {
+  assert.equal(DEFAULT_CONNECT_TIMEOUT_MS, 10_000);
+  // 10.255.255.1 is a non-routable address: the TCP handshake never completes.
+  const started = Date.now();
+  const outcome = await assertReachable("http://10.255.255.1:11434/v1/chat/completions", 300).then(
+    () => "connected",
+    (error) => error,
+  );
+  if (outcome !== "connected") {
+    // The probe times out on its own short clock…
+    assert.equal(outcome.code, "UND_ERR_CONNECT_TIMEOUT");
+    assert.ok(Date.now() - started < 2000, "probe timed out on its own short clock");
+    // …and the client reports it clearly even though llm.timeoutMs is long.
+    await assert.rejects(
+      () =>
+        chatCompletion({
+          llm: llmFor("http://10.255.255.1:11434/v1/chat/completions", { timeoutMs: 60_000, connectTimeoutMs: 300 }),
+          messages: [],
+        }),
+      (e) => e instanceof LlmError && /connection timed out after 300ms \(llm\.connectTimeoutMs\)/.test(e.message),
+    );
+  }
+  // A listening server passes the probe; connectTimeoutMs 0 disables it; bad URLs are left to fetch.
+  const listener = net.createServer(() => {});
+  await new Promise((resolve) => listener.listen(0, "127.0.0.1", resolve));
+  try {
+    await assertReachable(`http://127.0.0.1:${listener.address().port}/x`, 1000);
+  } finally {
+    listener.close();
+  }
+  await assertReachable("http://127.0.0.1:1/x", 0);
+  await assertReachable("not a url", 1000);
+});
+
+test("a server that accepts the connection but never answers is reported after llm.timeoutMs with guidance", async (t) => {
+  const silent = net.createServer(() => {});
+  await new Promise((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  t.after(() => silent.close());
+  const url = `http://127.0.0.1:${silent.address().port}/v1/chat/completions`;
+  for (const call of [chatCompletion, streamChatCompletion]) {
+    const started = Date.now();
+    await assert.rejects(
+      () => call({ llm: llmFor(url, { timeoutMs: 400 }), messages: [] }),
+      (e) =>
+        e instanceof LlmError &&
+        /no response within 400ms \(llm\.timeoutMs\)/.test(e.message) &&
+        /still be loading the model/.test(e.message),
+    );
+    assert.ok(Date.now() - started < 3000);
+  }
 });
