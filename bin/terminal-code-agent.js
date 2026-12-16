@@ -36,6 +36,8 @@ function printUsage(stream) {
       "  -s, --stream           Stream the model's response as it is generated (default: from llm.stream)",
       "      --no-stream        Wait for the full response instead of streaming",
       "      --no-thinking      Hide the model's thinking (reasoning) blocks; they are shown by default",
+      "      --color[=auto|always|never]  Color output (default auto: on a terminal unless NO_COLOR is set)",
+      "      --no-color         Disable colors (same as --color=never or NO_COLOR=1)",
       "      --timeout <ms>     Override llm.timeoutMs (response/inactivity timeout) for this run",
       "      --connect-timeout <ms>  Override llm.connectTimeoutMs (TCP connect timeout) for this run",
       "      --once             Single-run mode: run the task (or piped stdin) once, print the answer, and exit",
@@ -69,6 +71,7 @@ function parseArgv(argv) {
     chat: false,
     delegate: false,
     thinking: true,
+    color: "auto",
     timeoutMs: undefined,
     connectTimeoutMs: undefined,
   };
@@ -94,6 +97,15 @@ function parseArgv(argv) {
     else if (arg.startsWith("--timeout=")) options.timeoutMs = Math.max(1, parseMs("--timeout", arg.slice("--timeout=".length)));
     else if (arg === "--connect-timeout") options.connectTimeoutMs = parseMs(arg, argv[++i]);
     else if (arg.startsWith("--connect-timeout=")) options.connectTimeoutMs = parseMs("--connect-timeout", arg.slice("--connect-timeout=".length));
+    else if (arg === "--no-color") options.color = "never";
+    else if (arg === "--color") options.color = "always";
+    else if (arg.startsWith("--color=")) {
+      const value = arg.slice("--color=".length);
+      if (!["auto", "always", "never"].includes(value)) {
+        throw new ConfigError(`Option --color accepts auto, always, or never (received "${value}").`);
+      }
+      options.color = value;
+    }
     else if (arg === "--no-thinking") options.thinking = false;
     else if (arg === "--thinking") options.thinking = true;
     else if (arg === "--config" || arg === "-c") {
@@ -135,13 +147,67 @@ async function readTaskFromTerminal() {
   }
 }
 
-function createOutput() {
+/**
+ * Decide whether to emit ANSI colors on `stream`.
+ *
+ * Precedence: `--color=always|never` → `NO_COLOR` (any non-empty value
+ * disables, per no-color.org) → `FORCE_COLOR` (`0` disables, anything else
+ * enables, also for pipes) → `TERM=dumb` disables → on only for a terminal.
+ */
+export function shouldUseColor(stream, { mode = "auto", env = process.env } = {}) {
+  if (mode === "always") return true;
+  if (mode === "never") return false;
+  if (typeof env.NO_COLOR === "string" && env.NO_COLOR !== "") return false;
+  if (typeof env.FORCE_COLOR === "string") return !(env.FORCE_COLOR === "0" || env.FORCE_COLOR === "false");
+  if (env.TERM === "dumb") return false;
+  if (!stream?.isTTY) return false;
+  return typeof stream.hasColors === "function" ? stream.hasColors() : true;
+}
+
+/**
+ * One role, one color — the same wherever that kind of output appears
+ * (top-level, inside subagents, and in --verbose event lines):
+ *
+ *   thinking   magenta   ┌ │ └ reasoning blocks
+ *   tool       cyan      · tool calls
+ *   error      red       ✗ tool failures, LLM/agent errors, failed subagents
+ *   subagent   green     ▶ ✓ subagent lifecycle lines
+ *   rail       dim       │ sub-1 prefixes, separators, waiting indicator, hints
+ *   answer     default   the model's chat text (stdout) and ▸ subagent answers
+ *   prompt     bold      the chat prompt
+ *
+ * Only the basic 16-color ANSI palette is used (no yellow or blue, which are
+ * hard to read on light/dark backgrounds respectively), so every role stays
+ * legible on both dark and light terminals. Without color support the glyph
+ * prefixes alone keep the roles apart.
+ */
+export function createPalette(enabled) {
+  const wrap = (open, close = "\x1b[39m") =>
+    enabled ? (text) => (text === "" ? "" : `${open}${text}${close}`) : (text) => text;
+  return Object.freeze({
+    enabled,
+    thinking: wrap("\x1b[35m"),
+    tool: wrap("\x1b[36m"),
+    error: wrap("\x1b[31m"),
+    subagent: wrap("\x1b[32m"),
+    rail: wrap("\x1b[2m", "\x1b[22m"),
+    bold: wrap("\x1b[1m", "\x1b[22m"),
+    prompt: wrap("\x1b[1;32m", "\x1b[0m"),
+  });
+}
+
+function createOutput({ color = "auto" } = {}) {
   let atLineStart = true;
-  const dim = process.stderr.isTTY ? (text) => `\x1b[2m${text}\x1b[0m` : (text) => text;
+  const c = createPalette(shouldUseColor(process.stderr, { mode: color }));
+  const dim = c.rail;
   // Thinking blocks go to stderr (like all progress output) so stdout stays
   // the answer only; each reasoning line is prefixed with a rail.
   let think = null; // { startedAt, lineStart }
   let waiting = null; // { tty, timer, shown }
+  // What was written last: "status" (progress on stderr) or "text" (answer
+  // on stdout). A separator is drawn when answer text follows progress lines
+  // so the conversation reads as thinking → tools → answer.
+  let lastKind = null;
   const THINK_PREFIX = "│ ";
   const ensureStdoutLineStart = () => {
     if (!atLineStart) {
@@ -155,12 +221,30 @@ function createOutput() {
       waiting.shown = false;
     }
   };
+  const separatorLine = () => {
+    const columns = process.stderr.isTTY ? process.stderr.columns || 60 : 40;
+    return "─".repeat(Math.max(8, Math.min(columns, 60)));
+  };
   return {
+    c,
+    /** Forget the previous turn's output so no stray separator carries over. */
+    turnStart() {
+      lastKind = null;
+    },
+    /** Whether anything was written since the last turnStart(). */
+    lastKindIsSet() {
+      return lastKind !== null;
+    },
     writeText(text) {
       if (typeof text !== "string" || text.length === 0) return;
       clearWaitingLine();
+      if (lastKind === "status" && !/^\s*$/.test(text)) {
+        ensureStdoutLineStart();
+        process.stderr.write(`${dim(separatorLine())}\n`);
+      }
       process.stdout.write(text);
       atLineStart = text.endsWith("\n");
+      lastKind = "text";
     },
     endLine() {
       ensureStdoutLineStart();
@@ -169,6 +253,15 @@ function createOutput() {
       clearWaitingLine();
       ensureStdoutLineStart();
       process.stderr.write(`${text}\n`);
+      lastKind = "status";
+    },
+    /** Informational line in the "rail" style (banner, hints, confirmations). */
+    infoLine(text) {
+      this.statusLine(dim(text));
+    },
+    /** Error line (LLM/agent/config failures); red when colors are on. */
+    errorLine(text) {
+      this.statusLine(c.error(text));
     },
     /**
      * Live "waiting for the LLM" indicator. On a terminal it is a single
@@ -222,7 +315,8 @@ function createOutput() {
       clearWaitingLine();
       ensureStdoutLineStart();
       think = { startedAt: Date.now(), lineStart: true };
-      process.stderr.write(`${dim("┌ thinking")}\n`);
+      process.stderr.write(`${c.thinking("┌ thinking")}\n`);
+      lastKind = "status";
     },
     thinkText(text) {
       if (typeof text !== "string" || text.length === 0) return;
@@ -247,15 +341,18 @@ function createOutput() {
       }
       if (out.length > 0) {
         clearWaitingLine();
-        process.stderr.write(dim(out));
+        // Color each line separately so the rail stays colored after a reset
+        // and a partially streamed line does not leak color into the answer.
+        process.stderr.write(out.split("\n").map((line) => c.thinking(line)).join("\n"));
       }
     },
     thinkEnd({ duration = true } = {}) {
       if (!think) return;
       let out = think.lineStart ? "" : "\n";
-      out += duration ? `└ thought for ${formatDuration(Date.now() - think.startedAt)}\n` : "└\n";
-      process.stderr.write(dim(out));
+      out += c.thinking(duration ? `└ thought for ${formatDuration(Date.now() - think.startedAt)}` : "└");
+      process.stderr.write(`${out}\n`);
       think = null;
+      lastKind = "status";
     },
     thinkBlock(text) {
       this.thinkStart();
@@ -272,6 +369,23 @@ function formatDuration(ms) {
 
 function subagentProgress(event) {
   return Number.isInteger(event.index) && Number.isInteger(event.total) ? ` (${event.index}/${event.total})` : "";
+}
+
+/** Color the leading `[kind]` tag of a --verbose event line by its role. */
+function colorVerboseLine(line, c) {
+  const match = /^\[(llm|tool|subagent|context)\]/.exec(line);
+  if (!match) return line;
+  const rest = line.slice(match[0].length);
+  switch (match[1]) {
+    case "tool":
+      return c.tool(match[0]) + rest;
+    case "llm":
+      return (/^\[llm\]( \[[^\]]+\])? thinking/.test(line) ? c.thinking(match[0]) : c.bold(match[0])) + rest;
+    case "subagent":
+      return c.subagent(match[0]) + rest;
+    default:
+      return c.rail(match[0]) + rest;
+  }
 }
 
 function formatEvent(event) {
@@ -365,7 +479,7 @@ function handleEvent(event, { verbose, output, session }) {
     // subagent id, like their tool lines.
     // Same prefix as the subagent's tool lines: indent + rail + id.
     const depth = event.agentDepth ?? 1;
-    const prefix = `${"  ".repeat(Math.max(0, depth - 1))}    │ ${event.subagentId ? `${event.subagentId} ` : ""}`;
+    const prefix = output.c.rail(`${"  ".repeat(Math.max(0, depth - 1))}    │ ${event.subagentId ? `${event.subagentId} ` : ""}`);
     const cap = verbose ? Infinity : SUBAGENT_BLOCK_LINES;
     if (event.type === "llm_thinking") {
       if (session.thinking) printSubagentBlock(output, prefix, event.content, { kind: "thinking", cap });
@@ -393,9 +507,10 @@ function handleEvent(event, { verbose, output, session }) {
     }
     if (!verbose) return;
   }
+  const c = output.c;
   if (verbose) {
     const line = formatEvent(event);
-    if (line) output.statusLine(line);
+    if (line) output.statusLine(colorVerboseLine(line, c));
     return;
   }
 
@@ -407,31 +522,34 @@ function handleEvent(event, { verbose, output, session }) {
   const rail = sub ? "  │ " : "";
   const indent = "  ".repeat(Math.max(0, depth - 1));
   const subIndent = sub ? `${indent}  ` : "";
+  const railPrefix = c.rail(`${subIndent}${rail}${subTag}`);
 
   switch (event.type) {
     case "tool_call": {
       const detail = summarizeToolCall(event.name, event.arguments);
-      output.statusLine(`${subIndent}${rail}${subTag}· ${event.name}${detail ? `: ${detail}` : ""}`);
+      output.statusLine(`${railPrefix}${c.tool(`· ${event.name}${detail ? `: ${detail}` : ""}`)}`);
       break;
     }
     case "tool_result":
       if (!event.ok) {
-        output.statusLine(`${subIndent}${rail}  ✗ ${summarizeToolError(event.output)}`);
+        output.statusLine(`${c.rail(`${subIndent}${rail}`)}${c.error(`  ✗ ${summarizeToolError(event.output)}`)}`);
       }
       break;
     case "subagent_queued":
       output.statusLine(
-        `${subIndent}… ${event.subagentId}${subagentProgress(event)} queued: ${clip(event.task, 60)} (waiting for a free slot, max ${event.maxConcurrency})`,
+        c.rail(`${subIndent}… ${event.subagentId}${subagentProgress(event)} queued: ${clip(event.task, 60)} (waiting for a free slot, max ${event.maxConcurrency})`),
       );
       break;
     case "subagent_start":
       output.statusLine(
-        `${subIndent}▶ ${event.subagentId}${subagentProgress(event)} started${Number.isInteger(event.running) ? ` (${event.running} running)` : ""}: ${clip(event.task, 80)}`,
+        c.subagent(`${subIndent}▶ ${event.subagentId}${subagentProgress(event)} started${Number.isInteger(event.running) ? ` (${event.running} running)` : ""}: ${clip(event.task, 80)}`),
       );
       break;
     case "subagent_end":
       output.statusLine(
-        `${subIndent}${event.ok ? "✓" : "✗"} ${event.subagentId}${subagentProgress(event)} ${event.ok ? "finished" : `failed: ${clip(event.error, 120)}`}${Number.isFinite(event.durationMs) ? ` in ${formatDuration(event.durationMs)}` : ""}: ${clip(event.task, 60)}`,
+        (event.ok ? c.subagent : c.error)(
+          `${subIndent}${event.ok ? "✓" : "✗"} ${event.subagentId}${subagentProgress(event)} ${event.ok ? "finished" : `failed: ${clip(event.error, 120)}`}${Number.isFinite(event.durationMs) ? ` in ${formatDuration(event.durationMs)}` : ""}: ${clip(event.task, 60)}`,
+        ),
       );
       break;
     default:
@@ -456,19 +574,21 @@ const SUBAGENT_BLOCK_LINES = 20;
  *   │ sub-1 └
  */
 function printSubagentBlock(output, prefix, text, { kind, cap }) {
+  const c = output.c;
   const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
   while (lines.length > 0 && lines.at(-1).trim() === "") lines.pop();
   const shown = lines.slice(0, cap);
   const hidden = lines.length - shown.length;
+  const more = `… (${hidden} more line${hidden === 1 ? "" : "s"}; --verbose shows all)`;
   if (kind === "thinking") {
-    output.statusLine(`${prefix}┌ thinking`);
-    for (const line of shown) output.statusLine(`${prefix}│ ${line}`);
-    if (hidden > 0) output.statusLine(`${prefix}│ … (${hidden} more line${hidden === 1 ? "" : "s"}; --verbose shows all)`);
-    output.statusLine(`${prefix}└`);
+    output.statusLine(`${prefix}${c.thinking("┌ thinking")}`);
+    for (const line of shown) output.statusLine(`${prefix}${c.thinking(`│ ${line}`)}`);
+    if (hidden > 0) output.statusLine(`${prefix}${c.thinking(`│ ${more}`)}`);
+    output.statusLine(`${prefix}${c.thinking("└")}`);
     return;
   }
-  shown.forEach((line, i) => output.statusLine(`${prefix}${i === 0 ? "▸ " : "  "}${line}`));
-  if (hidden > 0) output.statusLine(`${prefix}  … (${hidden} more line${hidden === 1 ? "" : "s"}; --verbose shows all)`);
+  shown.forEach((line, i) => output.statusLine(`${prefix}${i === 0 ? c.bold("▸ ") : "  "}${line}`));
+  if (hidden > 0) output.statusLine(`${prefix}  ${c.rail(more)}`);
 }
 
 function exitCodeForError(error) {
@@ -497,6 +617,7 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
   session.trimAnswerStart = false;
   const controller = new AbortController();
   session.activeAbort = controller;
+  output.turnStart();
   try {
     const runOptions = { stream: session.stream, signal: controller.signal };
     if (delegate) runOptions.delegate = delegate;
@@ -514,10 +635,10 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
     output.endLine();
     const resumeHint = agent.canContinue && session.chat ? " Type /continue to resume, or /new to start over." : "";
     if (controller.signal.aborted) {
-      output.statusLine(`(interrupted)${resumeHint}`);
+      output.infoLine(`(interrupted)${resumeHint}`);
       return { ok: false, aborted: true, error };
     }
-    output.statusLine(`${describeError(error)}${resumeHint}`);
+    output.errorLine(`${describeError(error)}${resumeHint}`);
     return { ok: false, aborted: false, error };
   } finally {
     output.waitingStop();
@@ -647,7 +768,8 @@ function createLineQueue(rl) {
  */
 async function runChat({ agent, options, session, output, initialTask }) {
   const interactive = Boolean(process.stdin.isTTY);
-  const prompt = interactive ? "> " : "";
+  const promptPalette = createPalette(shouldUseColor(process.stdout, { mode: options.color }));
+  const prompt = interactive ? promptPalette.prompt("> ") : "";
   const rl = interactive
     ? createInterface({ input: process.stdin, output: process.stdout, terminal: true })
     : createInterface({ input: process.stdin, terminal: false });
@@ -658,10 +780,10 @@ async function runChat({ agent, options, session, output, initialTask }) {
   });
 
   if (interactive) {
-    output.statusLine(
+    output.infoLine(
       `terminal-code-agent ${VERSION} — chat mode (streaming ${session.stream ? "on" : "off"}). /help for commands, /exit or Ctrl-D to quit.`,
     );
-    output.statusLine(describeTools(agent));
+    output.infoLine(describeTools(agent));
   }
 
   if (initialTask) {
@@ -673,11 +795,14 @@ async function runChat({ agent, options, session, output, initialTask }) {
   }
 
   while (true) {
-    if (interactive) process.stdout.write(prompt);
+    // On a terminal, a blank line separates turns so the next prompt does not
+    // sit directly under the previous answer or progress lines.
+    if (interactive) process.stdout.write(`${output.lastKindIsSet() ? "\n" : ""}${prompt}`);
     const line = await lines.next();
     if (line === null) break;
     const text = line.trim();
     if (text.length === 0) continue;
+    output.turnStart();
     if (text.startsWith("/")) {
       const action = handleCommand(text, { agent, session, output });
       if (action === "exit") {
@@ -764,7 +889,7 @@ async function main() {
     };
   }
 
-  const output = createOutput();
+  const output = createOutput({ color: options.color });
   const session = {
     stream: true,
     streamed: false,

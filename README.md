@@ -64,6 +64,7 @@ node bin/terminal-code-agent.js "Summarize README.md"
 | `-v, --verbose` | Print LLM requests, context trimming, full tool-call arguments and results to stderr (instead of the short per-tool summaries). |
 | `-s, --stream` / `--no-stream` | Force streaming on/off for this run (default comes from `llm.stream`, which defaults to `true`). |
 | `--no-thinking` | Hide the model's thinking (reasoning) blocks; they are shown by default. See [Thinking and answer blocks](#thinking-and-answer-blocks). |
+| `--color[=auto\|always\|never]`, `--no-color` | Colored output. Default `auto`: on when stderr is a terminal, off when piped or when `NO_COLOR` is set. See [Colors and separators](#colors-and-separators). |
 | `--timeout <ms>` / `--connect-timeout <ms>` | Override `llm.timeoutMs` / `llm.connectTimeoutMs` for this run (see [Timeouts and unavailable servers](#timeouts-and-unavailable-servers)). |
 | `--once` | Single-run mode: run the task (or piped stdin) once, print the answer, and exit — even on a terminal. |
 | `--chat` | Stay in chat mode after the task even when stdin is not a terminal (useful for scripted multi-turn tests). |
@@ -310,6 +311,42 @@ The text a model says *alongside* its tool calls ("Let me check the file first."
 "llm": { "url": "http://localhost:11434/v1/chat/completions", "model": "qwen3:8b", "extraBody": { "think": true } }
 ```
 
+## Colors and separators
+
+Each kind of activity has one color and one glyph, used the same way everywhere it appears — at the top level, inside subagents, and in `--verbose` event lines — so a conversation can be followed at a glance:
+
+| Activity | Glyph | Color |
+| --- | --- | --- |
+| Model thinking | `┌ thinking` / `│ …` / `└ thought for 1.2s` | magenta |
+| Tool calls | `· read_file: db.py` | cyan |
+| Tool failures, LLM/agent errors, failed subagents | `✗ …`, `LLM error: …` | red |
+| Subagent lifecycle | `▶ sub-1 started`, `✓ sub-1 finished` | green |
+| Subagent rail, queued subagents, waiting indicator, hints, banner | `│ sub-1 …`, `… queued`, `⏳ waiting…`, `(interrupted)` | dim |
+| Chat text (the model's answer, text alongside tool calls, `▸` subagent answers) | — | terminal default |
+| Chat prompt | `> ` | bold green |
+
+A dim rule (`──────…`) separates a stretch of progress lines (thinking, tool calls, subagents) from the chat text that follows it, so a turn reads as *thinking → tools → answer*; in chat mode a blank line separates turns. Answer text on stdout is never colored, and all styling lives on stderr, so `terminal-code-agent "…" > answer.txt` still captures just the answer.
+
+```text
+┌ thinking                                   ← magenta
+│ Delegate one task and read db.py.
+└ thought for 0.8s
+────────────────────────────────────────     ← dim rule: progress → chat text
+Let me look around first.                    ← default (stdout)
+· delegate_to_subagent: SUB one              ← cyan
+▶ sub-1 started (1 running): SUB one         ← green
+    │ sub-1 ┌ thinking                       ← dim rail + magenta block
+    │ sub-1 └
+    │ sub-1 · read_file: nope.py             ← dim rail + cyan
+    │   ✗ File not found: nope.py            ← red
+    │ sub-1 ▸ Report: nope.py is missing.    ← default
+✓ sub-1 finished in 11ms: SUB one            ← green
+────────────────────────────────────────
+connect() returns a Driver; nope.py does not exist.
+```
+
+Only the basic 16-color ANSI palette is used, and neither yellow nor blue (poorly legible on light and dark backgrounds respectively), so the roles stay readable on both dark and light terminals. Color detection follows the usual conventions, in this order of precedence: `--color=always` / `--color=never` (`--no-color`), the [`NO_COLOR`](https://no-color.org) environment variable (any non-empty value disables), `FORCE_COLOR` (`0` disables, anything else enables — also for pipes and CI logs), `TERM=dumb` (disables), and finally whether stderr is a terminal that reports color support. When colors are off the output is byte-for-byte the same minus the escape codes: the glyphs and rules alone keep the roles apart.
+
 ## Context limit
 
 `contextLimit` is the total conversation budget in **tokens**, covering the system message (your instruction files), user messages, assistant messages, and tool results sent to the LLM.
@@ -439,7 +476,7 @@ Runtime errors use `LlmError` (network failure, timeout, non-2xx response, inval
 npm test
 ```
 
-The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), timeouts and unavailable servers (connect timeout, silent servers, cause-specific errors, CLI waiting notice, `--timeout`), thinking/reasoning (fields, split `<think>` tags, events, CLI blocks, `/thinking`, `--no-thinking`, `llm.extraBody`), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, `/new`, `/continue` after an interruption, error recovery, `--once`/`--chat`), whole-file reads, gap-free `read_file` continuation and overlap rejection, delegated reads (reader subagents, chunking, duplicate rejection, `paths`, `readPrompt`), resumable runs, plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, explicit delegation via `run(msg, { delegate })`, `/delegate`, `--delegate`, `/tools`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures, subagent lifecycle events with ids/queueing/timings, CLI subagent status lines).
+The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), timeouts and unavailable servers (connect timeout, silent servers, cause-specific errors, CLI waiting notice, `--timeout`), thinking/reasoning (fields, split `<think>` tags, events, CLI blocks, `/thinking`, `--no-thinking`, `llm.extraBody`), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, role colors and separators with `NO_COLOR`/`FORCE_COLOR`/`--color`, `/new`, `/continue` after an interruption, error recovery, `--once`/`--chat`), whole-file reads, gap-free `read_file` continuation and overlap rejection, delegated reads (reader subagents, chunking, duplicate rejection, `paths`, `readPrompt`), resumable runs, plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, explicit delegation via `run(msg, { delegate })`, `/delegate`, `--delegate`, `/tools`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures, subagent lifecycle events with ids/queueing/timings, CLI subagent status lines).
 
 ## Project layout
 
