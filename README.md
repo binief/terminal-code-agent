@@ -70,6 +70,7 @@ node bin/terminal-code-agent.js "Summarize README.md"
 | `-c, --config <file>` | Path to a JSON configuration file. Default: `config.local.json` when it exists in the current directory, else `config.json`; the `TERMINAL_CODE_AGENT_CONFIG` environment variable overrides the default. |
 | `-w, --workspace <dir>` | Override `workspace` from the config file (resolved against the current directory). |
 | `-v, --verbose` | Print LLM requests, context trimming, full tool-call arguments and results to stderr (instead of the short per-tool summaries). |
+| `--sub-lines <n\|all>` | How many lines of each subagent thinking/answer block the chat view shows before summarizing the rest as `… (N more lines; …)`. `all` shows every line while keeping the normal (non-verbose) view. Overrides `subagent.showLines` (default 20). |
 | `-s, --stream` / `--no-stream` | Force streaming on/off for this run (default comes from `llm.stream`, which defaults to `true`). |
 | `--no-thinking` | Hide the model's thinking (reasoning) blocks; they are shown by default. See [Thinking and answer blocks](#thinking-and-answer-blocks). |
 | `copilot <login\|status\|logout\|models>` | GitHub Copilot sign-in and account commands; see [GitHub Copilot](#github-copilot). |
@@ -221,6 +222,7 @@ Configuration is a JSON object, supplied as a file (`loadConfig({ configFile })`
 | `subagent.instructions` | `string[]` | no | inherits `instructions` | Optional instruction-file array used only by subagents (same ordering/validation rules as top-level `instructions`). Omit to have subagents use the top-level instructions. |
 | `subagent.maxReportChars` | `integer 100–1000000` | no | `4000` | Maximum characters of a subagent report returned to the parent (including each reader-subagent report per file). Longer reports are truncated with a marker, so fan-out results cannot flood the parent's context. |
 | `subagent.delegateReads` | `boolean` | no | `true` | Route the top-level agent's `read_file` through reader subagents that return only purpose-relevant details (see [Reads through subagents](#reads-through-subagents)). `false` restores direct reads that return file content. |
+| `subagent.showLines` | `integer 1–100000` or `"all"` | no | `20` | CLI only: lines of each subagent thinking/answer block shown in the chat view before the rest is summarized; `"all"` shows every line without switching to `--verbose`. The `--sub-lines` option overrides it per run. |
 | `subagent.readPrompt` | `string` | no | built-in | Prompt sent to reader subagents ahead of the line-numbered file content. Must contain `{purpose}`; may use `{path}` and `{range}`. The default is exported as `DEFAULT_READ_PROMPT` and shown below. |
 
 `llm` accepts `apiKey` **or** `apiKeyEnv`, not both. No other keys are allowed at any level.
@@ -377,7 +379,7 @@ The text a model says *alongside* its tool calls ("Let me check the file first."
 ✓ sub-1 finished in 1.2s: SUB one
 ```
 
-`▸` lines are what the subagent said in that step (text alongside its tool calls) and its final report; a reader subagent's `▸` line is the report it returned to the main agent. In normal mode a block longer than 20 lines is cut with `… (N more lines; --verbose shows all)` (while streaming, lines beyond the cap are counted and the note is printed when the block closes). `--no-thinking` (or `/thinking off` in chat) hides thinking blocks everywhere (answers stay); `--verbose` additionally logs `[llm] [sub-2] thinking (N chars): …`, `[llm] [sub-2] says …`, and `[llm] [sub-2] report …` summary lines.
+`▸` lines are what the subagent said in that step (text alongside its tool calls) and its final report; a reader subagent's `▸` line is the report it returned to the main agent. In normal mode a block longer than `subagent.showLines` lines (default 20) is cut with `… (N more lines; --sub-lines all or "subagent.showLines": "all" shows all)` (while streaming, lines beyond the cap are counted and the note is printed when the block closes). Set `"subagent": { "showLines": "all" }` in your config — or pass `--sub-lines all` / `--sub-lines 60` for one run — to see the whole blocks in the normal chat view; `--verbose` always shows every line but also switches to the full event log. `--no-thinking` (or `/thinking off` in chat) hides thinking blocks everywhere (answers stay); `--verbose` additionally logs `[llm] [sub-2] thinking (N chars): …`, `[llm] [sub-2] says …`, and `[llm] [sub-2] report …` summary lines.
 
 **Programmatic.** `llm_thinking_delta` (`{ step, text }`) fires as reasoning streams; `llm_thinking` (`{ step, content, streamed }`) fires once per step with the complete reasoning, after `llm_response` and before that step's `tool_call` events. `streamChatCompletion` accepts `onReasoning(text)` next to `onDelta(text)`, and both `chatCompletion` and `streamChatCompletion` return `reasoning` next to `content`. `createThinkTagSplitter()` / `splitThinkTags()` are exported.
 
@@ -594,7 +596,7 @@ Configuration problems throw `ConfigError` (CLI exit code 2) with a specific mes
 - missing instruction file, instruction path is a directory, permission denied;
 - `llm.apiKeyEnv` referencing an unset/empty variable; both `apiKey` and `apiKeyEnv` set; `llm.provider` not `"openai"`/`"copilot"`; `apiKey`/`apiKeyEnv` together with `provider: "copilot"`;
 - `llm.stream` not a boolean; `parallelToolCalls` not a boolean;
-- `lineEndings` not `"auto"`/`"lf"`/`"crlf"`; `color` not `"auto"`/`"always"`/`"never"`/`"plain"`; `markdown` not a boolean; `commandPolicy` not an object, with an unknown key, or with a value other than `"block"`/`"warn"`/`"allow"`; `llm.extraBody` not an object or setting a reserved field; `subagent.enabled` / `subagent.delegateReads` not a boolean; `subagent.readPrompt` empty or missing `{purpose}`; `subagent.maxConcurrency` out of range; `subagent.contextLimit` / `subagent.maxReportChars` invalid; subagent instruction files missing or larger than `subagent.contextLimit`;
+- `lineEndings` not `"auto"`/`"lf"`/`"crlf"`; `color` not `"auto"`/`"always"`/`"never"`/`"plain"`; `markdown` not a boolean; `commandPolicy` not an object, with an unknown key, or with a value other than `"block"`/`"warn"`/`"allow"`; `llm.extraBody` not an object or setting a reserved field; `subagent.enabled` / `subagent.delegateReads` not a boolean; `subagent.readPrompt` empty or missing `{purpose}`; `subagent.maxConcurrency` out of range; `subagent.contextLimit` / `subagent.maxReportChars` invalid; `subagent.showLines` not a positive integer or `"all"`; subagent instruction files missing or larger than `subagent.contextLimit`;
 - `workspace` not existing or not a directory;
 - instructions larger than `contextLimit`.
 

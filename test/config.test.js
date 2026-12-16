@@ -383,6 +383,13 @@ test("subagent configuration: enabled, maxConcurrency, contextLimit, instruction
   await assert.rejects(load({ maxConcurrency: 17 }), /subagent\.maxConcurrency must be an integer between 1 and 16/);
   await assert.rejects(load({ contextLimit: 0 }), /subagent\.contextLimit must be a positive integer/);
   await assert.rejects(load({ maxReportChars: 50 }), /subagent\.maxReportChars must be an integer between/);
+  // showLines: lines of each subagent block the CLI shows; "all" lifts the cap.
+  assert.equal(defaults.subagent.showLines, 20);
+  assert.equal((await load({ showLines: "all" })).subagent.showLines, "all");
+  assert.equal((await load({ showLines: 7 })).subagent.showLines, 7);
+  await assert.rejects(load({ showLines: 0 }), /subagent\.showLines must be a positive integer \(1-100000\) or "all"\. Received 0\./);
+  await assert.rejects(load({ showLines: "many" }), /subagent\.showLines must be a positive integer/);
+  await assert.rejects(load({ showLines: true }), /subagent\.showLines must be a positive integer/);
   await assert.rejects(load({ instructions: "sub.md" }), /instructions must be an array/);
   await assert.rejects(load({ instructions: ["missing.md"] }), /Instruction file not found/);
   await assert.rejects(load({ unknownKey: true }), /unknown key "subagent\.unknownKey"/);

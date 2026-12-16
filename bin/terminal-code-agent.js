@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 
-import { loadConfig } from "../src/config.js";
+import { loadConfig, parseShowLines } from "../src/config.js";
 import { createAgent } from "../src/agent.js";
 import { ConfigError, LlmError, AgentError } from "../src/errors.js";
 import { summarizeToolCall, summarizeToolError } from "../src/format.js";
@@ -45,6 +45,8 @@ function printUsage(stream) {
       "                         or the TERMINAL_CODE_AGENT_CONFIG environment variable)",
       "  -w, --workspace <dir>  Override the workspace directory from the config",
       "  -v, --verbose          Print full tool arguments/results, LLM requests and progress events to stderr",
+      "      --sub-lines <n|all>  Lines of each subagent thinking/answer block to show in the chat view before the rest is",
+      "                         summarized (default: \"subagent.showLines\" in config, 20); \"all\" shows every line",
       "  -s, --stream           Stream the model's response as it is generated (default: from llm.stream)",
       "      --no-stream        Wait for the full response instead of streaming",
       "      --no-thinking      Hide the model's thinking (reasoning) blocks; they are shown by default",
@@ -104,12 +106,24 @@ function parseArgv(argv) {
     }
     return ms;
   };
+  const parseSubLines = (value) => {
+    if (value === undefined || String(value).trim().length === 0) {
+      throw new ConfigError('Option --sub-lines requires a positive integer or "all".');
+    }
+    try {
+      return parseShowLines(value, "--sub-lines");
+    } catch {
+      throw new ConfigError(`Option --sub-lines accepts a positive integer or "all" (received ${JSON.stringify(value)}).`);
+    }
+  };
   const positionals = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") options.help = true;
     else if (arg === "--version" || arg === "-V") options.version = true;
     else if (arg === "--verbose" || arg === "-v") options.verbose = true;
+    else if (arg === "--sub-lines") options.subLines = parseSubLines(argv[++i]);
+    else if (arg.startsWith("--sub-lines=")) options.subLines = parseSubLines(arg.slice("--sub-lines=".length));
     else if (arg === "--stream" || arg === "-s") options.stream = true;
     else if (arg === "--no-stream") options.stream = false;
     else if (arg === "--once") options.once = true;
@@ -689,7 +703,7 @@ function handleEvent(event, { verbose, output, session }) {
     // subagent id, like their tool lines.
     // Same prefix as the subagent's tool lines: indent + rail + id.
     const prefix = subagentPrefix(event, output);
-    const cap = verbose ? Infinity : SUBAGENT_BLOCK_LINES;
+    const cap = verbose ? Infinity : session.subLines;
     const kind = event.type === "llm_thinking" ? "thinking" : "answer";
     const live = session.subStreams.get(subagentStreamKey(event, kind));
     if (live) {
@@ -796,8 +810,17 @@ function clip(text, max = 80) {
 }
 
 // Lines of a subagent's thinking/answer block shown in normal mode (the rest
-// is summarized); --verbose shows every line.
+// is summarized) when neither `subagent.showLines` nor --sub-lines is set;
+// --verbose always shows every line.
 const SUBAGENT_BLOCK_LINES = 20;
+// Note appended after a capped block, with the hidden-line count.
+const moreLinesNote = (hidden) =>
+  `… (${hidden} more line${hidden === 1 ? "" : "s"}; --sub-lines all or "subagent.showLines": "all" shows all)`;
+/** Numeric line cap from the resolved setting (`"all"` = unlimited). */
+function subagentBlockCap(showLines) {
+  if (showLines === "all") return Infinity;
+  return Number.isInteger(showLines) && showLines >= 1 ? showLines : SUBAGENT_BLOCK_LINES;
+}
 // A streamed subagent line longer than this is flushed early (at a word
 // boundary) so a long paragraph still appears progressively.
 const SUBAGENT_LINE_FLUSH_CHARS = 100;
@@ -825,7 +848,7 @@ function subagentStream(event, { verbose, output, session }) {
   if (state) return state;
   const c = output.c;
   const prefix = subagentPrefix(event, output);
-  const cap = verbose ? Infinity : SUBAGENT_BLOCK_LINES;
+  const cap = verbose ? Infinity : session.subLines;
   let buffer = "";
   let started = false;
   let shown = 0;
@@ -878,7 +901,7 @@ function subagentStream(event, { verbose, output, session }) {
       if (buffer.trim().length > 0) emitLine(buffer.trimEnd());
       buffer = "";
       if (!started) return;
-      const more = `… (${hidden} more line${hidden === 1 ? "" : "s"}; --verbose shows all)`;
+      const more = moreLinesNote(hidden);
       if (kind === "thinking") {
         if (hidden > 0) output.statusLine(`${prefix}${c.thinking(`│ ${more}`)}`);
         output.statusLine(`${prefix}${c.thinking("└")}`);
@@ -905,7 +928,7 @@ function printSubagentBlock(output, prefix, text, { kind, cap }) {
   while (lines.length > 0 && lines.at(-1).trim() === "") lines.pop();
   const shown = lines.slice(0, cap);
   const hidden = lines.length - shown.length;
-  const more = `… (${hidden} more line${hidden === 1 ? "" : "s"}; --verbose shows all)`;
+  const more = moreLinesNote(hidden);
   if (kind === "thinking") {
     output.statusLine(`${prefix}${c.thinking("┌ thinking")}`);
     for (const line of shown) output.statusLine(`${prefix}${c.thinking(`│ ${line}`)}`);
@@ -1379,6 +1402,7 @@ async function main() {
     chat: chatMode,
     color,
     thinking: options.thinking,
+    subLines: subagentBlockCap(options.subLines ?? config.subagent?.showLines),
     timeoutMs: config.llm.timeoutMs,
     llmLabel: config.llm.model ? `${config.llm.model}` : "LLM",
     deltaStep: null,
