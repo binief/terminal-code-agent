@@ -386,37 +386,37 @@ The text a model says *alongside* its tool calls ("Let me check the file first."
 
 Each kind of activity has one color and one glyph, used the same way everywhere it appears — at the top level, inside subagents, and in `--verbose` event lines — so a conversation can be followed at a glance:
 
-| Activity | Glyph | Color |
-| --- | --- | --- |
-| Model thinking | `┌ thinking` / `│ …` / `└ thought for 1.2s` | magenta |
-| Tool calls | `· read_file: db.py` | cyan |
-| Tool failures, LLM/agent errors, failed subagents | `✗ …`, `LLM error: …` | red |
-| Subagent lifecycle | `▶ sub-1 started`, `✓ sub-1 finished` | green |
-| Subagent rail, queued subagents, waiting indicator, hints, banner | `│ sub-1 …`, `… queued`, `⏳ waiting…`, `(interrupted)` | dim |
-| Chat text (the model's answer, text alongside tool calls, `▸` subagent answers) | — | terminal default |
-| Chat prompt | `> ` | bold green |
+| Activity | Glyph | Color (256-color terminals) | Fallback (16 colors) |
+| --- | --- | --- | --- |
+| Model thinking | `┌ thinking` / `│ …` / `└ thought for 1.2s` | light steel blue (`110`) | bright blue |
+| Tool calls | `· read_file: db.py` | soft aqua (`80`) | bright cyan |
+| Tool failures, LLM/agent errors, failed subagents | `✗ …`, `LLM error: …` | light coral (`210`) | bright red |
+| Subagent lifecycle | `▶ sub-1 started`, `✓ sub-1 finished` | soft green (`114`) | bright green |
+| Subagent rail, queued subagents, waiting indicator, hints, banner | `│ sub-1 …`, `… queued`, `⏳ waiting…`, `(interrupted)` | gray (`245`) | bright black |
+| Chat text (the model's answer, text alongside tool calls, `▸` subagent answers) | — | terminal default | terminal default |
+| Chat prompt | `> ` | bold soft green | bold bright green |
 
 A dim rule (`──────…`) separates a stretch of progress lines (thinking, tool calls, subagents) from the chat text that follows it, so a turn reads as *thinking → tools → answer*; in chat mode a blank line separates turns. Answer text on stdout is never colored, and all styling lives on stderr, so `terminal-code-agent "…" > answer.txt` still captures just the answer.
 
 ```text
-┌ thinking                                   ← magenta
+┌ thinking                                   ← light steel blue
 │ Delegate one task and read db.py.
 └ thought for 0.8s
-────────────────────────────────────────     ← dim rule: progress → chat text
+────────────────────────────────────────     ← gray rule: progress → chat text
 Let me look around first.                    ← default (stdout)
-· delegate_to_subagent: SUB one              ← cyan
-▶ sub-1 started (1 running): SUB one         ← green
-    │ sub-1 ┌ thinking                       ← dim rail + magenta block
+· delegate_to_subagent: SUB one              ← soft aqua
+▶ sub-1 started (1 running): SUB one         ← soft green
+    │ sub-1 ┌ thinking                       ← gray rail + steel-blue block
     │ sub-1 └
-    │ sub-1 · read_file: nope.py             ← dim rail + cyan
-    │   ✗ File not found: nope.py            ← red
+    │ sub-1 · read_file: nope.py             ← gray rail + aqua
+    │   ✗ File not found: nope.py            ← light coral
     │ sub-1 ▸ Report: nope.py is missing.    ← default
-✓ sub-1 finished in 11ms: SUB one            ← green
+✓ sub-1 finished in 11ms: SUB one            ← soft green
 ────────────────────────────────────────
 connect() returns a Driver; nope.py does not exist.
 ```
 
-Only the basic 16-color ANSI palette is used, and neither yellow nor blue (poorly legible on light and dark backgrounds respectively), so the roles stay readable on both dark and light terminals. Color detection follows the usual conventions, in this order of precedence: `--color=always` / `--color=never` (`--no-color`), the [`NO_COLOR`](https://no-color.org) environment variable (any non-empty value disables), `FORCE_COLOR` (`0` disables, anything else enables — also for pipes and CI logs), `TERM=dumb` (disables), and finally whether stderr is a terminal that reports color support. When colors are off the output is byte-for-byte the same minus the escape codes: the glyphs and rules alone keep the roles apart.
+The palette is deliberately light and low-saturation — pastel tones from the 256-color set that read well on both dark and light backgrounds — with the "bright" ANSI variants as the fallback on 16-color terminals (`TERM=xterm`, `FORCE_COLOR=1`). Color depth is taken from the terminal (`getColorDepth`), or from `FORCE_COLOR` (`1` → 16 colors, `2`/`3` → 256) and `TERM`/`COLORTERM` when forcing colors on a pipe. Color detection follows the usual conventions, in this order of precedence: `--color=always` / `--color=never` (`--no-color`), the [`NO_COLOR`](https://no-color.org) environment variable (any non-empty value disables), `FORCE_COLOR` (`0` disables, anything else enables — also for pipes and CI logs), `TERM=dumb` (disables), and finally whether stderr is a terminal that reports color support. When colors are off the output is byte-for-byte the same minus the escape codes: the glyphs and rules alone keep the roles apart.
 
 ## Context limit
 

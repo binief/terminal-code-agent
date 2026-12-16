@@ -753,11 +753,12 @@ test("CLI colors thinking, tool calls, errors and subagent lines distinctly, and
   t.after(() => server.close());
   await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { maxSteps: 3, delegateReads: false } }), "utf8");
 
-  const MAGENTA = "\x1b[35m";
-  const CYAN = "\x1b[36m";
-  const RED = "\x1b[31m";
-  const GREEN = "\x1b[32m";
-  const DIM = "\x1b[2m";
+  // FORCE_COLOR=1 selects the 16-color fallback palette (bright ANSI tones).
+  const MAGENTA = "\x1b[94m"; // thinking (bright blue in the 16-color palette)
+  const CYAN = "\x1b[96m"; // tool calls
+  const RED = "\x1b[91m"; // errors
+  const GREEN = "\x1b[92m"; // subagent lifecycle
+  const DIM = "\x1b[90m"; // rail / separators (gray)
 
   // Not a terminal: no escape codes at all, roles are told apart by glyphs and rules.
   const plain = await runCli(["--once", "go"], { cwd: dir, env: { NO_COLOR: "", FORCE_COLOR: undefined } });
@@ -776,13 +777,23 @@ test("CLI colors thinking, tool calls, errors and subagent lines distinctly, and
   assert.ok(err.includes(`${CYAN}· execute_command: echo hi\x1b[39m`), err);
   assert.ok(err.includes(`${GREEN}▶ sub-1 started`), err);
   assert.ok(err.includes(`${GREEN}✓ sub-1 finished`), err);
-  assert.ok(err.includes(`${DIM}    │ sub-1 \x1b[22m${MAGENTA}┌ thinking\x1b[39m`), err);
-  assert.ok(err.includes(`${DIM}    │ sub-1 \x1b[22m${CYAN}· read_file: missing.txt\x1b[39m`), err);
+  assert.ok(err.includes(`${DIM}    │ sub-1 \x1b[39m${MAGENTA}┌ thinking\x1b[39m`), err);
+  assert.ok(err.includes(`${DIM}    │ sub-1 \x1b[39m${CYAN}· read_file: missing.txt\x1b[39m`), err);
   assert.ok(err.includes(`${RED}  ✗ `), err);
   assert.ok(err.includes(`${DIM}────`), err);
   // Stripping the escape codes yields exactly the plain rendering.
   const stripTimes = (text) => text.replace(/\x1b\[[0-9;]*m/g, "").replace(/in \d+m?s/g, "in Ns");
   assert.equal(stripTimes(err), stripTimes(plain.stderr));
+
+  // FORCE_COLOR=2 (or a 256-color terminal) selects the soft pastel palette.
+  const pastel = await runCli(["--once", "go"], { cwd: dir, env: { FORCE_COLOR: "2", NO_COLOR: undefined } });
+  assert.ok(pastel.stderr.includes("\x1b[38;5;110m┌ thinking\x1b[39m"), pastel.stderr);
+  assert.ok(pastel.stderr.includes("\x1b[38;5;80m· execute_command: echo hi\x1b[39m"), pastel.stderr);
+  assert.ok(pastel.stderr.includes("\x1b[38;5;114m▶ sub-1 started"), pastel.stderr);
+  assert.ok(pastel.stderr.includes("\x1b[38;5;210m  ✗ "), pastel.stderr);
+  assert.ok(pastel.stderr.includes("\x1b[38;5;245m────"), pastel.stderr);
+  assert.ok(!pastel.stderr.includes("\x1b[35m") && !pastel.stderr.includes("\x1b[31m"), "no saturated 16-color codes");
+  assert.equal(stripTimes(pastel.stderr), stripTimes(plain.stderr));
 
   // NO_COLOR wins over FORCE_COLOR; --color=never and --no-color disable too; --color forces.
   const noColor = await runCli(["--once", "go"], { cwd: dir, env: { FORCE_COLOR: "1", NO_COLOR: "1" } });
@@ -807,7 +818,7 @@ test("CLI prints LLM errors in red when colors are on", async (t) => {
   await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: "http://127.0.0.1:1/v1/chat/completions", model: "m" } }), "utf8");
   const result = await runCli(["--once", "--color", "go"], { cwd: dir, env: { NO_COLOR: undefined } });
   assert.equal(result.code, 3);
-  assert.match(result.stderr, /\x1b\[31mLLM error: Could not reach LLM endpoint .*connection refused.*\x1b\[39m\n/);
+  assert.match(result.stderr, /\x1b\[(91|38;5;210)mLLM error: Could not reach LLM endpoint .*connection refused.*\x1b\[39m\n/);
 });
 
 test("CLI copilot login/status/models/logout and llm.provider copilot runs, never printing tokens", async (t) => {

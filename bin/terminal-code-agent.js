@@ -197,40 +197,74 @@ export function shouldUseColor(stream, { mode = "auto", env = process.env } = {}
 }
 
 /**
+ * How many colors to use on `stream` once color is enabled: 256 on modern
+ * terminals (soft pastel palette), otherwise the 16-color "bright" palette.
+ * `FORCE_COLOR=1` → 16, `FORCE_COLOR=2|3` → 256 (Node's convention).
+ */
+export function colorDepth(stream, { mode = "auto", env = process.env } = {}) {
+  if (!shouldUseColor(stream, { mode, env })) return 1;
+  if (typeof env.FORCE_COLOR === "string" && env.FORCE_COLOR !== "") {
+    if (env.FORCE_COLOR === "2" || env.FORCE_COLOR === "3") return 256;
+    if (env.FORCE_COLOR === "1" || env.FORCE_COLOR === "true") return 16;
+  }
+  if (stream?.isTTY && typeof stream.getColorDepth === "function") return stream.getColorDepth(env) >= 8 ? 256 : 16;
+  return /256color|truecolor/i.test(env.TERM ?? "") || env.COLORTERM ? 256 : 16;
+}
+
+/**
  * One role, one color — the same wherever that kind of output appears
  * (top-level, inside subagents, and in --verbose event lines):
  *
- *   thinking   magenta   ┌ │ └ reasoning blocks
- *   tool       cyan      · tool calls
- *   error      red       ✗ tool failures, LLM/agent errors, failed subagents
- *   subagent   green     ▶ ✓ subagent lifecycle lines
- *   rail       dim       │ sub-1 prefixes, separators, waiting indicator, hints
- *   answer     default   the model's chat text (stdout) and ▸ subagent answers
- *   prompt     bold      the chat prompt
+ *   thinking   soft steel blue   ┌ │ └ reasoning blocks
+ *   tool       soft aqua         · tool calls
+ *   error      soft coral        ✗ tool failures, LLM/agent errors, failed subagents
+ *   subagent   soft green        ▶ ✓ subagent lifecycle lines
+ *   rail       gray              │ sub-1 prefixes, separators, waiting indicator, hints
+ *   answer     default           the model's chat text (stdout) and ▸ subagent answers
+ *   prompt     bold soft green   the chat prompt
  *
- * Only the basic 16-color ANSI palette is used (no yellow or blue, which are
- * hard to read on light/dark backgrounds respectively), so every role stays
- * legible on both dark and light terminals. Without color support the glyph
- * prefixes alone keep the roles apart.
+ * The 256-color palette uses light, low-saturation tones that read well on
+ * both dark and light backgrounds; the 16-color fallback uses the "bright"
+ * ANSI variants, which are the lightest tones those terminals offer. Without
+ * color support the glyph prefixes alone keep the roles apart.
  */
-export function createPalette(enabled) {
+const PALETTE_256 = Object.freeze({
+  thinking: "38;5;110", // light steel blue
+  tool: "38;5;80", // soft aqua
+  error: "38;5;210", // light coral
+  subagent: "38;5;114", // soft green
+  rail: "38;5;245", // mid gray
+  prompt: "1;38;5;114",
+});
+const PALETTE_16 = Object.freeze({
+  thinking: "94", // bright blue
+  tool: "96", // bright cyan
+  error: "91", // bright red
+  subagent: "92", // bright green
+  rail: "90", // bright black (gray)
+  prompt: "1;92",
+});
+
+export function createPalette(enabled, depth = 256) {
+  const codes = depth >= 256 ? PALETTE_256 : PALETTE_16;
   const wrap = (open, close = "\x1b[39m") =>
     enabled ? (text) => (text === "" ? "" : `${open}${text}${close}`) : (text) => text;
   return Object.freeze({
     enabled,
-    thinking: wrap("\x1b[35m"),
-    tool: wrap("\x1b[36m"),
-    error: wrap("\x1b[31m"),
-    subagent: wrap("\x1b[32m"),
-    rail: wrap("\x1b[2m", "\x1b[22m"),
+    depth: enabled ? depth : 1,
+    thinking: wrap(`\x1b[${codes.thinking}m`),
+    tool: wrap(`\x1b[${codes.tool}m`),
+    error: wrap(`\x1b[${codes.error}m`),
+    subagent: wrap(`\x1b[${codes.subagent}m`),
+    rail: wrap(`\x1b[${codes.rail}m`),
     bold: wrap("\x1b[1m", "\x1b[22m"),
-    prompt: wrap("\x1b[1;32m", "\x1b[0m"),
+    prompt: wrap(`\x1b[${codes.prompt}m`, "\x1b[0m"),
   });
 }
 
 function createOutput({ color = "auto" } = {}) {
   let atLineStart = true;
-  const c = createPalette(shouldUseColor(process.stderr, { mode: color }));
+  const c = createPalette(shouldUseColor(process.stderr, { mode: color }), colorDepth(process.stderr, { mode: color }));
   const dim = c.rail;
   // Thinking blocks go to stderr (like all progress output) so stdout stays
   // the answer only; each reasoning line is prefixed with a rail.
@@ -936,7 +970,10 @@ function createLineQueue(rl) {
  */
 async function runChat({ agent, options, session, output, initialTask }) {
   const interactive = Boolean(process.stdin.isTTY);
-  const promptPalette = createPalette(shouldUseColor(process.stdout, { mode: options.color }));
+  const promptPalette = createPalette(
+    shouldUseColor(process.stdout, { mode: options.color }),
+    colorDepth(process.stdout, { mode: options.color }),
+  );
   const prompt = interactive ? promptPalette.prompt("> ") : "";
   const rl = interactive
     ? createInterface({ input: process.stdin, output: process.stdout, terminal: true })
