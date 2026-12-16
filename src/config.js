@@ -11,6 +11,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   commandTimeoutMs: 30_000,
   maxToolOutputChars: 24_000,
   parallelToolCalls: true,
+  lineEndings: "auto",
   subagent: Object.freeze({
     enabled: true,
     maxDepth: 2,
@@ -33,6 +34,7 @@ const TOP_LEVEL_KEYS = new Set([
   "commandTimeoutMs",
   "maxToolOutputChars",
   "parallelToolCalls",
+  "lineEndings",
   "subagent",
 ]);
 
@@ -387,6 +389,16 @@ export async function resolveConfig(raw, options = {}) {
     parallelToolCalls = raw.parallelToolCalls;
   }
 
+  let lineEndings = DEFAULT_CONFIG.lineEndings;
+  if (raw.lineEndings !== undefined) {
+    if (!["auto", "lf", "crlf"].includes(raw.lineEndings)) {
+      throw new ConfigError(
+        `Invalid configuration: lineEndings must be "auto", "lf", or "crlf". Received ${JSON.stringify(raw.lineEndings)}.`,
+      );
+    }
+    lineEndings = raw.lineEndings;
+  }
+
   let subagentRaw = raw.subagent ?? {};
   if (!isPlainObject(subagentRaw)) {
     throw new ConfigError("Invalid configuration: subagent must be an object.");
@@ -495,6 +507,7 @@ export async function resolveConfig(raw, options = {}) {
     commandTimeoutMs,
     maxToolOutputChars,
     parallelToolCalls,
+    lineEndings,
     subagent,
     source,
   };

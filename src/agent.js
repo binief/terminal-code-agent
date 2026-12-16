@@ -695,7 +695,11 @@ export class Agent {
           onRetry: (info) => this.emit({ type: "llm_retry", ...tag, ...info }),
         });
         this.emit({ type: "llm_response", ...tag, step: 1, usage: response.usage, finishReason: response.finishReason });
+        if (typeof response.reasoning === "string" && response.reasoning.length > 0) {
+          this.emit({ type: "llm_thinking", ...tag, step: 1, content: response.reasoning, streamed: false });
+        }
         const report = (response.content ?? "").trim();
+        this.emit({ type: "final", ...tag, step: 1, content: report });
         this.emit({
           type: "subagent_end",
           subagentId: id,

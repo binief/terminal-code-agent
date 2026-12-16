@@ -283,6 +283,10 @@ function formatEvent(event) {
       return `[llm]${tag} request (step ${event.step}/${event.maxSteps}, ~${event.tokens} tokens${event.stream ? ", streaming" : ""}${Array.isArray(event.tools) ? `, tools: ${event.tools.length > 0 ? event.tools.join(", ") : "none"}` : ""})`;
     case "llm_thinking":
       return `[llm]${tag} thinking (${event.content.length} chars${event.streamed ? ", streamed" : ""}): ${clip(event.content, 160)}`;
+    case "assistant":
+      return `[llm]${tag} says (${event.content.length} chars): ${clip(event.content, 160)}`;
+    case "final":
+      return event.subagentId ? `[llm]${tag} report (${event.content.length} chars): ${clip(event.content, 160)}` : null;
     case "delegate_explicit":
       return `[subagent] explicit delegation of ${event.tasks.length} task(s): ${event.tasks.join(" | ")}`;
     case "llm_retry":
@@ -355,6 +359,22 @@ function handleEvent(event, { verbose, output, session }) {
     output.thinkEnd();
     session.trimAnswerStart = true;
   }
+  if (!topLevel && (event.type === "llm_thinking" || event.type === "assistant" || event.type === "final")) {
+    // Subagents run concurrently, so their reasoning and answers are shown
+    // as complete per-step blocks (not streamed), each line tagged with the
+    // subagent id, like their tool lines.
+    // Same prefix as the subagent's tool lines: indent + rail + id.
+    const depth = event.agentDepth ?? 1;
+    const prefix = `${"  ".repeat(Math.max(0, depth - 1))}    │ ${event.subagentId ? `${event.subagentId} ` : ""}`;
+    const cap = verbose ? Infinity : SUBAGENT_BLOCK_LINES;
+    if (event.type === "llm_thinking") {
+      if (session.thinking) printSubagentBlock(output, prefix, event.content, { kind: "thinking", cap });
+    } else {
+      const text = (event.content ?? "").trim();
+      if (text.length > 0) printSubagentBlock(output, prefix, text, { kind: "answer", cap });
+    }
+    if (!verbose) return;
+  }
   if (event.type === "llm_thinking" && topLevel) {
     // Complete reasoning for a step. Already shown when it was streamed.
     if (session.thinking && session.thinkingShownStep !== event.step) {
@@ -422,6 +442,33 @@ function handleEvent(event, { verbose, output, session }) {
 function clip(text, max = 80) {
   const clean = String(text ?? "").replace(/\s+/g, " ").trim();
   return clean.length <= max ? clean : `${clean.slice(0, max - 1)}…`;
+}
+
+// Lines of a subagent's thinking/answer block shown in normal mode (the rest
+// is summarized); --verbose shows every line.
+const SUBAGENT_BLOCK_LINES = 20;
+
+/**
+ * Print a subagent's thinking or answer as rail-prefixed lines on stderr:
+ *
+ *   │ sub-1 ┌ thinking            │ sub-1 ▸ Let me read db.py first.
+ *   │ sub-1 │ The task needs…      │ sub-1   (continuation lines)
+ *   │ sub-1 └
+ */
+function printSubagentBlock(output, prefix, text, { kind, cap }) {
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  while (lines.length > 0 && lines.at(-1).trim() === "") lines.pop();
+  const shown = lines.slice(0, cap);
+  const hidden = lines.length - shown.length;
+  if (kind === "thinking") {
+    output.statusLine(`${prefix}┌ thinking`);
+    for (const line of shown) output.statusLine(`${prefix}│ ${line}`);
+    if (hidden > 0) output.statusLine(`${prefix}│ … (${hidden} more line${hidden === 1 ? "" : "s"}; --verbose shows all)`);
+    output.statusLine(`${prefix}└`);
+    return;
+  }
+  shown.forEach((line, i) => output.statusLine(`${prefix}${i === 0 ? "▸ " : "  "}${line}`));
+  if (hidden > 0) output.statusLine(`${prefix}  … (${hidden} more line${hidden === 1 ? "" : "s"}; --verbose shows all)`);
 }
 
 function exitCodeForError(error) {

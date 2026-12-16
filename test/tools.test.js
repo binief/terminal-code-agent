@@ -350,3 +350,53 @@ test("runTool wraps errors and validates tool arguments", async (t) => {
   const good = await runTool(tools, "create_or_edit_file", { path: "ok.txt", content: "ok" });
   assert.equal(good.ok, true);
 });
+
+import { detectLineEnding, normalizeLineEndings } from "../src/tools/file-tools.js";
+
+test("create_or_edit_file matches old_text across LF/CRLF, keeps the file's line endings, and explains whitespace mismatches", async (t) => {
+  const workspace = await makeWorkspace(t);
+  const tools = createTools({ config: makeConfig(workspace), runSubagent: async () => "" });
+  const edit = toolByName(tools, "create_or_edit_file");
+  const crlfPath = path.join(workspace, "win.txt");
+  await fs.writeFile(crlfPath, "line one\r\nline two\r\n\tindented\r\nline four\r\n", "utf8");
+
+  // Model supplies LF text; the file is CRLF: matched and written as CRLF.
+  assert.equal(await edit.execute({ path: "win.txt", old_text: "line one\nline two", new_text: "first\nsecond\nextra" }), "Edited win.txt (1 replacement).");
+  assert.equal(await fs.readFile(crlfPath, "utf8"), "first\r\nsecond\r\nextra\r\n\tindented\r\nline four\r\n");
+  // CRLF old_text against an LF file also works.
+  const lfPath = path.join(workspace, "unix.txt");
+  await fs.writeFile(lfPath, "a\nb\nc\n", "utf8");
+  await edit.execute({ path: "unix.txt", old_text: "a\r\nb", new_text: "A\r\nB" });
+  assert.equal(await fs.readFile(lfPath, "utf8"), "A\nB\nc\n");
+
+  // Whitespace-only differences are reported with the line, not silently applied.
+  await assert.rejects(
+    () => edit.execute({ path: "win.txt", old_text: "    indented", new_text: "x" }),
+    /old_text was not found in win\.txt, but text that differs only in whitespace or indentation starts at line 4\. Re-read that region.*The file uses CRLF line endings/,
+  );
+  await assert.rejects(
+    () => edit.execute({ path: "unix.txt", old_text: "nope", new_text: "x" }),
+    /^ToolError: old_text was not found in unix\.txt\. Read the file and use an exact substring\.$/,
+  );
+
+  // Overwriting an existing CRLF file keeps CRLF; new files follow lineEndings.
+  await edit.execute({ path: "win.txt", content: "fresh\nfile\n" });
+  assert.equal(await fs.readFile(crlfPath, "utf8"), "fresh\r\nfile\r\n");
+  const crlfTools = createTools({ config: makeConfig(workspace, { lineEndings: "crlf" }), runSubagent: async () => "" });
+  assert.equal(
+    await toolByName(crlfTools, "create_or_edit_file").execute({ path: "new.txt", content: "x\ny\n" }),
+    "Created new.txt (6 bytes, CRLF line endings).",
+  );
+  assert.equal(await fs.readFile(path.join(workspace, "new.txt"), "utf8"), "x\r\ny\r\n");
+  const lfTools = createTools({ config: makeConfig(workspace, { lineEndings: "lf" }), runSubagent: async () => "" });
+  await toolByName(lfTools, "create_or_edit_file").execute({ path: "new2.txt", content: "x\r\ny\r\n" });
+  assert.equal(await fs.readFile(path.join(workspace, "new2.txt"), "utf8"), "x\ny\n");
+  // "auto" (default) uses the OS convention for new files.
+  await edit.execute({ path: "auto.txt", content: "p\nq\n" });
+  assert.equal(await fs.readFile(path.join(workspace, "auto.txt"), "utf8"), `p${os.EOL}q${os.EOL}`);
+
+  assert.equal(detectLineEnding("a\r\nb\r\nc\n"), "\r\n");
+  assert.equal(detectLineEnding("a\nb"), "\n");
+  assert.equal(detectLineEnding("plain"), null);
+  assert.equal(normalizeLineEndings("a\r\nb\rc\nd", "\r\n"), "a\r\nb\r\nc\r\nd");
+});

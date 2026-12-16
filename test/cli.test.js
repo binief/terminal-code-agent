@@ -676,6 +676,57 @@ test("CLI reports unavailable or silent LLM servers promptly, shows a waiting no
   assert.match(chat.stderr, /connection refused/);
 });
 
+test("CLI shows subagent thinking and answer blocks tagged with the subagent id, including reader subagents", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "db.py"), "def connect(url):\n    return Driver(url)\n", "utf8");
+  const msg = (m, finish) => ({ status: 200, body: { choices: [{ index: 0, message: { role: "assistant", ...m }, finish_reason: finish }] } });
+  const server = await startMockLlm((body) => {
+    const user = body.messages.find((m) => m.role === "user")?.content ?? "";
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    if (!body.tools || body.tools.length === 0) {
+      return msg({ content: "connect(url) at line 1 returns Driver(url).", reasoning: "Scan for connect." }, "stop");
+    }
+    if (user.startsWith("SUB")) {
+      if (toolMessages.length === 0) {
+        return msg({ content: "I will check the file.", reasoning: "Subtask: inspect db.py.\nUse read_file.", tool_calls: [{ id: "s1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "db.py" }) } }] }, "tool_calls");
+      }
+      return msg({ content: Array.from({ length: 25 }, (_, i) => `report line ${i + 1}`).join("\n"), reasoning: "Done." }, "stop");
+    }
+    if (toolMessages.length === 0) {
+      return msg({ content: "Delegating.", reasoning: "Main: split work.", tool_calls: [
+        { id: "m1", type: "function", function: { name: "delegate_to_subagent", arguments: JSON.stringify({ task: "SUB one" }) } },
+        { id: "m2", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "db.py", purpose: "what does connect return" }) } },
+      ] }, "tool_calls");
+    }
+    return msg({ content: "All done.", reasoning: "Wrap up." }, "stop");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { maxSteps: 3 } }), "utf8");
+
+  const result = await runCli(["--once", "go"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, "Delegating.\nAll done.\n");
+  const err = result.stderr;
+  // Top-level blocks as before.
+  assert.match(err, /^┌ thinking\n│ Main: split work\.\n└\n/);
+  // Task subagent: thinking block, answer line, tool line, all with the same rail prefix.
+  assert.match(err, /    │ sub-1 ┌ thinking\n    │ sub-1 │ Subtask: inspect db\.py\.\n    │ sub-1 │ Use read_file\.\n    │ sub-1 └\n    │ sub-1 ▸ I will check the file\.\n    │ sub-1 · read_file: db\.py\n/);
+  // Long final reports are capped in normal mode.
+  assert.match(err, /    │ sub-1 ▸ report line 1\n    │ sub-1   report line 2\n/);
+  assert.match(err, /    │ sub-1   report line 20\n    │ sub-1   … \(5 more lines; --verbose shows all\)\n✓ sub-1 finished/);
+  // Reader subagent: its thinking and its report are visible too.
+  assert.match(err, /    │ sub-2 ┌ thinking\n    │ sub-2 │ Scan for connect\.\n    │ sub-2 └\n    │ sub-2 ▸ connect\(url\) at line 1 returns Driver\(url\)\.\n✓ sub-2 finished/);
+
+  // --verbose shows every line; --no-thinking hides thinking everywhere but keeps answers.
+  const verbose = await runCli(["--once", "-v", "go"], { cwd: dir });
+  assert.match(verbose.stderr, /    │ sub-1   report line 25\n/);
+  assert.match(verbose.stderr, /\[llm\] \[sub-1\] says \(22 chars\): I will check the file\./);
+  assert.match(verbose.stderr, /\[llm\] \[sub-2\] report \(\d+ chars\): connect\(url\)/);
+  const quiet = await runCli(["--once", "--no-thinking", "go"], { cwd: dir });
+  assert.ok(!quiet.stderr.includes("thinking"));
+  assert.match(quiet.stderr, /    │ sub-1 ▸ I will check the file\./);
+});
+
 test("CLI --verbose includes subagent ids in bracketed events", async (t) => {
   const dir = await makeTempDir(t);
   const server = await startMockLlm((body) => {
