@@ -17,10 +17,11 @@ async function makeTempDir(t) {
   return dir;
 }
 
-function runCli(args, { cwd, input } = {}) {
+function runCli(args, { cwd, input, env } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [CLI, ...args], {
       cwd,
+      env: { ...process.env, ...env },
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
@@ -605,14 +606,15 @@ test("CLI shows thinking blocks on stderr and answer text on stdout, streaming a
   const streamed = await runCli(["--once", "go"], { cwd: dir });
   assert.equal(streamed.code, 0, streamed.stderr);
   assert.equal(streamed.stdout, "Let me check.\nDone: hi\n");
-  assert.match(streamed.stderr, /┌ thinking\n│ The user wants X\.\n│ I should run a command\.\n└ thought for \d+m?s\n· execute_command: echo hi\n┌ thinking\n│ Summarize\.\n└ thought for /);
+  // A rule separates progress lines from the chat text that follows them.
+  assert.match(streamed.stderr, /┌ thinking\n│ The user wants X\.\n│ I should run a command\.\n└ thought for \d+m?s\n─{8,}\n· execute_command: echo hi\n┌ thinking\n│ Summarize\.\n└ thought for \d+m?s\n─{8,}\n$/);
 
   // Non-streaming: the complete block is printed per step, and the answer text
   // that accompanied the tool call ("answering block") is shown too.
   const plain = await runCli(["--once", "--no-stream", "go"], { cwd: dir });
   assert.equal(plain.code, 0, plain.stderr);
   assert.equal(plain.stdout, "Let me check.\nDone: hi\n");
-  assert.match(plain.stderr, /┌ thinking\n│ The user wants X\.\n│ I should run a command\.\n└\n· execute_command: echo hi\n┌ thinking\n│ Summarize\.\n└\n/);
+  assert.match(plain.stderr, /┌ thinking\n│ The user wants X\.\n│ I should run a command\.\n└\n─{8,}\n· execute_command: echo hi\n┌ thinking\n│ Summarize\.\n└\n─{8,}\n/);
 
   // --no-thinking hides the blocks; stdout is unchanged (no stray blank lines).
   const hidden = await runCli(["--once", "--no-thinking", "go"], { cwd: dir });
@@ -725,6 +727,86 @@ test("CLI shows subagent thinking and answer blocks tagged with the subagent id,
   const quiet = await runCli(["--once", "--no-thinking", "go"], { cwd: dir });
   assert.ok(!quiet.stderr.includes("thinking"));
   assert.match(quiet.stderr, /    │ sub-1 ▸ I will check the file\./);
+});
+
+test("CLI colors thinking, tool calls, errors and subagent lines distinctly, and keeps plain glyphs without color", async (t) => {
+  const dir = await makeTempDir(t);
+  const msg = (m, finish) => ({ status: 200, body: { choices: [{ index: 0, message: { role: "assistant", ...m }, finish_reason: finish }] } });
+  const server = await startMockLlm((body) => {
+    const user = body.messages.find((m) => m.role === "user")?.content ?? "";
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    if (user.startsWith("SUB")) {
+      if (toolMessages.length === 0) {
+        return msg({ content: "Checking.", reasoning: "Sub plan.", tool_calls: [{ id: "s1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "missing.txt" }) } }] }, "tool_calls");
+      }
+      return msg({ content: "Sub report." }, "stop");
+    }
+    if (toolMessages.length === 0) {
+      return msg({ content: "Working on it.", reasoning: "Main plan.", tool_calls: [
+        { id: "m1", type: "function", function: { name: "execute_command", arguments: JSON.stringify({ command: "echo hi" }) } },
+        { id: "m2", type: "function", function: { name: "delegate_to_subagent", arguments: JSON.stringify({ task: "SUB one" }) } },
+      ] }, "tool_calls");
+    }
+    return msg({ content: "All done." }, "stop");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { maxSteps: 3, delegateReads: false } }), "utf8");
+
+  const MAGENTA = "\x1b[35m";
+  const CYAN = "\x1b[36m";
+  const RED = "\x1b[31m";
+  const GREEN = "\x1b[32m";
+  const DIM = "\x1b[2m";
+
+  // Not a terminal: no escape codes at all, roles are told apart by glyphs and rules.
+  const plain = await runCli(["--once", "go"], { cwd: dir, env: { NO_COLOR: "", FORCE_COLOR: undefined } });
+  assert.equal(plain.code, 0, plain.stderr);
+  assert.equal(plain.stdout, "Working on it.\nAll done.\n");
+  assert.ok(!plain.stderr.includes("\x1b["), plain.stderr);
+  assert.match(plain.stderr, /^┌ thinking\n│ Main plan\.\n└\n─{8,}\n· execute_command: echo hi\n· delegate_to_subagent: SUB one\n▶ sub-1 started/);
+  assert.match(plain.stderr, /    │ sub-1 ┌ thinking\n    │ sub-1 │ Sub plan\.\n    │ sub-1 └\n    │ sub-1 ▸ Checking\.\n    │ sub-1 · read_file: missing\.txt\n    │   ✗ .*missing\.txt.*\n    │ sub-1 ▸ Sub report\.\n✓ sub-1 finished in \d+m?s: SUB one\n─{8,}\n$/);
+
+  // FORCE_COLOR turns colors on even for a pipe: each role has its own color.
+  const colored = await runCli(["--once", "go"], { cwd: dir, env: { FORCE_COLOR: "1", NO_COLOR: undefined } });
+  assert.equal(colored.code, 0, colored.stderr);
+  assert.equal(colored.stdout, "Working on it.\nAll done.\n", "answer text on stdout is never colored");
+  const err = colored.stderr;
+  assert.ok(err.includes(`${MAGENTA}┌ thinking\x1b[39m\n${MAGENTA}│ Main plan.\x1b[39m`), err);
+  assert.ok(err.includes(`${CYAN}· execute_command: echo hi\x1b[39m`), err);
+  assert.ok(err.includes(`${GREEN}▶ sub-1 started`), err);
+  assert.ok(err.includes(`${GREEN}✓ sub-1 finished`), err);
+  assert.ok(err.includes(`${DIM}    │ sub-1 \x1b[22m${MAGENTA}┌ thinking\x1b[39m`), err);
+  assert.ok(err.includes(`${DIM}    │ sub-1 \x1b[22m${CYAN}· read_file: missing.txt\x1b[39m`), err);
+  assert.ok(err.includes(`${RED}  ✗ `), err);
+  assert.ok(err.includes(`${DIM}────`), err);
+  // Stripping the escape codes yields exactly the plain rendering.
+  const stripTimes = (text) => text.replace(/\x1b\[[0-9;]*m/g, "").replace(/in \d+m?s/g, "in Ns");
+  assert.equal(stripTimes(err), stripTimes(plain.stderr));
+
+  // NO_COLOR wins over FORCE_COLOR; --color=never and --no-color disable too; --color forces.
+  const noColor = await runCli(["--once", "go"], { cwd: dir, env: { FORCE_COLOR: "1", NO_COLOR: "1" } });
+  assert.ok(!noColor.stderr.includes("\x1b["));
+  const flagOff = await runCli(["--once", "--no-color", "go"], { cwd: dir, env: { FORCE_COLOR: "1" } });
+  assert.ok(!flagOff.stderr.includes("\x1b["));
+  const flagOn = await runCli(["--once", "--color", "go"], { cwd: dir, env: { NO_COLOR: "1", FORCE_COLOR: undefined } });
+  assert.ok(flagOn.stderr.includes(`${CYAN}· execute_command`));
+  const bad = await runCli(["--once", "--color=sometimes", "go"], { cwd: dir });
+  assert.equal(bad.code, 2);
+  assert.match(bad.stderr, /--color accepts auto, always, or never/);
+
+  // --verbose tags are colored by role.
+  const verbose = await runCli(["--once", "-v", "go"], { cwd: dir, env: { FORCE_COLOR: "1", NO_COLOR: undefined } });
+  assert.ok(verbose.stderr.includes(`${CYAN}[tool]\x1b[39m execute_command`), verbose.stderr);
+  assert.ok(verbose.stderr.includes(`${MAGENTA}[llm]\x1b[39m thinking`), verbose.stderr);
+  assert.ok(verbose.stderr.includes(`${GREEN}[subagent]\x1b[39m sub-1`), verbose.stderr);
+});
+
+test("CLI prints LLM errors in red when colors are on", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: "http://127.0.0.1:1/v1/chat/completions", model: "m" } }), "utf8");
+  const result = await runCli(["--once", "--color", "go"], { cwd: dir, env: { NO_COLOR: undefined } });
+  assert.equal(result.code, 3);
+  assert.match(result.stderr, /\x1b\[31mLLM error: Could not reach LLM endpoint .*connection refused.*\x1b\[39m\n/);
 });
 
 test("CLI --verbose includes subagent ids in bracketed events", async (t) => {
