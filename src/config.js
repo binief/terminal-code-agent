@@ -21,7 +21,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     delegateReads: true,
     readPrompt: null, // null = built-in DEFAULT_READ_PROMPT
   }),
-  llm: Object.freeze({ timeoutMs: 120_000, maxRetries: 0, stream: true }),
+  llm: Object.freeze({ timeoutMs: 120_000, connectTimeoutMs: 10_000, maxRetries: 0, stream: true }),
 });
 
 const TOP_LEVEL_KEYS = new Set([
@@ -36,7 +36,18 @@ const TOP_LEVEL_KEYS = new Set([
   "subagent",
 ]);
 
-const LLM_KEYS = new Set(["url", "model", "apiKey", "apiKeyEnv", "headers", "timeoutMs", "maxRetries", "stream", "extraBody"]);
+const LLM_KEYS = new Set([
+  "url",
+  "model",
+  "apiKey",
+  "apiKeyEnv",
+  "headers",
+  "timeoutMs",
+  "connectTimeoutMs",
+  "maxRetries",
+  "stream",
+  "extraBody",
+]);
 const SUBAGENT_KEYS = new Set([
   "enabled",
   "maxDepth",
@@ -168,6 +179,12 @@ function normalizeLlm(rawLlm, env, sourceLabel) {
   }
 
   const timeoutMs = optionalInteger(rawLlm.timeoutMs, "llm.timeoutMs", DEFAULT_CONFIG.llm.timeoutMs, { min: 1 });
+  const connectTimeoutMs = optionalInteger(
+    rawLlm.connectTimeoutMs,
+    "llm.connectTimeoutMs",
+    DEFAULT_CONFIG.llm.connectTimeoutMs,
+    { min: 0 },
+  );
   const maxRetries = optionalInteger(rawLlm.maxRetries, "llm.maxRetries", DEFAULT_CONFIG.llm.maxRetries, {
     min: 0,
     max: 10,
@@ -203,6 +220,7 @@ function normalizeLlm(rawLlm, env, sourceLabel) {
     apiKey,
     headers,
     timeoutMs,
+    connectTimeoutMs,
     maxRetries,
     stream,
     extraBody,

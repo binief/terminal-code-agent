@@ -36,6 +36,8 @@ function printUsage(stream) {
       "  -s, --stream           Stream the model's response as it is generated (default: from llm.stream)",
       "      --no-stream        Wait for the full response instead of streaming",
       "      --no-thinking      Hide the model's thinking (reasoning) blocks; they are shown by default",
+      "      --timeout <ms>     Override llm.timeoutMs (response/inactivity timeout) for this run",
+      "      --connect-timeout <ms>  Override llm.connectTimeoutMs (TCP connect timeout) for this run",
       "      --once             Single-run mode: run the task (or piped stdin) once, print the answer, and exit",
       "      --chat             Stay in chat mode after the task even when stdin is not a TTY",
       "      --delegate         Run the task through subagents explicitly (split parallel tasks with \" | \")",
@@ -67,6 +69,15 @@ function parseArgv(argv) {
     chat: false,
     delegate: false,
     thinking: true,
+    timeoutMs: undefined,
+    connectTimeoutMs: undefined,
+  };
+  const parseMs = (arg, value) => {
+    const ms = Number(value);
+    if (value === undefined || !Number.isInteger(ms) || ms < 0) {
+      throw new ConfigError(`Option ${arg} requires a non-negative integer number of milliseconds.`);
+    }
+    return ms;
   };
   const positionals = [];
   for (let i = 0; i < argv.length; i++) {
@@ -79,6 +90,10 @@ function parseArgv(argv) {
     else if (arg === "--once") options.once = true;
     else if (arg === "--chat") options.chat = true;
     else if (arg === "--delegate") options.delegate = true;
+    else if (arg === "--timeout") options.timeoutMs = Math.max(1, parseMs(arg, argv[++i]));
+    else if (arg.startsWith("--timeout=")) options.timeoutMs = Math.max(1, parseMs("--timeout", arg.slice("--timeout=".length)));
+    else if (arg === "--connect-timeout") options.connectTimeoutMs = parseMs(arg, argv[++i]);
+    else if (arg.startsWith("--connect-timeout=")) options.connectTimeoutMs = parseMs("--connect-timeout", arg.slice("--connect-timeout=".length));
     else if (arg === "--no-thinking") options.thinking = false;
     else if (arg === "--thinking") options.thinking = true;
     else if (arg === "--config" || arg === "-c") {
@@ -126,6 +141,7 @@ function createOutput() {
   // Thinking blocks go to stderr (like all progress output) so stdout stays
   // the answer only; each reasoning line is prefixed with a rail.
   let think = null; // { startedAt, lineStart }
+  let waiting = null; // { tty, timer, shown }
   const THINK_PREFIX = "│ ";
   const ensureStdoutLineStart = () => {
     if (!atLineStart) {
@@ -133,9 +149,16 @@ function createOutput() {
       atLineStart = true;
     }
   };
+  const clearWaitingLine = () => {
+    if (waiting?.tty && waiting.shown) {
+      process.stderr.write("\r\x1b[K");
+      waiting.shown = false;
+    }
+  };
   return {
     writeText(text) {
       if (typeof text !== "string" || text.length === 0) return;
+      clearWaitingLine();
       process.stdout.write(text);
       atLineStart = text.endsWith("\n");
     },
@@ -143,14 +166,60 @@ function createOutput() {
       ensureStdoutLineStart();
     },
     statusLine(text) {
+      clearWaitingLine();
       ensureStdoutLineStart();
       process.stderr.write(`${text}\n`);
+    },
+    /**
+     * Live "waiting for the LLM" indicator. On a terminal it is a single
+     * line on stderr rewritten every second (and erased before any other
+     * output); otherwise one plain line is printed after a few seconds and
+     * then every 30 seconds, so logs still show that the run is alive.
+     */
+    waitingStart(label, { timeoutMs } = {}) {
+      this.waitingStop();
+      const startedAt = Date.now();
+      const render = () => {
+        const elapsed = Math.round((Date.now() - startedAt) / 1000);
+        const budget = timeoutMs ? ` (timeout ${Math.round(timeoutMs / 1000)}s)` : "";
+        return `⏳ waiting for ${label}… ${elapsed}s${budget}`;
+      };
+      if (process.stderr.isTTY) {
+        waiting = {
+          tty: true,
+          timer: setInterval(() => {
+            ensureStdoutLineStart();
+            process.stderr.write(`\r\x1b[K${dim(render())}`);
+            waiting.shown = true;
+          }, 1000),
+        };
+      } else {
+        let ticks = 0;
+        waiting = {
+          tty: false,
+          timer: setInterval(() => {
+            ticks += 1;
+            if (ticks === 5 || (ticks > 5 && ticks % 30 === 0)) {
+              ensureStdoutLineStart();
+              process.stderr.write(`${render()}\n`);
+            }
+          }, 1000),
+        };
+      }
+      waiting.timer.unref?.();
+    },
+    waitingStop() {
+      if (!waiting) return;
+      clearInterval(waiting.timer);
+      if (waiting.tty && waiting.shown) process.stderr.write("\r\x1b[K");
+      waiting = null;
     },
     thinkingActive() {
       return think !== null;
     },
     thinkStart() {
       if (think) return;
+      clearWaitingLine();
       ensureStdoutLineStart();
       think = { startedAt: Date.now(), lineStart: true };
       process.stderr.write(`${dim("┌ thinking")}\n`);
@@ -176,7 +245,10 @@ function createOutput() {
           think.lineStart = true;
         }
       }
-      if (out.length > 0) process.stderr.write(dim(out));
+      if (out.length > 0) {
+        clearWaitingLine();
+        process.stderr.write(dim(out));
+      }
     },
     thinkEnd({ duration = true } = {}) {
       if (!think) return;
@@ -232,6 +304,19 @@ function formatEvent(event) {
 
 function handleEvent(event, { verbose, output, session }) {
   const topLevel = event.agentDepth === undefined;
+  // Waiting indicator: from the moment a request is sent until the first
+  // byte of its answer (delta, reasoning, response, or retry notice).
+  if (event.type === "llm_request") {
+    const label = event.subagentId ? `LLM (${event.subagentId})` : session.llmLabel;
+    output.waitingStart(label, { timeoutMs: session.timeoutMs });
+  } else if (
+    event.type === "llm_delta" ||
+    event.type === "llm_thinking_delta" ||
+    event.type === "llm_response" ||
+    event.type === "llm_retry"
+  ) {
+    output.waitingStop();
+  }
   if (event.type === "llm_delta") {
     // Only the top-level agent's streamed text is written to stdout; subagent
     // text is internal and surfaces through the delegated report.
@@ -388,6 +473,7 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
     output.statusLine(`${describeError(error)}${resumeHint}`);
     return { ok: false, aborted: false, error };
   } finally {
+    output.waitingStop();
     session.activeAbort = null;
   }
 }
@@ -620,6 +706,17 @@ async function main() {
     }
   }
 
+  if (options.timeoutMs !== undefined || options.connectTimeoutMs !== undefined) {
+    config = {
+      ...config,
+      llm: {
+        ...config.llm,
+        ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        ...(options.connectTimeoutMs !== undefined ? { connectTimeoutMs: options.connectTimeoutMs } : {}),
+      },
+    };
+  }
+
   const output = createOutput();
   const session = {
     stream: true,
@@ -627,6 +724,8 @@ async function main() {
     activeAbort: null,
     chat: chatMode,
     thinking: options.thinking,
+    timeoutMs: config.llm.timeoutMs,
+    llmLabel: config.llm.model ? `${config.llm.model}` : "LLM",
     deltaStep: null,
     thinkingShownStep: null,
     trimAnswerStart: false,
@@ -653,4 +752,21 @@ async function main() {
   }
 }
 
-main();
+main().then(
+  () => {
+    // Exit explicitly: a half-open connection to an unreachable LLM server
+    // (or a lingering keep-alive socket) must not keep the process alive
+    // after the work is done. Wait for stdout/stderr to drain first.
+    const code = process.exitCode ?? 0;
+    let pending = 2;
+    const done = () => {
+      if (--pending === 0) process.exit(code);
+    };
+    process.stdout.write("", done);
+    process.stderr.write("", done);
+  },
+  (error) => {
+    process.stderr.write(`${describeError(error)}\n`);
+    process.exit(exitCodeForError(error));
+  },
+);

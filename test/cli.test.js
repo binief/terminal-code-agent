@@ -633,6 +633,49 @@ test("CLI shows thinking blocks on stderr and answer text on stdout, streaming a
   assert.ok(!chat.stderr.includes("┌ thinking"));
 });
 
+test("CLI reports unavailable or silent LLM servers promptly, shows a waiting notice, and honours --timeout", async (t) => {
+  const dir = await makeTempDir(t);
+  const net = await import("node:net");
+  const silent = net.createServer(() => {});
+  await new Promise((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  t.after(() => silent.close());
+  const silentUrl = `http://127.0.0.1:${silent.address().port}/v1/chat/completions`;
+
+  // Server accepts but never answers: the configured timeout ends the run with
+  // guidance, and a plain waiting line appears after 5s when not on a TTY.
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: silentUrl, model: "slow-model", timeoutMs: 6500 } }), "utf8");
+  let started = Date.now();
+  const silentRun = await runCli(["--once", "hi"], { cwd: dir });
+  assert.equal(silentRun.code, 3);
+  assert.ok(Date.now() - started < 9000, "exits right after the timeout, no lingering sockets");
+  assert.match(silentRun.stderr, /⏳ waiting for slow-model… 5s \(timeout 7s\)/);
+  assert.match(silentRun.stderr, /LLM error: Could not reach LLM endpoint .*: no response within 6500ms \(llm\.timeoutMs\)\. The server accepted the connection but did not answer in time/);
+
+  // --timeout overrides llm.timeoutMs for the run.
+  started = Date.now();
+  const quick = await runCli(["--once", "--timeout", "800", "hi"], { cwd: dir });
+  assert.equal(quick.code, 3);
+  assert.ok(Date.now() - started < 4000);
+  assert.match(quick.stderr, /no response within 800ms/);
+  assert.ok(!quick.stderr.includes("waiting for"), "no waiting line before 5s");
+
+  // Nothing listening: refused immediately, with a clear cause and hint.
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: "http://127.0.0.1:1/v1/chat/completions", model: "m" } }), "utf8");
+  const refused = await runCli(["--once", "hi"], { cwd: dir });
+  assert.equal(refused.code, 3);
+  assert.match(refused.stderr, /connection refused \(connect ECONNREFUSED 127\.0\.0\.1:1\)\. Is the LLM server running and llm\.url correct\?/);
+
+  // Invalid flag values are configuration errors.
+  const bad = await runCli(["--once", "--timeout", "soon", "hi"], { cwd: dir });
+  assert.equal(bad.code, 2);
+  assert.match(bad.stderr, /--timeout requires a non-negative integer number of milliseconds/);
+
+  // In chat mode the failure is reported and the session continues.
+  const chat = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "hi\n/exit\n" });
+  assert.equal(chat.code, 0, chat.stderr);
+  assert.match(chat.stderr, /connection refused/);
+});
+
 test("CLI --verbose includes subagent ids in bracketed events", async (t) => {
   const dir = await makeTempDir(t);
   const server = await startMockLlm((body) => {
