@@ -346,6 +346,7 @@ export class Agent {
           signal,
           onRetry,
           onDelta: (text) => this.emit({ type: "llm_delta", step: step + 1, text }),
+          onReasoning: (text) => this.emit({ type: "llm_thinking_delta", step: step + 1, text }),
         });
       } else {
         response = await chatCompletion({
@@ -359,6 +360,12 @@ export class Agent {
       }
       this._pendingNudge = false;
       this.emit({ type: "llm_response", step: step + 1, usage: response.usage, finishReason: response.finishReason });
+      if (typeof response.reasoning === "string" && response.reasoning.length > 0) {
+        // Full reasoning for this step (also emitted after streaming, so
+        // non-streaming consumers and logs see one complete block). It is not
+        // added to the conversation history sent back to the model.
+        this.emit({ type: "llm_thinking", step: step + 1, content: response.reasoning, streamed: stream });
+      }
 
       const toolCalls = response.toolCalls;
       const assistantMessage = {

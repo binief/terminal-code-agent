@@ -548,6 +548,68 @@ test("an interrupted run can be continued: the next request carries a resume nud
   assert.equal(agent2.canContinue, false);
 });
 
+test("agent emits llm_thinking_delta while streaming and llm_thinking per step; reasoning stays out of history", async (t) => {
+  const event = (delta, finish = null) => ({ choices: [{ index: 0, delta, finish_reason: finish }] });
+  const server = await startMockLlm((body) => {
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    if (!body.stream) {
+      if (toolMessages.length === 0) {
+        return {
+          status: 200,
+          body: {
+            choices: [{ index: 0, message: { role: "assistant", content: "Checking.", reasoning: "plan A", tool_calls: [{ id: "c1", type: "function", function: { name: "search", arguments: JSON.stringify({ pattern: "zz" }) } }] }, finish_reason: "tool_calls" }],
+          },
+        };
+      }
+      return { status: 200, body: { choices: [{ index: 0, message: { role: "assistant", content: "<think>wrap up</think>\n\nfinal" }, finish_reason: "stop" }] } };
+    }
+    if (toolMessages.length === 0) {
+      return {
+        sse: [
+          event({ reasoning: "plan " }),
+          event({ reasoning: "A" }),
+          event({ content: "Checking." }),
+          event({ tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "search", arguments: JSON.stringify({ pattern: "zz" }) } }] }),
+          event({}, "tool_calls"),
+        ],
+      };
+    }
+    return { sse: [event({ content: "<think>wrap up</think>" }), event({ content: "\n\nfinal" }), event({}, "stop")] };
+  });
+  t.after(() => server.close());
+
+  for (const stream of [true, false]) {
+    const config = await makeConfig(t, server.url, { llm: { url: server.url, model: "m", stream } });
+    const events = [];
+    const agent = createAgent({ config, onEvent: (e) => events.push(e) });
+    assert.equal(await agent.run("go"), "final");
+
+    const thinking = events.filter((e) => e.type === "llm_thinking");
+    assert.deepEqual(
+      thinking.map((e) => [e.step, e.content, e.streamed]),
+      [[1, "plan A", stream], [2, "wrap up", stream]],
+    );
+    const deltas = events.filter((e) => e.type === "llm_thinking_delta");
+    if (stream) {
+      assert.equal(deltas.filter((e) => e.step === 1).map((e) => e.text).join(""), "plan A");
+      assert.equal(deltas.filter((e) => e.step === 2).map((e) => e.text).join(""), "wrap up");
+      // Content deltas never contain the think tags.
+      assert.ok(events.filter((e) => e.type === "llm_delta").every((e) => !e.text.includes("think")));
+    } else {
+      assert.equal(deltas.length, 0);
+    }
+    // Order within a step: thinking is reported before the tool calls of that step.
+    const idxThinking = events.findIndex((e) => e.type === "llm_thinking" && e.step === 1);
+    const idxTool = events.findIndex((e) => e.type === "tool_call");
+    assert.ok(idxThinking < idxTool);
+    // Reasoning and think tags are not persisted or sent back.
+    assert.ok(agent.messages.every((m) => m.reasoning === undefined && !String(m.content ?? "").includes("<think>")));
+    const sentBack = server.requests.at(-1).body.messages;
+    assert.equal(sentBack.find((m) => m.role === "assistant").content, "Checking.");
+    assert.ok(!JSON.stringify(sentBack).includes("plan A"));
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Multi-turn conversations
 // ---------------------------------------------------------------------------

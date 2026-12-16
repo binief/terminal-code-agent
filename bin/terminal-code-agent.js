@@ -17,6 +17,7 @@ const CHAT_HELP = `Commands:
   /delegate <task> Run the task through subagents explicitly; separate parallel tasks with " | "
   /tools           List the tools offered to the model (shows whether subagents are enabled)
   /stream [on|off] Show or set streaming mode
+  /thinking [on|off] Show or hide the model's thinking (reasoning) blocks
   /exit            Leave the chat (also /quit; Ctrl-D also exits)
 Ctrl-C interrupts a running task; at an idle prompt it exits the chat.
 After an interruption, /continue (or any follow-up message) resumes the work; /new discards it.`;
@@ -34,6 +35,7 @@ function printUsage(stream) {
       "  -v, --verbose          Print full tool arguments/results, LLM requests and progress events to stderr",
       "  -s, --stream           Stream the model's response as it is generated (default: from llm.stream)",
       "      --no-stream        Wait for the full response instead of streaming",
+      "      --no-thinking      Hide the model's thinking (reasoning) blocks; they are shown by default",
       "      --once             Single-run mode: run the task (or piped stdin) once, print the answer, and exit",
       "      --chat             Stay in chat mode after the task even when stdin is not a TTY",
       "      --delegate         Run the task through subagents explicitly (split parallel tasks with \" | \")",
@@ -64,6 +66,7 @@ function parseArgv(argv) {
     once: false,
     chat: false,
     delegate: false,
+    thinking: true,
   };
   const positionals = [];
   for (let i = 0; i < argv.length; i++) {
@@ -76,6 +79,8 @@ function parseArgv(argv) {
     else if (arg === "--once") options.once = true;
     else if (arg === "--chat") options.chat = true;
     else if (arg === "--delegate") options.delegate = true;
+    else if (arg === "--no-thinking") options.thinking = false;
+    else if (arg === "--thinking") options.thinking = true;
     else if (arg === "--config" || arg === "-c") {
       const value = argv[++i];
       if (value === undefined) throw new ConfigError(`Option ${arg} requires a file path.`);
@@ -117,6 +122,17 @@ async function readTaskFromTerminal() {
 
 function createOutput() {
   let atLineStart = true;
+  const dim = process.stderr.isTTY ? (text) => `\x1b[2m${text}\x1b[0m` : (text) => text;
+  // Thinking blocks go to stderr (like all progress output) so stdout stays
+  // the answer only; each reasoning line is prefixed with a rail.
+  let think = null; // { startedAt, lineStart }
+  const THINK_PREFIX = "│ ";
+  const ensureStdoutLineStart = () => {
+    if (!atLineStart) {
+      process.stdout.write("\n");
+      atLineStart = true;
+    }
+  };
   return {
     writeText(text) {
       if (typeof text !== "string" || text.length === 0) return;
@@ -124,17 +140,55 @@ function createOutput() {
       atLineStart = text.endsWith("\n");
     },
     endLine() {
-      if (!atLineStart) {
-        process.stdout.write("\n");
-        atLineStart = true;
-      }
+      ensureStdoutLineStart();
     },
     statusLine(text) {
-      if (!atLineStart) {
-        process.stdout.write("\n");
-        atLineStart = true;
-      }
+      ensureStdoutLineStart();
       process.stderr.write(`${text}\n`);
+    },
+    thinkingActive() {
+      return think !== null;
+    },
+    thinkStart() {
+      if (think) return;
+      ensureStdoutLineStart();
+      think = { startedAt: Date.now(), lineStart: true };
+      process.stderr.write(`${dim("┌ thinking")}\n`);
+    },
+    thinkText(text) {
+      if (typeof text !== "string" || text.length === 0) return;
+      if (!think) this.thinkStart();
+      const parts = text.split("\n");
+      let out = "";
+      for (let i = 0; i < parts.length; i++) {
+        const segment = parts[i];
+        const last = i === parts.length - 1;
+        if (segment.length > 0) {
+          if (think.lineStart) {
+            out += THINK_PREFIX;
+            think.lineStart = false;
+          }
+          out += segment;
+        }
+        if (!last) {
+          if (think.lineStart) out += THINK_PREFIX.trimEnd();
+          out += "\n";
+          think.lineStart = true;
+        }
+      }
+      if (out.length > 0) process.stderr.write(dim(out));
+    },
+    thinkEnd({ duration = true } = {}) {
+      if (!think) return;
+      let out = think.lineStart ? "" : "\n";
+      out += duration ? `└ thought for ${formatDuration(Date.now() - think.startedAt)}\n` : "└\n";
+      process.stderr.write(dim(out));
+      think = null;
+    },
+    thinkBlock(text) {
+      this.thinkStart();
+      this.thinkText(text.endsWith("\n") ? text : `${text}\n`);
+      this.thinkEnd({ duration: false });
     },
   };
 }
@@ -155,6 +209,8 @@ function formatEvent(event) {
       return `[context]${tag} trimmed ${event.dropped} message(s)${event.truncated ? " and truncated content" : ""}; ~${event.tokens}/${event.contextLimit} tokens`;
     case "llm_request":
       return `[llm]${tag} request (step ${event.step}/${event.maxSteps}, ~${event.tokens} tokens${event.stream ? ", streaming" : ""}${Array.isArray(event.tools) ? `, tools: ${event.tools.length > 0 ? event.tools.join(", ") : "none"}` : ""})`;
+    case "llm_thinking":
+      return `[llm]${tag} thinking (${event.content.length} chars${event.streamed ? ", streamed" : ""}): ${clip(event.content, 160)}`;
     case "delegate_explicit":
       return `[subagent] explicit delegation of ${event.tasks.length} task(s): ${event.tasks.join(" | ")}`;
     case "llm_retry":
@@ -175,14 +231,62 @@ function formatEvent(event) {
 }
 
 function handleEvent(event, { verbose, output, session }) {
+  const topLevel = event.agentDepth === undefined;
   if (event.type === "llm_delta") {
     // Only the top-level agent's streamed text is written to stdout; subagent
     // text is internal and surfaces through the delegated report.
-    if (event.agentDepth === undefined) {
+    if (topLevel) {
+      let text = event.text;
+      if (output.thinkingActive()) {
+        // Reasoning is done: close the block before the answer starts.
+        output.thinkEnd();
+        session.trimAnswerStart = true;
+      }
+      if (session.trimAnswerStart) {
+        text = text.replace(/^\s+/, "");
+        if (text.length === 0) return;
+        session.trimAnswerStart = false;
+      }
       session.streamed = true;
-      output.writeText(event.text);
+      session.deltaStep = event.step;
+      output.writeText(text);
     }
     return;
+  }
+  if (event.type === "llm_thinking_delta") {
+    // Streamed reasoning of the top-level agent, shown as it arrives. The
+    // answer that follows usually starts with blank lines; drop them.
+    if (topLevel) {
+      session.trimAnswerStart = true;
+      if (session.thinking) {
+        output.thinkText(event.text);
+        session.thinkingShownStep = event.step;
+      }
+    }
+    return;
+  }
+  if (event.type === "llm_response" && topLevel && output.thinkingActive()) {
+    // The step ended with tool calls (or nothing) after thinking: close the block.
+    output.thinkEnd();
+    session.trimAnswerStart = true;
+  }
+  if (event.type === "llm_thinking" && topLevel) {
+    // Complete reasoning for a step. Already shown when it was streamed.
+    if (session.thinking && session.thinkingShownStep !== event.step) {
+      output.thinkBlock(event.content);
+      session.thinkingShownStep = event.step;
+      session.trimAnswerStart = true;
+    }
+    if (!verbose) return;
+  }
+  if (event.type === "assistant" && topLevel) {
+    // Answer text that accompanies tool calls ("I will look at X first…").
+    // When streaming, it was already written delta by delta.
+    if (session.deltaStep !== event.step) {
+      const text = event.content.trim();
+      if (text.length > 0) output.writeText(`${text}\n`);
+    }
+    if (!verbose) return;
   }
   if (verbose) {
     const line = formatEvent(event);
@@ -256,6 +360,9 @@ function describeError(error) {
  */
 async function executeTurn(agent, text, { session, output, delegate = null }) {
   session.streamed = false;
+  session.deltaStep = null;
+  session.thinkingShownStep = null;
+  session.trimAnswerStart = false;
   const controller = new AbortController();
   session.activeAbort = controller;
   try {
@@ -263,6 +370,7 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
     if (delegate) runOptions.delegate = delegate;
     // `text === null` resumes the previous interrupted/failed run (/continue).
     const answer = text === null ? await agent.continueRun(runOptions) : await agent.run(text, runOptions);
+    output.thinkEnd();
     if (session.streamed) {
       output.endLine();
     } else {
@@ -270,6 +378,7 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
     }
     return { ok: true, aborted: false };
   } catch (error) {
+    output.thinkEnd();
     output.endLine();
     const resumeHint = agent.canContinue && session.chat ? " Type /continue to resume, or /new to start over." : "";
     if (controller.signal.aborted) {
@@ -344,6 +453,18 @@ function handleCommand(input, { agent, session, output }) {
       agent.reset();
       output.statusLine("Started a new conversation.");
       return "continue";
+    case "thinking":
+    case "think": {
+      const arg = (args[0] ?? "").toLowerCase();
+      if (arg === "on") session.thinking = true;
+      else if (arg === "off") session.thinking = false;
+      else if (arg !== "") {
+        output.statusLine(`Unknown /thinking option "${args[0]}". Use /thinking on or /thinking off.`);
+        return "continue";
+      }
+      output.statusLine(`Thinking blocks: ${session.thinking ? "shown" : "hidden"}`);
+      return "continue";
+    }
     case "stream": {
       const arg = (args[0] ?? "").toLowerCase();
       if (arg === "on") session.stream = true;
@@ -500,7 +621,16 @@ async function main() {
   }
 
   const output = createOutput();
-  const session = { stream: true, streamed: false, activeAbort: null, chat: chatMode };
+  const session = {
+    stream: true,
+    streamed: false,
+    activeAbort: null,
+    chat: chatMode,
+    thinking: options.thinking,
+    deltaStep: null,
+    thinkingShownStep: null,
+    trimAnswerStart: false,
+  };
   const agent = createAgent({
     config,
     stream: options.stream,

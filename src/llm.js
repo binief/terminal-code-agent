@@ -50,12 +50,96 @@ function httpErrorFromResponse(url, response, responseText) {
   );
 }
 
+const THINK_OPEN = "<think>";
+const THINK_CLOSE = "</think>";
+
+/**
+ * Incrementally separate inline `<think>…</think>` reasoning from answer
+ * text in streamed content. Tags may be split across chunks: text that could
+ * be the start of a tag is held back until it is resolved. `push(chunk)`
+ * returns the pieces that became definite; `flush()` releases anything held.
+ *
+ * @returns {{ push: (chunk: string) => Array<{ kind: "reasoning"|"content", text: string }>, flush: () => Array<{ kind: "reasoning"|"content", text: string }> }}
+ */
+export function createThinkTagSplitter() {
+  let inside = false;
+  let pending = "";
+  const drain = () => {
+    const out = [];
+    while (pending.length > 0) {
+      const tag = inside ? THINK_CLOSE : THINK_OPEN;
+      const at = pending.indexOf(tag);
+      if (at !== -1) {
+        if (at > 0) out.push({ kind: inside ? "reasoning" : "content", text: pending.slice(0, at) });
+        pending = pending.slice(at + tag.length);
+        inside = !inside;
+        continue;
+      }
+      // Hold back a tail that could still grow into the tag we are waiting for.
+      let hold = 0;
+      for (let len = Math.min(tag.length - 1, pending.length); len > 0; len--) {
+        if (tag.startsWith(pending.slice(pending.length - len))) {
+          hold = len;
+          break;
+        }
+      }
+      // A lone "<" could also start the other tag; keep it too.
+      if (hold === 0 && pending.endsWith("<")) hold = 1;
+      const emitText = pending.slice(0, pending.length - hold);
+      if (emitText.length > 0) out.push({ kind: inside ? "reasoning" : "content", text: emitText });
+      pending = pending.slice(pending.length - hold);
+      break;
+    }
+    return out;
+  };
+  return {
+    push(chunk) {
+      if (typeof chunk !== "string" || chunk.length === 0) return [];
+      pending += chunk;
+      return drain();
+    },
+    flush() {
+      const out = pending.length > 0 ? [{ kind: inside ? "reasoning" : "content", text: pending }] : [];
+      pending = "";
+      return out;
+    },
+  };
+}
+
+/**
+ * Split a complete content string into inline `<think>` reasoning and the
+ * remaining answer text.
+ * @returns {{ content: string, reasoning: string }}
+ */
+export function splitThinkTags(text) {
+  if (typeof text !== "string" || !text.includes("<")) return { content: text ?? "", reasoning: "" };
+  const splitter = createThinkTagSplitter();
+  const pieces = [...splitter.push(text), ...splitter.flush()];
+  return {
+    content: pieces.filter((p) => p.kind === "content").map((p) => p.text).join(""),
+    reasoning: pieces.filter((p) => p.kind === "reasoning").map((p) => p.text).join(""),
+  };
+}
+
+/** Reasoning text from the dedicated fields used by OpenAI-compatible servers. */
+function reasoningField(message) {
+  for (const key of ["reasoning", "reasoning_content", "thinking"]) {
+    const value = message?.[key];
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return "";
+}
+
 /**
  * Normalize a chat-completions assistant message into the internal shape:
  *   { role: "assistant", content: string|null, tool_calls?: [{id, name, arguments}] }
  *
+ * Reasoning ("thinking") is returned separately: from a `reasoning`,
+ * `reasoning_content`, or `thinking` field, and/or from inline
+ * `<think>…</think>` blocks, which are removed from `content`.
+ *
  * @param {any} message
- * @returns {{ content: string|null, toolCalls: Array<{id: string, name: string, arguments: object, rawArguments: string}> }}
+ * @returns {{ content: string|null, reasoning: string, toolCalls: Array<{id: string, name: string, arguments: object, rawArguments: string}> }}
  */
 export function normalizeAssistantMessage(message) {
   if (!message || typeof message !== "object") {
@@ -74,6 +158,13 @@ export function normalizeAssistantMessage(message) {
         return "";
       })
       .join("");
+  }
+
+  let reasoning = reasoningField(message);
+  if (typeof content === "string" && content.includes(THINK_OPEN)) {
+    const split = splitThinkTags(content);
+    content = split.content;
+    reasoning = reasoning.length > 0 ? `${reasoning}${split.reasoning}` : split.reasoning;
   }
 
   const toolCalls = [];
@@ -105,10 +196,10 @@ export function normalizeAssistantMessage(message) {
     }
   } else if (rawToolCalls && typeof rawToolCalls === "object" && typeof rawToolCalls.name === "string") {
     // Legacy single `function_call` shape.
-    return normalizeAssistantMessage({ content, tool_calls: [{ ...rawToolCalls }] });
+    return normalizeAssistantMessage({ ...message, content, tool_calls: [{ ...rawToolCalls }], function_call: undefined });
   }
 
-  return { content, toolCalls };
+  return { content, reasoning, toolCalls };
 }
 
 /**
@@ -133,6 +224,7 @@ export function parseChatCompletion(data) {
   const normalized = normalizeAssistantMessage(message);
   return {
     content: normalized.content,
+    reasoning: normalized.reasoning,
     toolCalls: normalized.toolCalls,
     finishReason: choice?.finish_reason ?? null,
     usage: data.usage ?? null,
@@ -140,7 +232,7 @@ export function parseChatCompletion(data) {
   };
 }
 
-function buildRequestBody({ model, messages, tools, temperature, stream = false }) {
+function buildRequestBody({ model, messages, tools, temperature, stream = false, extraBody }) {
   const body = {
     messages,
     stream,
@@ -151,6 +243,13 @@ function buildRequestBody({ model, messages, tools, temperature, stream = false 
     body.tool_choice = "auto";
   }
   if (typeof temperature === "number") body.temperature = temperature;
+  // Server-specific fields (e.g. `think`, `reasoning_effort`, `options`)
+  // configured via `llm.extraBody`; they never override the core fields.
+  if (extraBody && typeof extraBody === "object") {
+    for (const [key, value] of Object.entries(extraBody)) {
+      if (!(key in body)) body[key] = value;
+    }
+  }
   return body;
 }
 
@@ -178,7 +277,9 @@ export async function chatCompletion(options) {
   }
 
   const headers = buildHeaders(llm, "application/json");
-  const body = JSON.stringify(buildRequestBody({ model: llm.model, messages, tools, temperature, stream: false }));
+  const body = JSON.stringify(
+    buildRequestBody({ model: llm.model, messages, tools, temperature, stream: false, extraBody: llm.extraBody }),
+  );
   const timeoutMs = llm.timeoutMs ?? 120_000;
   const maxRetries = llm.maxRetries ?? 0;
 
@@ -250,10 +351,13 @@ export async function chatCompletion(options) {
  * Call an OpenAI-compatible chat completions endpoint with `"stream": true`.
  *
  * Reads Server-Sent Events (`data: {...}` lines, terminated by `data: [DONE]`)
- * and calls `onDelta(text)` as content arrives. Streamed tool-call fragments
- * are reassembled per index. If the endpoint ignores streaming and answers
- * with a normal JSON completion, the JSON response is parsed instead and
- * `onDelta` is called once with the whole content.
+ * and calls `onDelta(text)` as answer content arrives and `onReasoning(text)`
+ * as reasoning ("thinking") arrives — from `reasoning`/`reasoning_content`/
+ * `thinking` delta fields or inline `<think>…</think>` blocks, which are
+ * stripped from the content. Streamed tool-call fragments are reassembled
+ * per index. If the endpoint ignores streaming and answers with a normal
+ * JSON completion, the JSON response is parsed instead and the callbacks are
+ * each called once with the whole text.
  *
  * `llm.timeoutMs` applies to connection setup and, while streaming, to
  * inactivity between chunks (the timer resets whenever data arrives).
@@ -265,12 +369,13 @@ export async function chatCompletion(options) {
  *   temperature?: number,
  *   fetchImpl?: typeof fetch,
  *   onDelta?: (text: string) => void,
+ *   onReasoning?: (text: string) => void,
  *   onRetry?: (info: { attempt: number, delayMs: number, reason: string }) => void,
  *   signal?: AbortSignal,
  * }} options
  */
 export async function streamChatCompletion(options) {
-  const { llm, messages, tools, temperature, onDelta, onRetry, signal } = options;
+  const { llm, messages, tools, temperature, onDelta, onReasoning, onRetry, signal } = options;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   if (typeof fetchImpl !== "function") {
     throw new LlmError("No fetch implementation available. Use Node.js 18+ or pass fetchImpl.");
@@ -280,7 +385,9 @@ export async function streamChatCompletion(options) {
   }
 
   const headers = buildHeaders(llm, "text/event-stream, application/json");
-  const body = JSON.stringify(buildRequestBody({ model: llm.model, messages, tools, temperature, stream: true }));
+  const body = JSON.stringify(
+    buildRequestBody({ model: llm.model, messages, tools, temperature, stream: true, extraBody: llm.extraBody }),
+  );
   const timeoutMs = llm.timeoutMs ?? 120_000;
   const maxRetries = llm.maxRetries ?? 0;
 
@@ -304,6 +411,11 @@ export async function streamChatCompletion(options) {
       if (typeof text !== "string" || text.length === 0) return;
       emittedAny = true;
       onDelta?.(text);
+    };
+    const emitReasoning = (text) => {
+      if (typeof text !== "string" || text.length === 0) return;
+      emittedAny = true;
+      onReasoning?.(text);
     };
 
     // Retry only when nothing has been streamed to the caller yet.
@@ -359,12 +471,27 @@ export async function streamChatCompletion(options) {
       // same shape as a non-streaming completion.
       const state = {
         content: "",
+        reasoning: "",
         toolCalls: new Map(),
         finishReason: null,
         usage: null,
         eventCount: 0,
       };
       let sawDone = false;
+      // Inline <think> tags are split as content streams in.
+      const thinkSplitter = createThinkTagSplitter();
+      const acceptPieces = (pieces) => {
+        for (const piece of pieces) {
+          if (piece.kind === "reasoning") {
+            state.reasoning += piece.text;
+            emitReasoning(piece.text);
+          } else {
+            state.content += piece.text;
+            emit(piece.text);
+          }
+        }
+      };
+      const acceptContent = (text) => acceptPieces(thinkSplitter.push(text));
 
       const processEvent = (obj) => {
         if (!obj || typeof obj !== "object") return;
@@ -380,18 +507,18 @@ export async function streamChatCompletion(options) {
         const delta = choice.delta ?? choice.message;
         if (!delta || typeof delta !== "object") return;
 
+        const reasoningDelta = reasoningField(delta);
+        if (reasoningDelta.length > 0) {
+          state.reasoning += reasoningDelta;
+          emitReasoning(reasoningDelta);
+        }
+
         if (typeof delta.content === "string") {
-          if (delta.content.length > 0) {
-            state.content += delta.content;
-            emit(delta.content);
-          }
+          if (delta.content.length > 0) acceptContent(delta.content);
         } else if (Array.isArray(delta.content)) {
           for (const part of delta.content) {
             const text = typeof part === "string" ? part : part?.text;
-            if (typeof text === "string" && text.length > 0) {
-              state.content += text;
-              emit(text);
-            }
+            if (typeof text === "string" && text.length > 0) acceptContent(text);
           }
         }
 
@@ -544,11 +671,13 @@ export async function streamChatCompletion(options) {
             type: "function",
             function: { name: entry.name, arguments: entry.arguments.length > 0 ? entry.arguments : "{}" },
           }));
+        acceptPieces(thinkSplitter.flush());
         const message = { role: "assistant", content: state.content.length > 0 ? state.content : null };
         if (rawToolCalls.length > 0) message.tool_calls = rawToolCalls;
         const normalized = normalizeAssistantMessage(message);
         return {
           content: normalized.content,
+          reasoning: state.reasoning,
           toolCalls: normalized.toolCalls,
           finishReason: state.finishReason,
           usage: state.usage,
@@ -569,6 +698,7 @@ export async function streamChatCompletion(options) {
         );
       }
       const parsed = parseChatCompletion(data);
+      if (parsed.reasoning.length > 0) emitReasoning(parsed.reasoning);
       if (typeof parsed.content === "string" && parsed.content.length > 0) emit(parsed.content);
       return parsed;
     } finally {

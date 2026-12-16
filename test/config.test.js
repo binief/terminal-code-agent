@@ -332,6 +332,23 @@ test("parallelToolCalls is validated and defaults to true", async (t) => {
   );
 });
 
+test("llm.extraBody is passed through as an object and may not override core request fields", async (t) => {
+  const dir = await makeTempDir(t);
+  const base = { llm: { url: "https://example.test/chat" } };
+  const defaulted = await resolveConfig(base, { baseDir: dir });
+  assert.equal(defaulted.llm.extraBody, null);
+  const withExtra = await resolveConfig({ llm: { ...base.llm, extraBody: { think: true, options: { num_ctx: 32768 } } } }, { baseDir: dir });
+  assert.deepEqual(withExtra.llm.extraBody, { think: true, options: { num_ctx: 32768 } });
+  await assert.rejects(
+    resolveConfig({ llm: { ...base.llm, extraBody: "think" } }, { baseDir: dir }),
+    (e) => e instanceof ConfigError && /llm\.extraBody must be an object/.test(e.message),
+  );
+  await assert.rejects(
+    resolveConfig({ llm: { ...base.llm, extraBody: { messages: [], tools: [] } } }, { baseDir: dir }),
+    (e) => e instanceof ConfigError && /llm\.extraBody must not set messages, tools/.test(e.message),
+  );
+});
+
 test("subagent configuration: enabled, maxConcurrency, contextLimit, instructions, maxReportChars", async (t) => {
   const dir = await makeTempDir(t);
   await fs.writeFile(path.join(dir, "main.md"), "MAIN", "utf8");
