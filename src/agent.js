@@ -692,19 +692,30 @@ export class Agent {
           maxSteps: 1,
           messages: messages.length,
           tokens: estimateMessagesTokens(messages),
-          stream: false,
+          stream: this.stream,
           tools: [],
         });
-        const response = await chatCompletion({
-          llm: this.config.llm,
-          messages,
-          fetchImpl: this.fetchImpl,
-          signal: spec.signal,
-          onRetry: (info) => this.emit({ type: "llm_retry", ...tag, ...info }),
-        });
+        const onRetry = (info) => this.emit({ type: "llm_retry", ...tag, ...info });
+        const response = this.stream
+          ? await streamChatCompletion({
+              llm: this.config.llm,
+              messages,
+              fetchImpl: this.fetchImpl,
+              signal: spec.signal,
+              onRetry,
+              onDelta: (text) => this.emit({ type: "llm_delta", ...tag, step: 1, text }),
+              onReasoning: (text) => this.emit({ type: "llm_thinking_delta", ...tag, step: 1, text }),
+            })
+          : await chatCompletion({
+              llm: this.config.llm,
+              messages,
+              fetchImpl: this.fetchImpl,
+              signal: spec.signal,
+              onRetry,
+            });
         this.emit({ type: "llm_response", ...tag, step: 1, usage: response.usage, finishReason: response.finishReason });
         if (typeof response.reasoning === "string" && response.reasoning.length > 0) {
-          this.emit({ type: "llm_thinking", ...tag, step: 1, content: response.reasoning, streamed: false });
+          this.emit({ type: "llm_thinking", ...tag, step: 1, content: response.reasoning, streamed: this.stream });
         }
         const report = (response.content ?? "").trim();
         this.emit({ type: "final", ...tag, step: 1, content: report });

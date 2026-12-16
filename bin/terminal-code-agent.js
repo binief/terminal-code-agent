@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 import process from "node:process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { createInterface } from "node:readline/promises";
 
 import { loadConfig } from "../src/config.js";
 import { createAgent } from "../src/agent.js";
 import { ConfigError, LlmError, AgentError } from "../src/errors.js";
 import { summarizeToolCall, summarizeToolError } from "../src/format.js";
+import { createMarkdownStream, renderMarkdown } from "../src/markdown.js";
 import {
   createCopilotAuth,
   createCredentialStore,
@@ -39,14 +41,16 @@ function printUsage(stream) {
       "       terminal-code-agent copilot <login|status|logout|models>",
       "",
       "Options:",
-      "  -c, --config <file>    Path to a JSON configuration file (default: config.json)",
+      "  -c, --config <file>    Path to a JSON configuration file (default: config.local.json if present, else config.json;",
+      "                         or the TERMINAL_CODE_AGENT_CONFIG environment variable)",
       "  -w, --workspace <dir>  Override the workspace directory from the config",
       "  -v, --verbose          Print full tool arguments/results, LLM requests and progress events to stderr",
       "  -s, --stream           Stream the model's response as it is generated (default: from llm.stream)",
       "      --no-stream        Wait for the full response instead of streaming",
       "      --no-thinking      Hide the model's thinking (reasoning) blocks; they are shown by default",
-      "      --color[=auto|always|never]  Color output (default auto: on a terminal unless NO_COLOR is set)",
-      "      --no-color         Disable colors (same as --color=never or NO_COLOR=1)",
+      "      --color[=auto|always|never]  Color output (default: \"color\" in config, then auto: on a terminal unless NO_COLOR is set)",
+      "      --no-color         Plain, uncolored output (same as --color=never, \"color\": \"never\" in config, or NO_COLOR=1)",
+      "      --markdown / --no-markdown  Render Markdown (bold, code, lists, fences) in the terminal; default: \"markdown\" in config (on, terminals only)",
       "      --timeout <ms>     Override llm.timeoutMs (response/inactivity timeout) for this run",
       "      --connect-timeout <ms>  Override llm.connectTimeoutMs (TCP connect timeout) for this run",
       "      --once             Single-run mode: run the task (or piped stdin) once, print the answer, and exit",
@@ -77,7 +81,7 @@ function printUsage(stream) {
 
 function parseArgv(argv) {
   const options = {
-    configFile: "config.json",
+    configFile: null, // null → config.local.json when present, else config.json
     verbose: false,
     task: null,
     help: false,
@@ -88,7 +92,8 @@ function parseArgv(argv) {
     chat: false,
     delegate: false,
     thinking: true,
-    color: "auto",
+    color: undefined, // undefined → config "color" (default auto)
+    markdown: undefined, // undefined → config "markdown" (default on, terminals only)
     timeoutMs: undefined,
     connectTimeoutMs: undefined,
   };
@@ -125,6 +130,8 @@ function parseArgv(argv) {
     }
     else if (arg === "--no-thinking") options.thinking = false;
     else if (arg === "--thinking") options.thinking = true;
+    else if (arg === "--no-markdown") options.markdown = false;
+    else if (arg === "--markdown") options.markdown = true;
     else if (arg === "--config" || arg === "-c") {
       const value = argv[++i];
       if (value === undefined) throw new ConfigError(`Option ${arg} requires a file path.`);
@@ -145,6 +152,7 @@ function parseArgv(argv) {
   if (options.once && options.chat) {
     throw new ConfigError("Options --once and --chat cannot be combined.");
   }
+  if (options.configFile === null) options.configFile = defaultConfigFile();
   if (positionals[0] === "copilot") {
     const sub = positionals[1];
     if (!COPILOT_SUBCOMMANDS.includes(sub)) {
@@ -163,6 +171,16 @@ function parseArgv(argv) {
 }
 
 const COPILOT_SUBCOMMANDS = ["login", "status", "logout", "models"];
+
+/**
+ * Default config file: `config.local.json` when it exists (git-ignored, so
+ * personal settings — server URL, API key, workspace — survive pulls and
+ * never end up in a commit), otherwise the tracked `config.json`.
+ */
+export function defaultConfigFile(cwd = process.cwd(), env = process.env) {
+  if (env.TERMINAL_CODE_AGENT_CONFIG) return env.TERMINAL_CODE_AGENT_CONFIG;
+  return existsSync(path.join(cwd, "config.local.json")) ? "config.local.json" : "config.json";
+}
 
 async function readAllStdin() {
   const chunks = [];
@@ -259,13 +277,59 @@ export function createPalette(enabled, depth = 256) {
     rail: wrap(`\x1b[${codes.rail}m`),
     bold: wrap("\x1b[1m", "\x1b[22m"),
     prompt: wrap(`\x1b[${codes.prompt}m`, "\x1b[0m"),
+    /** Raw open/close pairs for the Markdown renderer (empty when colors are off). */
+    md: Object.freeze(
+      enabled
+        ? {
+            bold: { open: "\x1b[1m", close: "\x1b[22m" },
+            code: { open: `\x1b[${codes.tool}m`, close: "\x1b[39m" },
+            rail: { open: `\x1b[${codes.rail}m`, close: "\x1b[39m" },
+            heading: { open: "\x1b[1m", close: "\x1b[22m" },
+            thinkingBase: `\x1b[${codes.thinking}m`,
+          }
+        : { bold: null, code: null, rail: null, heading: null, thinkingBase: "" },
+    ),
   });
 }
 
-function createOutput({ color = "auto" } = {}) {
+/**
+ * Whether to render Markdown on `stream`: when asked explicitly (`--markdown`
+ * / `--no-markdown`), otherwise per config, and only on a terminal (or when
+ * colors are forced on), so piped output stays exactly what the model wrote.
+ */
+export function shouldRenderMarkdown(stream, { mode, configEnabled = true, colorEnabled = false } = {}) {
+  if (mode === true || mode === false) return mode;
+  if (!configEnabled) return false;
+  return Boolean(stream?.isTTY) || colorEnabled;
+}
+
+function createOutput({ color = "auto", markdown = undefined, markdownDefault = true } = {}) {
   let atLineStart = true;
   const c = createPalette(shouldUseColor(process.stderr, { mode: color }), colorDepth(process.stderr, { mode: color }));
   const dim = c.rail;
+  // Answers (stdout) and thinking (stderr) are rendered through a streaming
+  // Markdown formatter when the output is a terminal; piped output is raw.
+  const mdStdout = shouldRenderMarkdown(process.stdout, {
+    mode: markdown,
+    configEnabled: markdownDefault,
+    colorEnabled: shouldUseColor(process.stdout, { mode: color }),
+  });
+  const mdStderr = shouldRenderMarkdown(process.stderr, { mode: markdown, configEnabled: markdownDefault, colorEnabled: c.enabled });
+  const stdoutPalette = createPalette(shouldUseColor(process.stdout, { mode: color }), colorDepth(process.stdout, { mode: color }));
+  // Code-fence rules: as wide as the answer separator on stdout, narrower in
+  // thinking/subagent blocks, which already carry prefixes.
+  const mdWidth = (stream = process.stdout, max = 60) => {
+    const columns = stream.isTTY ? stream.columns || 60 : 40;
+    return Math.max(8, Math.min(columns - 8, max));
+  };
+  const markdownStyles = (palette) => ({
+    bold: palette.md.bold ?? undefined,
+    code: palette.md.code ?? undefined,
+    rail: palette.md.rail ?? undefined,
+    heading: palette.md.heading ?? undefined,
+  });
+  let answerMd = null; // streaming Markdown renderer for the current answer
+  let thinkMd = null; // streaming Markdown renderer for the current thinking block
   // Thinking blocks go to stderr (like all progress output) so stdout stays
   // the answer only; each reasoning line is prefixed with a rail.
   let think = null; // { startedAt, lineStart }
@@ -314,6 +378,52 @@ function createOutput({ color = "auto" } = {}) {
     },
     endLine() {
       ensureStdoutLineStart();
+    },
+    /** Whether the answer is rendered as Markdown (terminal) or passed through raw. */
+    markdownEnabled: { stdout: mdStdout, stderr: mdStderr },
+    /**
+     * Streamed answer text from the model: Markdown is rendered on the fly
+     * (bold, inline code, fences, headings, bullets) when enabled; call
+     * answerEnd() once the message is complete to flush held-back markers.
+     */
+    answerText(text) {
+      if (typeof text !== "string" || text.length === 0) return;
+      if (!mdStdout) {
+        this.writeText(text);
+        return;
+      }
+      if (!answerMd) {
+        answerMd = createMarkdownStream({
+          write: (chunk) => this.writeText(chunk),
+          styles: markdownStyles(stdoutPalette),
+          ruleWidth: mdWidth(),
+        });
+      }
+      answerMd.push(text);
+    },
+    answerEnd() {
+      if (!answerMd) return;
+      answerMd.end();
+      answerMd = null;
+    },
+    /** Render a complete Markdown text for the terminal (no-op when disabled). */
+    renderMarkdown(text, { thinking = false } = {}) {
+      if (!mdStderr) return text;
+      return renderMarkdown(text, {
+        styles: markdownStyles(c),
+        base: thinking ? c.md.thinkingBase : "",
+        ruleWidth: mdWidth(process.stderr, 40),
+      });
+    },
+    /** A streaming Markdown renderer writing to `write` (stderr styling); null when disabled. */
+    markdownStream(write, { thinking = false } = {}) {
+      if (!mdStderr) return null;
+      return createMarkdownStream({
+        write,
+        styles: markdownStyles(c),
+        base: thinking ? c.md.thinkingBase : "",
+        ruleWidth: mdWidth(process.stderr, 40),
+      });
     },
     statusLine(text) {
       clearWaitingLine();
@@ -387,6 +497,21 @@ function createOutput({ color = "auto" } = {}) {
     thinkText(text) {
       if (typeof text !== "string" || text.length === 0) return;
       if (!think) this.thinkStart();
+      if (!mdStderr) {
+        this.thinkRaw(text);
+        return;
+      }
+      if (!thinkMd) thinkMd = this.markdownStream((chunk) => this.thinkRaw(chunk), { thinking: true });
+      thinkMd.push(text);
+    },
+    thinkRaw(text) {
+      if (typeof text !== "string" || text.length === 0) return;
+      if (!think) this.thinkStart();
+      // Each line is colored as a unit: the color opens with the rail prefix
+      // and closes at the newline, so a partially streamed line never leaks
+      // color into what follows and styled spans inside stay intact.
+      const open = c.md.thinkingBase;
+      const close = c.enabled ? "\x1b[39m" : "";
       const parts = text.split("\n");
       let out = "";
       for (let i = 0; i < parts.length; i++) {
@@ -394,27 +519,28 @@ function createOutput({ color = "auto" } = {}) {
         const last = i === parts.length - 1;
         if (segment.length > 0) {
           if (think.lineStart) {
-            out += THINK_PREFIX;
+            out += `${open}${THINK_PREFIX}`;
             think.lineStart = false;
           }
           out += segment;
         }
         if (!last) {
-          if (think.lineStart) out += THINK_PREFIX.trimEnd();
-          out += "\n";
+          out += think.lineStart ? `${open}${THINK_PREFIX.trimEnd()}${close}\n` : `${close}\n`;
           think.lineStart = true;
         }
       }
       if (out.length > 0) {
         clearWaitingLine();
-        // Color each line separately so the rail stays colored after a reset
-        // and a partially streamed line does not leak color into the answer.
-        process.stderr.write(out.split("\n").map((line) => c.thinking(line)).join("\n"));
+        process.stderr.write(out);
       }
     },
     thinkEnd({ duration = true } = {}) {
       if (!think) return;
-      let out = think.lineStart ? "" : "\n";
+      if (thinkMd) {
+        thinkMd.end();
+        thinkMd = null;
+      }
+      let out = think.lineStart ? "" : `${c.enabled ? "\x1b[39m" : ""}\n`;
       out += c.thinking(duration ? `└ thought for ${formatDuration(Date.now() - think.startedAt)}` : "└");
       process.stderr.write(`${out}\n`);
       think = null;
@@ -501,6 +627,18 @@ function handleEvent(event, { verbose, output, session }) {
   ) {
     output.waitingStop();
   }
+  if (!topLevel && (event.type === "llm_delta" || event.type === "llm_thinking_delta")) {
+    // Subagent streaming: shown live, one complete line at a time, so the
+    // output of concurrently running subagents never interleaves mid-line.
+    if (event.type === "llm_thinking_delta" && !session.thinking) return;
+    if (event.type === "llm_delta") {
+      // Answer text starting means the reasoning is over: close its block first.
+      const thinking = session.subStreams.get(subagentStreamKey(event, "thinking"));
+      if (thinking && !thinking.done) thinking.finish();
+    }
+    subagentStream(event, { verbose, output, session }).push(event.text);
+    return;
+  }
   if (event.type === "llm_delta") {
     // Only the top-level agent's streamed text is written to stdout; subagent
     // text is internal and surfaces through the delegated report.
@@ -518,7 +656,7 @@ function handleEvent(event, { verbose, output, session }) {
       }
       session.streamed = true;
       session.deltaStep = event.step;
-      output.writeText(text);
+      output.answerText(text);
     }
     return;
   }
@@ -534,26 +672,41 @@ function handleEvent(event, { verbose, output, session }) {
     }
     return;
   }
-  if (event.type === "llm_response" && topLevel && output.thinkingActive()) {
-    // The step ended with tool calls (or nothing) after thinking: close the block.
-    output.thinkEnd();
-    session.trimAnswerStart = true;
+  if (event.type === "llm_response" && topLevel) {
+    // The step is over: flush the answer's Markdown renderer, and close the
+    // thinking block if the step ended with tool calls (or nothing).
+    output.answerEnd();
+    if (output.thinkingActive()) {
+      output.thinkEnd();
+      session.trimAnswerStart = true;
+    }
   }
   if (!topLevel && (event.type === "llm_thinking" || event.type === "assistant" || event.type === "final")) {
     // Subagents run concurrently, so their reasoning and answers are shown
     // as complete per-step blocks (not streamed), each line tagged with the
     // subagent id, like their tool lines.
     // Same prefix as the subagent's tool lines: indent + rail + id.
-    const depth = event.agentDepth ?? 1;
-    const prefix = output.c.rail(`${"  ".repeat(Math.max(0, depth - 1))}    │ ${event.subagentId ? `${event.subagentId} ` : ""}`);
+    const prefix = subagentPrefix(event, output);
     const cap = verbose ? Infinity : SUBAGENT_BLOCK_LINES;
-    if (event.type === "llm_thinking") {
+    const kind = event.type === "llm_thinking" ? "thinking" : "answer";
+    const live = session.subStreams.get(subagentStreamKey(event, kind));
+    if (live) {
+      // Already shown line by line while it streamed: just close the block.
+      if (!live.done) live.finish();
+      session.subStreams.delete(subagentStreamKey(event, kind));
+    } else if (event.type === "llm_thinking") {
       if (session.thinking) printSubagentBlock(output, prefix, event.content, { kind: "thinking", cap });
     } else {
       const text = (event.content ?? "").trim();
       if (text.length > 0) printSubagentBlock(output, prefix, text, { kind: "answer", cap });
     }
     if (!verbose) return;
+  }
+  if (!topLevel && event.type === "llm_response") {
+    // A streamed subagent step is over: close any block still open for it
+    // (e.g. thinking that ended without a complete reasoning event).
+    const live = session.subStreams.get(subagentStreamKey(event, "thinking"));
+    if (live && !live.done) live.finish();
   }
   if (event.type === "llm_thinking" && topLevel) {
     // Complete reasoning for a step. Already shown when it was streamed.
@@ -569,7 +722,10 @@ function handleEvent(event, { verbose, output, session }) {
     // When streaming, it was already written delta by delta.
     if (session.deltaStep !== event.step) {
       const text = event.content.trim();
-      if (text.length > 0) output.writeText(`${text}\n`);
+      if (text.length > 0) {
+        output.answerText(`${text}\n`);
+        output.answerEnd();
+      }
     }
     if (!verbose) return;
   }
@@ -631,6 +787,98 @@ function clip(text, max = 80) {
 // Lines of a subagent's thinking/answer block shown in normal mode (the rest
 // is summarized); --verbose shows every line.
 const SUBAGENT_BLOCK_LINES = 20;
+// A streamed subagent line longer than this is flushed early (at a word
+// boundary) so a long paragraph still appears progressively.
+const SUBAGENT_LINE_FLUSH_CHARS = 100;
+
+function subagentPrefix(event, output) {
+  const depth = event.agentDepth ?? 1;
+  return output.c.rail(`${"  ".repeat(Math.max(0, depth - 1))}    │ ${event.subagentId ? `${event.subagentId} ` : ""}`);
+}
+
+function subagentStreamKey(event, kind) {
+  return `${event.subagentId ?? "?"}:${event.step ?? 0}:${kind}`;
+}
+
+/**
+ * Live, line-buffered rendering of one subagent's streamed thinking or
+ * answer text for one step. Lines are printed as soon as they are complete
+ * (or grow past SUBAGENT_LINE_FLUSH_CHARS), with the same prefixes as the
+ * non-streamed blocks, so concurrent subagents stay readable. `finish()`
+ * flushes the partial line and prints the closing `└` / the hidden-lines note.
+ */
+function subagentStream(event, { verbose, output, session }) {
+  const kind = event.type === "llm_thinking_delta" ? "thinking" : "answer";
+  const key = subagentStreamKey(event, kind);
+  let state = session.subStreams.get(key);
+  if (state) return state;
+  const c = output.c;
+  const prefix = subagentPrefix(event, output);
+  const cap = verbose ? Infinity : SUBAGENT_BLOCK_LINES;
+  let buffer = "";
+  let started = false;
+  let shown = 0;
+  let hidden = 0;
+  let md = null; // streaming Markdown renderer feeding the line buffer
+  const start = () => {
+    if (started) return;
+    started = true;
+    if (kind === "thinking") output.statusLine(`${prefix}${c.thinking("┌ thinking")}`);
+  };
+  const emitLine = (line) => {
+    start();
+    if (shown >= cap) {
+      hidden += 1;
+      return;
+    }
+    shown += 1;
+    if (kind === "thinking") output.statusLine(`${prefix}${c.thinking(`│ ${line}`)}`);
+    else output.statusLine(`${prefix}${shown === 1 ? c.bold("▸ ") : "  "}${line}`);
+  };
+  const pushRaw = (text) => {
+    buffer += text.replace(/\r\n?/g, "\n");
+    // Leading blank lines (common before an answer) are not worth a line.
+    if (!started) buffer = buffer.replace(/^\n+/, "");
+    let nl;
+    while ((nl = buffer.indexOf("\n")) !== -1) {
+      emitLine(buffer.slice(0, nl));
+      buffer = buffer.slice(nl + 1);
+    }
+    if (buffer.length > SUBAGENT_LINE_FLUSH_CHARS) {
+      const cut = buffer.lastIndexOf(" ", SUBAGENT_LINE_FLUSH_CHARS);
+      if (cut > 0) {
+        emitLine(buffer.slice(0, cut));
+        buffer = buffer.slice(cut + 1);
+      }
+    }
+  };
+  state = {
+    push(text) {
+      if (typeof text !== "string" || text.length === 0) return;
+      if (md === null) md = output.markdownStream(pushRaw, { thinking: kind === "thinking" }) ?? false;
+      if (md) md.push(text);
+      else pushRaw(text);
+    },
+    done: false,
+    finish() {
+      if (state.done) return;
+      state.done = true;
+      if (md) md.end();
+      if (buffer.trim().length > 0) emitLine(buffer.trimEnd());
+      buffer = "";
+      if (!started) return;
+      const more = `… (${hidden} more line${hidden === 1 ? "" : "s"}; --verbose shows all)`;
+      if (kind === "thinking") {
+        if (hidden > 0) output.statusLine(`${prefix}${c.thinking(`│ ${more}`)}`);
+        output.statusLine(`${prefix}${c.thinking("└")}`);
+      } else if (hidden > 0) {
+        output.statusLine(`${prefix}  ${c.rail(more)}`);
+      }
+    },
+  };
+  session.subStreams.set(key, state);
+  return state;
+}
 
 /**
  * Print a subagent's thinking or answer as rail-prefixed lines on stderr:
@@ -641,7 +889,8 @@ const SUBAGENT_BLOCK_LINES = 20;
  */
 function printSubagentBlock(output, prefix, text, { kind, cap }) {
   const c = output.c;
-  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const rendered = output.renderMarkdown(String(text ?? "").replace(/\r\n?/g, "\n"), { thinking: kind === "thinking" });
+  const lines = rendered.split("\n");
   while (lines.length > 0 && lines.at(-1).trim() === "") lines.pop();
   const shown = lines.slice(0, cap);
   const hidden = lines.length - shown.length;
@@ -817,6 +1066,7 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
   session.deltaStep = null;
   session.thinkingShownStep = null;
   session.trimAnswerStart = false;
+  session.subStreams.clear();
   const controller = new AbortController();
   session.activeAbort = controller;
   output.turnStart();
@@ -826,14 +1076,17 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
     // `text === null` resumes the previous interrupted/failed run (/continue).
     const answer = text === null ? await agent.continueRun(runOptions) : await agent.run(text, runOptions);
     output.thinkEnd();
+    output.answerEnd();
     if (session.streamed) {
       output.endLine();
     } else {
-      output.writeText(`${answer}\n`);
+      output.answerText(`${answer}\n`);
+      output.answerEnd();
     }
     return { ok: true, aborted: false };
   } catch (error) {
     output.thinkEnd();
+    output.answerEnd();
     output.endLine();
     const resumeHint = agent.canContinue && session.chat ? " Type /continue to resume, or /new to start over." : "";
     if (controller.signal.aborted) {
@@ -971,8 +1224,8 @@ function createLineQueue(rl) {
 async function runChat({ agent, options, session, output, initialTask }) {
   const interactive = Boolean(process.stdin.isTTY);
   const promptPalette = createPalette(
-    shouldUseColor(process.stdout, { mode: options.color }),
-    colorDepth(process.stdout, { mode: options.color }),
+    shouldUseColor(process.stdout, { mode: session.color }),
+    colorDepth(process.stdout, { mode: session.color }),
   );
   const prompt = interactive ? promptPalette.prompt("> ") : "";
   const rl = interactive
@@ -1053,7 +1306,7 @@ async function main() {
   }
 
   if (options.command?.name === "copilot") {
-    const output = createOutput({ color: options.color });
+    const output = createOutput({ color: options.color ?? "auto", markdown: false });
     try {
       process.exitCode = await runCopilotCommand(options.command.action, options, output);
     } catch (error) {
@@ -1106,18 +1359,21 @@ async function main() {
     };
   }
 
-  const output = createOutput({ color: options.color });
+  const color = options.color ?? config.color ?? "auto";
+  const output = createOutput({ color, markdown: options.markdown, markdownDefault: config.markdown !== false });
   const session = {
     stream: true,
     streamed: false,
     activeAbort: null,
     chat: chatMode,
+    color,
     thinking: options.thinking,
     timeoutMs: config.llm.timeoutMs,
     llmLabel: config.llm.model ? `${config.llm.model}` : "LLM",
     deltaStep: null,
     thinkingShownStep: null,
     trimAnswerStart: false,
+    subStreams: new Map(),
   };
   const agent = createAgent({
     config,
