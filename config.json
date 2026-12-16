@@ -30,6 +30,7 @@
     "maxDepth": 2,
     "maxSteps": 12,
     "maxConcurrency": 4,
-    "maxReportChars": 4000
+    "maxReportChars": 4000,
+    "showLines": 20
   }
 }

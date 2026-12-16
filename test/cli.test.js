@@ -716,7 +716,7 @@ test("CLI shows subagent thinking and answer blocks tagged with the subagent id,
   assert.match(err, /    │ sub-1 ┌ thinking\n    │ sub-1 │ Subtask: inspect db\.py\.\n    │ sub-1 │ Use read_file\.\n    │ sub-1 └\n    │ sub-1 ▸ I will check the file\.\n    │ sub-1 · read_file: db\.py\n/);
   // Long final reports are capped in normal mode.
   assert.match(err, /    │ sub-1 ▸ report line 1\n    │ sub-1   report line 2\n/);
-  assert.match(err, /    │ sub-1   report line 20\n    │ sub-1   … \(5 more lines; --verbose shows all\)\n✓ sub-1 finished/);
+  assert.match(err, /    │ sub-1   report line 20\n    │ sub-1   … \(5 more lines; --sub-lines all or "subagent\.showLines": "all" shows all\)\n✓ sub-1 finished/);
   // Reader subagent: its thinking and its report are visible too.
   assert.match(err, /    │ sub-2 ┌ thinking\n    │ sub-2 │ Scan for connect\.\n    │ sub-2 └\n    │ sub-2 ▸ connect\(url\) at line 1 returns Driver\(url\)\.\n✓ sub-2 finished/);
 
@@ -728,6 +728,27 @@ test("CLI shows subagent thinking and answer blocks tagged with the subagent id,
   const quiet = await runCli(["--once", "--no-thinking", "go"], { cwd: dir });
   assert.ok(!quiet.stderr.includes("thinking"));
   assert.match(quiet.stderr, /    │ sub-1 ▸ I will check the file\./);
+
+  // subagent.showLines in the config lifts the cap without --verbose (no [llm]/[tool] event lines appear).
+  const base = JSON.parse(await fs.readFile(path.join(dir, "config.json"), "utf8"));
+  await fs.writeFile(path.join(dir, "all.json"), JSON.stringify({ ...base, subagent: { ...base.subagent, showLines: "all" } }), "utf8");
+  const all = await runCli(["--once", "-c", "all.json", "go"], { cwd: dir });
+  assert.equal(all.code, 0, all.stderr);
+  assert.match(all.stderr, /    │ sub-1   report line 25\n✓ sub-1 finished/);
+  assert.ok(!all.stderr.includes("more line"));
+  assert.ok(!all.stderr.includes("[llm]"));
+  // A number shows exactly that many lines; --sub-lines overrides the config.
+  await fs.writeFile(path.join(dir, "five.json"), JSON.stringify({ ...base, subagent: { ...base.subagent, showLines: 5 } }), "utf8");
+  const five = await runCli(["--once", "-c", "five.json", "go"], { cwd: dir });
+  assert.match(five.stderr, /    │ sub-1   report line 5\n    │ sub-1   … \(20 more lines; --sub-lines all or "subagent\.showLines": "all" shows all\)\n/);
+  const override = await runCli(["--once", "-c", "five.json", "--sub-lines", "all", "go"], { cwd: dir });
+  assert.match(override.stderr, /    │ sub-1   report line 25\n✓ sub-1 finished/);
+  const eq = await runCli(["--once", "--sub-lines=24", "go"], { cwd: dir });
+  assert.match(eq.stderr, /    │ sub-1   report line 24\n    │ sub-1   … \(1 more line; /);
+  const bad = await runCli(["--once", "--sub-lines", "lots", "go"], { cwd: dir });
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.stderr, /Option --sub-lines accepts a positive integer or "all" \(received "lots"\)/);
+  assert.match((await runCli(["--help"], { cwd: dir })).stdout, /--sub-lines <n\|all>/);
 });
 
 test("CLI colors thinking, tool calls, errors and subagent lines distinctly, and keeps plain glyphs without color", async (t) => {
@@ -993,7 +1014,7 @@ test("CLI streams subagent thinking and answers live, line by line, for task and
   // flushed early at a word boundary, the 20-line cap, then the answer line
   // and its tool call — and no duplicate block afterwards.
   assert.match(err, /    │ sub-1 ┌ thinking\n    │ sub-1 │ Sub: first thought\.\n    │ sub-1 │ Sub: word1 word2 .* word\d+\n    │ sub-1 │ word\d+ .* tail\.\n    │ sub-1 │ line 1\n/);
-  assert.match(err, /    │ sub-1 │ line 17\n    │ sub-1 │ … \(8 more lines; --verbose shows all\)\n    │ sub-1 └\n    │ sub-1 ▸ Checking\.\n    │ sub-1 · execute_command: echo hi\n/);
+  assert.match(err, /    │ sub-1 │ line 17\n    │ sub-1 │ … \(8 more lines; --sub-lines all or "subagent\.showLines": "all" shows all\)\n    │ sub-1 └\n    │ sub-1 ▸ Checking\.\n    │ sub-1 · execute_command: echo hi\n/);
   assert.equal(err.match(/│ sub-1 ┌ thinking/g).length, 2, "one thinking block per step, never re-printed from the complete event");
   assert.equal(err.match(/Sub: first thought\./g).length, 1);
   // Reader subagent (sub-2) streams as well.

@@ -25,6 +25,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     maxReportChars: 4_000,
     delegateReads: true,
     readPrompt: null, // null = built-in DEFAULT_READ_PROMPT
+    showLines: 20, // CLI: lines of each subagent thinking/answer block shown; "all" = no cap
   }),
   llm: Object.freeze({ timeoutMs: 120_000, connectTimeoutMs: 10_000, maxRetries: 0, stream: true }),
 });
@@ -80,6 +81,7 @@ const SUBAGENT_KEYS = new Set([
   "maxReportChars",
   "delegateReads",
   "readPrompt",
+  "showLines",
 ]);
 
 function isPlainObject(value) {
@@ -120,6 +122,21 @@ function optionalInteger(value, label, fallback, { min = 0, max = Number.MAX_SAF
     );
   }
   return value;
+}
+
+/**
+ * `subagent.showLines`: a positive integer (lines of a subagent block shown
+ * in the chat view before the rest is summarized) or "all" (show every line).
+ * Shared by the config loader and the `--sub-lines` CLI option.
+ */
+export function parseShowLines(value, label, fallback) {
+  if (value === undefined) return fallback;
+  if (value === "all" || value === Infinity) return "all";
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) value = Number(value.trim());
+  if (Number.isInteger(value) && value >= 1 && value <= 100_000) return value;
+  throw new ConfigError(
+    `Invalid configuration: ${label} must be a positive integer (1-100000) or "all". Received ${JSON.stringify(value)}.`,
+  );
 }
 
 /**
@@ -515,6 +532,7 @@ export async function resolveConfig(raw, options = {}) {
     }
     readPrompt = subagentRaw.readPrompt;
   }
+  const showLines = parseShowLines(subagentRaw.showLines, "subagent.showLines", DEFAULT_CONFIG.subagent.showLines);
   const subagentContextLimit =
     subagentRaw.contextLimit === undefined
       ? contextLimit
@@ -541,6 +559,7 @@ export async function resolveConfig(raw, options = {}) {
     ),
     delegateReads,
     readPrompt,
+    showLines,
   };
 
   const instructionFiles = await loadInstructionFiles(raw.instructions, baseDir);
