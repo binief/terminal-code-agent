@@ -29,6 +29,7 @@ const CHAT_HELP = `Commands:
   /tools           List the tools offered to the model (shows whether subagents are enabled)
   /approve [tool]  Show which tools need your approval, or stop asking for one tool this session
   /map             Show the project map pinned for the model (workspace snapshot, rebuilt every prompt)
+  /permissions     Show the permissions rules (deny / ask / allow) from the config
   /stream [on|off] Show or set streaming mode
   /thinking [on|off] Show or hide the model's thinking (reasoning) blocks
   /exit            Leave the chat (also /quit; Ctrl-D also exits)
@@ -659,8 +660,10 @@ function formatEvent(event) {
       return event.action === "disabled"
         ? `[cache] disabled: ${event.reason}`
         : `[cache]${tag} ${event.action} ${event.path} (${clip(event.purpose, 60)})${event.action === "hit" && event.revalidated ? " — content unchanged, mtime refreshed" : ""}`;
+    case "permission_denied":
+      return `[permissions]${tag} denied ${event.name} ${event.summary ?? ""} — rule ${event.rule}`;
     case "approval_request":
-      return `[approval]${tag} ${event.name} ${event.summary ? `${event.summary} ` : ""}— waiting for the user`;
+      return `[approval]${tag} ${event.name} ${event.summary ? `${event.summary} ` : ""}${event.rule ? `(rule ${event.rule}) ` : ""}— waiting for the user`;
     case "approval_result":
       return `[approval]${tag} ${event.name} ${event.approved ? "approved" : `declined${event.reason ? ` (${event.reason})` : ""}`}`;
     case "loop_guard":
@@ -1252,6 +1255,9 @@ async function handleCommand(input, { agent, session, output }) {
     case "tools":
       output.statusLine(describeTools(agent));
       return "continue";
+    case "permissions":
+      output.statusLine(describePermissions(agent));
+      return "continue";
     case "map":
       if (!agent.projectMap) await agent.refreshProjectMap();
       if (agent.projectMap) {
@@ -1384,19 +1390,23 @@ function createApprover({ output, session, readLine, yes = false }) {
   const c = output.c;
   const always = session.approvedTools ?? (session.approvedTools = new Set());
   let chain = Promise.resolve();
-  const ask = async ({ name, summary, subagentId, signal }) => {
+  const ask = async ({ name, summary, subagentId, signal, rule }) => {
     const tag = subagentId ? `[${subagentId}] ` : "";
-    const what = `${name}${summary ? `: ${summary}` : ""}`;
-    if (yes || always.has(name)) {
+    const what = `${name}${summary ? `: ${summary}` : ""}${rule ? ` (permissions rule ${rule})` : ""}`;
+    // "always" is scoped to the matched permissions rule when there is one,
+    // otherwise to the tool.
+    const scope = rule ?? name;
+    if (yes || always.has(scope)) {
       output.infoLine(`  ✓ ${tag}${what} — approved (${yes ? "--yes" : `always allowed for this session`})`);
       return true;
     }
     if (!readLine) {
-      output.errorLine(`  ✗ ${tag}${what} — needs approval, but there is no terminal to ask on; declined (run interactively, pass --yes, or set approval.${name} to "never")`);
+      const how = rule ? `move the rule to permissions.allow` : `set approval.${name} to "never"`;
+      output.errorLine(`  ✗ ${tag}${what} — needs approval, but there is no terminal to ask on; declined (run interactively, pass --yes, or ${how})`);
       throw new Error("no terminal to ask on");
     }
     while (true) {
-      output.question(`${c.prompt("?")} ${tag}${c.bold(what)} — approve? ${c.rail("[y]es / [n]o / [a]lways for " + name)} `);
+      output.question(`${c.prompt("?")} ${tag}${c.bold(what)} — approve? ${c.rail("[y]es / [n]o / [a]lways for " + scope)} `);
       const line = await readLine(signal);
       if (line === null) {
         process.stderr.write("\n");
@@ -1409,8 +1419,8 @@ function createApprover({ output, session, readLine, yes = false }) {
       if (answer === "y" || answer === "yes") return true;
       if (answer === "" || answer === "n" || answer === "no") return false;
       if (answer === "a" || answer === "always") {
-        always.add(name);
-        output.infoLine(`  ✓ ${name} is allowed without asking for the rest of this session (/approve to review)`);
+        always.add(scope);
+        output.infoLine(`  ✓ ${scope} is allowed without asking for the rest of this session (/approve to review)`);
         return true;
       }
       output.statusLine(c.rail(`  (ignored "${clip(line.trim(), 40)}" — answer y, n or a)`));
@@ -1435,13 +1445,27 @@ function describeContextSetup(agent) {
 
 function describeApproval(agent, session) {
   const asked = agent.tools.map((tool) => tool.name).filter((name) => agent.requiresApproval(name));
-  if (asked.length === 0) return "No tool needs approval (approval in config is \"never\" for every tool).";
+  if (asked.length === 0 && (agent.permissions?.rules.ask.length ?? 0) === 0) return "No tool needs approval (approval in config is \"never\" for every tool and there are no permissions ask rules).";
   const allowed = asked.filter((name) => session.approvedTools?.has(name));
   const waiting = asked.filter((name) => !session.approvedTools?.has(name));
+  const rules = agent.permissions?.rules.ask ?? [];
+  const allowedRules = rules.filter((rule) => session.approvedTools?.has(rule));
   const parts = [];
   if (waiting.length > 0) parts.push(`asks before: ${waiting.join(", ")}`);
-  if (allowed.length > 0) parts.push(`allowed for this session: ${allowed.join(", ")}`);
+  if (rules.length > allowedRules.length) parts.push(`asks for permissions rules: ${rules.filter((rule) => !allowedRules.includes(rule)).join(", ")}`);
+  if (allowed.length + allowedRules.length > 0) parts.push(`allowed for this session: ${[...allowed, ...allowedRules].join(", ")}`);
   return `Approval — ${parts.join("; ")}. /approve <tool> stops asking for that tool until /exit.`;
+}
+
+function describePermissions(agent) {
+  const p = agent.permissions;
+  if (!p || p.count === 0) return "No permissions rules (permissions in config is empty); only the per-tool approval setting applies.";
+  const lines = [`Permissions — ${p.rules.deny.length} deny, ${p.rules.ask.length} ask, ${p.rules.allow.length} allow (first match in that order wins; unmatched calls follow approval.<tool>):`];
+  for (const tier of ["deny", "ask", "allow"]) {
+    if (p.rules[tier].length > 0) lines.push(`  ${tier}: ${p.rules[tier].join("  ")}`);
+  }
+  if (p.rules.deny.some((rule) => rule.startsWith("Read("))) lines.push("  Paths denied for Read are hidden from the project map, list_files and search.");
+  return lines.join("\n");
 }
 
 /**
@@ -1472,7 +1496,8 @@ async function runChat({ agent, options, session, output, initialTask }) {
       `terminal-code-agent ${VERSION} — chat mode (streaming ${session.stream ? "on" : "off"}). /help for commands, /exit or Ctrl-D to quit.`,
     );
     output.infoLine(describeTools(agent));
-    if (!options.yes && agent.tools.some((tool) => agent.requiresApproval(tool.name))) output.infoLine(describeApproval(agent, session));
+    if (!options.yes && (agent.tools.some((tool) => agent.requiresApproval(tool.name)) || agent.permissions.rules.ask.length > 0)) output.infoLine(describeApproval(agent, session));
+    if (agent.permissions.count > 0) output.infoLine(`Permissions: ${agent.permissions.rules.deny.length} deny, ${agent.permissions.rules.ask.length} ask, ${agent.permissions.rules.allow.length} allow rules (/permissions lists them).`);
     output.infoLine(describeContextSetup(agent));
   }
 

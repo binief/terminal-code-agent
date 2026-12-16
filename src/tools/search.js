@@ -23,10 +23,12 @@ async function walk(root, startDir, files, visited, options) {
     const fullPath = path.join(startDir, entry.name);
     if (entry.isDirectory()) {
       if (SKIP_DIRS.has(entry.name)) continue;
+      if (options.exclude && options.exclude(`${relativeToWorkspace(root, fullPath)}/`)) continue;
       await walk(root, fullPath, files, visited, options);
     } else if (entry.isFile()) {
       visited.count += 1;
       const rel = relativeToWorkspace(root, fullPath);
+      if (options.exclude && options.exclude(rel)) continue;
       if (options.glob && !matchGlob(options.glob, rel, entry.name)) continue;
       files.push(fullPath);
     }
@@ -65,7 +67,7 @@ export function matchGlob(glob, relPath, baseName) {
   return false;
 }
 
-export function createSearchTool({ config }) {
+export function createSearchTool({ config, permissions = null }) {
   return {
     name: "search",
     parallelSafe: true,
@@ -111,6 +113,7 @@ export function createSearchTool({ config }) {
           glob: typeof input.glob === "string" && input.glob.length > 0 ? input.glob : undefined,
           maxFiles: 20_000,
           maxVisited: 100_000,
+          exclude: permissions ? (rel) => permissions.hidden(rel) : null,
         });
       }
 

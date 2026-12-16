@@ -81,7 +81,7 @@ async function countBelow(dir, skip, budget) {
  * name. Returns when `maxEntries` lines have been produced; the caller adds
  * the "more" note.
  */
-export async function renderTree({ root, dir, depth, maxDepth, skip, glob, maxEntries, lines, totals, includeSizes }) {
+export async function renderTree({ root, dir, depth, maxDepth, skip, glob, maxEntries, lines, totals, includeSizes, exclude = null }) {
   let entries;
   try {
     entries = await fs.readdir(dir, { withFileTypes: true });
@@ -96,6 +96,8 @@ export async function renderTree({ root, dir, depth, maxDepth, skip, glob, maxEn
   for (const entry of dirs) {
     if (lines.length >= maxEntries) return;
     const full = path.join(dir, entry.name);
+    // Directories denied by a permissions rule are left out entirely.
+    if (exclude && exclude(`${relativeToWorkspace(root, full)}/`)) continue;
     if (skip.has(entry.name)) {
       if (!glob) {
         totals.dirs += 1;
@@ -114,7 +116,7 @@ export async function renderTree({ root, dir, depth, maxDepth, skip, glob, maxEn
     const mark = lines.length;
     lines.push(`${indent}${entry.name}/`);
     totals.dirs += 1;
-    await renderTree({ root, dir: full, depth: depth + 1, maxDepth, skip, glob, maxEntries, lines, totals, includeSizes });
+    await renderTree({ root, dir: full, depth: depth + 1, maxDepth, skip, glob, maxEntries, lines, totals, includeSizes, exclude });
     // With a glob filter, drop directories that contained no match.
     if (glob && lines.length === mark + 1) {
       lines.splice(mark, 1);
@@ -126,6 +128,7 @@ export async function renderTree({ root, dir, depth, maxDepth, skip, glob, maxEn
     if (lines.length >= maxEntries) return;
     const full = path.join(dir, entry.name);
     const rel = relativeToWorkspace(root, full);
+    if (exclude && exclude(rel)) continue;
     if (glob && !matchGlob(glob, rel, entry.name)) continue;
     totals.files += 1;
     let size = "";
@@ -140,7 +143,7 @@ export async function renderTree({ root, dir, depth, maxDepth, skip, glob, maxEn
   }
 }
 
-export function createListFilesTool({ config }) {
+export function createListFilesTool({ config, permissions = null }) {
   return {
     name: "list_files",
     parallelSafe: true,
@@ -224,6 +227,7 @@ export function createListFilesTool({ config }) {
         lines,
         totals,
         includeSizes: true,
+        exclude: permissions ? (rel) => permissions.hidden(rel) : null,
       });
 
       const header = `${rel === "." ? "workspace root" : `${rel}/`} (depth ${maxDepth}${input.glob ? `, glob ${JSON.stringify(input.glob)}` : ""}): ` +

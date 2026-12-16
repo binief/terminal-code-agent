@@ -3,6 +3,7 @@ export { classifyCommand, applyCommandPolicy, detectShellDelete, DEFAULT_COMMAND
 export { createCallLedger, detectShellFileRead } from "./loop-guard.js";
 export { createReadCoverage, mergeRanges, subtractRanges, formatRanges, fileVersionKey } from "./read-coverage.js";
 export { buildProjectMap, describeManifests } from "./project-map.js";
+export { createPermissions, parseRule, deniedMessage, PERMISSION_ACTIONS, PERMISSION_TIERS, TOOL_ACTIONS } from "./permissions.js";
 export { createReportCache, inspectCacheDir, clearCacheDir, normalizePurpose, hashText, CACHE_FORMAT } from "./report-cache.js";
 export { createMarkdownStream, renderMarkdown } from "./markdown.js";
 export { Agent, createAgent, groupToolCalls, buildSubagentConfig, summarizeDroppedWork } from "./agent.js";

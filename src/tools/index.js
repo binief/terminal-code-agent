@@ -55,7 +55,7 @@ export const TOOL_NAMES = Object.freeze([
  * }} options  `reportCache`: persistent cache of reader reports (see
  *   src/report-cache.js), used by the delegated read_file only.
  */
-export function createTools({ config, depth = 0, runSubagent, runSubagents, readWithSubagent, reportCache = null }) {
+export function createTools({ config, depth = 0, runSubagent, runSubagents, readWithSubagent, reportCache = null, permissions = null }) {
   const subagentsEnabled = config.subagent?.enabled !== false;
   const delegateReads =
     subagentsEnabled &&
@@ -67,8 +67,8 @@ export function createTools({ config, depth = 0, runSubagent, runSubagents, read
     delegateReads ? createDelegatedReadFileTool({ config, readWithSubagent, reportCache }) : createReadFileTool({ config }),
     createCreateOrEditFileTool({ config }),
     createDeletePathTool({ config }),
-    createSearchTool({ config }),
-    createListFilesTool({ config }),
+    createSearchTool({ config, permissions }),
+    createListFilesTool({ config, permissions }),
     createExecuteCommandTool({ config, delegatedReads: delegateReads }),
   ];
   if (subagentsEnabled) {

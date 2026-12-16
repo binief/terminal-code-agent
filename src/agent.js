@@ -6,6 +6,7 @@ import { createTools, runTool, toOpenAiTools } from "./tools/index.js";
 import { createCallLedger } from "./loop-guard.js";
 import { summarizeToolCall } from "./format.js";
 import { createReadCoverage, formatRanges, mergeRanges } from "./read-coverage.js";
+import { createPermissions, deniedMessage } from "./permissions.js";
 import { buildProjectMap } from "./project-map.js";
 import { createReportCache, hashText } from "./report-cache.js";
 import { DEFAULT_READ_PROMPT } from "./tools/read-delegated.js";
@@ -222,7 +223,7 @@ export class Agent {
    */
   constructor(options = {}) {
     let { config } = options ?? {};
-    const { depth = 0, fetchImpl, onEvent, stream, subagentIds, approve, reportCache } = options ?? {};
+    const { depth = 0, fetchImpl, onEvent, stream, subagentIds, approve, reportCache, permissions } = options ?? {};
     if (!config || typeof config !== "object") {
       throw new AgentError("Agent requires a resolved config object. Use loadConfig() first.");
     }
@@ -268,8 +269,13 @@ export class Agent {
               onEvent: (event) => this.emit(event),
             })
           : null;
+    // Path/command permission rules (`permissions` in config): deny is a
+    // hard refusal, ask routes the call to the approval prompt, allow skips
+    // it. Denied paths are hidden from the map, list_files and search.
+    this.permissions = permissions ?? createPermissions({ rules: config.permissions, workspace: config.workspace });
     this.tools = createTools({
       config,
+      permissions: this.permissions,
       depth,
       runSubagent: (task, nextDepth) => this.runSubagent(task, nextDepth),
       runSubagents: (tasks, nextDepth) => this.runSubagents(tasks, nextDepth),
@@ -279,11 +285,14 @@ export class Agent {
     this.openAiTools = toOpenAiTools(this.tools);
     // Tools whose every call the user must approve (`approval.<tool>: "ask"`).
     // They are scheduled one at a time so prompts never interleave with other
-    // tool output.
+    // tool output. Tools that a permissions "ask" rule may route to the prompt
+    // are scheduled the same way.
     this._approvalTools = new Set(
       this.tools.map((tool) => tool.name).filter((name) => config.approval?.[name] === "ask"),
     );
-    this._schedulingTools = this.tools.map((tool) => (this._approvalTools.has(tool.name) ? { ...tool, parallelSafe: false } : tool));
+    this._schedulingTools = this.tools.map((tool) =>
+      this._approvalTools.has(tool.name) || this.permissions.mayAsk(tool.name) ? { ...tool, parallelSafe: false } : tool,
+    );
     // Per-run loop guard (identical repeated calls, files read via the shell).
     this._ledger = null;
     // Read coverage lives for the whole session: lines returned in an
@@ -329,6 +338,7 @@ export class Agent {
         workspace: this.config.workspace,
         maxTokens,
         depth: settings.depth ?? 3,
+        exclude: (rel) => this.permissions.hidden(rel),
         instructions: Array.isArray(this.config.instructions)
           ? this.config.instructions.map((entry) => (typeof entry === "string" ? entry : entry?.resolvedPath ?? entry?.path)).filter((p) => typeof p === "string")
           : [],
@@ -360,9 +370,9 @@ export class Agent {
    * Ask the approval handler about one tool call. Resolves to `null` when the
    * call may run, otherwise to the error text returned to the model.
    */
-  async _requestApproval(call, { step, signal }) {
+  async _requestApproval(call, { step, signal, rule = null }) {
     const summary = summarizeToolCall(call.name, call.arguments);
-    const request = { name: call.name, arguments: call.arguments, summary, agentDepth: this.depth, signal };
+    const request = { name: call.name, arguments: call.arguments, summary, agentDepth: this.depth, signal, ...(rule ? { rule } : {}) };
     this.emit({ type: "approval_request", step, id: call.id, ...request });
     let approved = false;
     let failure = null;
@@ -375,16 +385,17 @@ export class Agent {
         failure = error?.message ?? String(error);
       }
     }
-    this.emit({ type: "approval_result", step, id: call.id, name: call.name, summary, approved, reason: failure ?? undefined });
+    this.emit({ type: "approval_result", step, id: call.id, name: call.name, summary, approved, reason: failure ?? undefined, ...(rule ? { rule } : {}) });
     if (approved) return null;
     const what = summary ? `${call.name} (${summary})` : call.name;
     if (failure) {
       // Nobody could be asked (no handler, or the prompt failed — e.g. no
       // terminal): tell the model how the user can allow it.
+      const how = rule ? `or change the permissions rule ${rule}` : `or set approval.${call.name} to "never"`;
       return (
         `Error: ${what} needs the user's approval before it runs, but nobody could be asked (${failure}). ` +
         `Do not retry it. Tell the user exactly what you wanted to do so they can approve it in an interactive run, ` +
-        `allow it with --yes, or set approval.${call.name} to "never".`
+        `allow it with --yes, ${how}.`
       );
     }
     return `Error: The user declined ${what}. Do not retry the same call. Explain what you intended to do and why, then ask the user how to proceed or continue without it.`;
@@ -808,12 +819,22 @@ export class Agent {
       const runOne = async (call, index) => {
         const coverageKey = `${++this._callSeq}:${call.id}`;
         this._toolCallKeys.push({ id: call.id, key: coverageKey });
-        // Tools under `approval: "ask"` wait for the user's answer first; a
-        // declined call becomes an error result and nothing runs.
-        const refusal = this.requiresApproval(call.name) && !signal?.aborted ? await this._requestApproval(call, { step, signal }) : null;
+        // Permission rules first (deny → ask → allow), then the per-tool
+        // approval setting. Tools under "ask" wait for the user's answer; a
+        // denied or declined call becomes an error result and nothing runs.
+        const verdict = this.permissions.decideCall(call.name, call.arguments);
+        const mustAsk = verdict ? verdict.decision === "ask" : this.requiresApproval(call.name);
+        let refusal = null;
+        if (verdict?.decision === "deny") {
+          const summary = summarizeToolCall(call.name, call.arguments);
+          this.emit({ type: "permission_denied", step, id: call.id, name: call.name, summary, rule: verdict.rule, action: verdict.action, target: verdict.target });
+          refusal = deniedMessage({ name: call.name, summary, rule: verdict.rule });
+        } else if (mustAsk && !signal?.aborted) {
+          refusal = await this._requestApproval(call, { step, signal, rule: verdict?.rule ?? null });
+        }
         const result = refusal
           ? { ok: false, output: refusal, code: "denied" }
-          : signal?.aborted && this.requiresApproval(call.name)
+          : signal?.aborted && mustAsk
             ? { ok: false, output: "Error: Command aborted by the user.", code: "aborted" }
             : await runTool(this.tools, call.name, call.arguments, {
                 signal,
@@ -892,6 +913,7 @@ export class Agent {
       // Approval prompts from nested agents reach the same handler, tagged
       // with the subagent that asked.
       approve: this.approve ? (request) => this.approve({ ...request, subagentId: request.subagentId ?? id }) : undefined,
+      permissions: this.permissions,
       reportCache: this.reportCache,
       onEvent: (event) =>
         this.emit({

@@ -115,7 +115,7 @@ export async function describeManifests(workspace) {
  *   `truncated` is true when the map shows less than the requested depth
  *   (or fewer top-level entries) because of the token budget.
  */
-export async function buildProjectMap({ workspace, maxTokens = 3000, depth = 3, instructions = [], skip = DEFAULT_SKIP_DIRS }) {
+export async function buildProjectMap({ workspace, maxTokens = 3000, depth = 3, instructions = [], skip = DEFAULT_SKIP_DIRS, exclude = null }) {
   const root = path.resolve(workspace);
   // Fail loudly for a missing/unreadable workspace instead of pinning an empty map.
   await fs.readdir(root);
@@ -133,7 +133,7 @@ export async function buildProjectMap({ workspace, maxTokens = 3000, depth = 3, 
   for (let d = Math.max(1, depth); d >= 1; d--) {
     const lines = [];
     const totals = { files: 0, dirs: 0 };
-    await renderTree({ root, dir: root, depth: 0, maxDepth: d, skip: skipSet, glob: undefined, maxEntries: MAX_TREE_ENTRIES, lines, totals, includeSizes: false });
+    await renderTree({ root, dir: root, depth: 0, maxDepth: d, skip: skipSet, glob: undefined, maxEntries: MAX_TREE_ENTRIES, lines, totals, includeSizes: false, exclude });
     const treeHeader = `Tree (depth ${d}; ${totals.files} files, ${totals.dirs} directories; dependency/build directories collapsed):`;
     const text = `${headText}\n${treeHeader}\n${lines.join("\n")}`;
     const tokens = estimateTokens(text);

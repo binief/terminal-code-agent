@@ -6,6 +6,7 @@ import { ConfigError } from "./errors.js";
 import { estimateMessagesTokens } from "./context.js";
 import { COMMAND_POLICY_ACTIONS, COMMAND_POLICY_KINDS, DEFAULT_COMMAND_POLICY } from "./command-policy.js";
 import { TOOL_NAMES } from "./tools/index.js";
+import { PERMISSION_TIERS, parseRule } from "./permissions.js";
 import { userConfigDir } from "./copilot.js";
 
 /**
@@ -29,6 +30,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   markdown: true,
   commandPolicy: DEFAULT_COMMAND_POLICY,
   approval: DEFAULT_APPROVAL,
+  permissions: { allow: [], ask: [], deny: [] },
   // Compact workspace snapshot pinned as a system message at session start
   // (top-level agent only). `maxTokens` is a hard budget; `depth` the
   // starting tree depth, reduced until the map fits.
@@ -71,12 +73,14 @@ const TOP_LEVEL_KEYS = new Set([
   "markdown",
   "commandPolicy",
   "approval",
+  "permissions",
   "projectMap",
   "cache",
   "loopGuard",
   "subagent",
 ]);
 const LOOP_GUARD_KEYS = new Set(["maxUnproductiveCalls"]);
+const PERMISSION_KEYS = new Set(PERMISSION_TIERS);
 const PROJECT_MAP_KEYS = new Set(["enabled", "maxTokens", "depth"]);
 const CACHE_KEYS = new Set(["enabled", "dir", "maxBytes", "maxAgeDays"]);
 
@@ -543,6 +547,29 @@ export async function resolveConfig(raw, options = {}) {
     }
   }
 
+  // Permission rules: `Action(pattern)` strings per tier (see src/permissions.js).
+  const permissions = { allow: [], ask: [], deny: [] };
+  if (raw.permissions !== undefined) {
+    if (!isPlainObject(raw.permissions)) {
+      throw new ConfigError(`Invalid configuration: permissions must be an object with "allow", "ask" and/or "deny" arrays of rules such as "Read(.env)". Received ${JSON.stringify(raw.permissions)}.`);
+    }
+    assertKnownKeys(raw.permissions, PERMISSION_KEYS, "permissions");
+    for (const tier of PERMISSION_TIERS) {
+      const list = raw.permissions[tier];
+      if (list === undefined) continue;
+      if (!Array.isArray(list)) {
+        throw new ConfigError(`Invalid configuration: permissions.${tier} must be an array of rule strings such as "Bash(git push *)". Received ${JSON.stringify(list)}.`);
+      }
+      list.forEach((entry, i) => {
+        const parsed = parseRule(entry);
+        if (!parsed.ok) {
+          throw new ConfigError(`Invalid configuration: permissions.${tier}[${i}]: ${parsed.error}. Rules look like Read(./secrets/**), Edit(src/**), Delete(./tmp/**) or Bash(git push *).`);
+        }
+        permissions[tier].push(parsed.rule.text);
+      });
+    }
+  }
+
   const projectMap = { ...DEFAULT_CONFIG.projectMap };
   if (raw.projectMap !== undefined) {
     if (!isPlainObject(raw.projectMap)) {
@@ -725,6 +752,7 @@ export async function resolveConfig(raw, options = {}) {
     markdown,
     commandPolicy,
     approval: Object.freeze(approval),
+    permissions: Object.freeze({ allow: Object.freeze(permissions.allow), ask: Object.freeze(permissions.ask), deny: Object.freeze(permissions.deny) }),
     projectMap: Object.freeze(projectMap),
     cache: Object.freeze(cache),
     loopGuard,

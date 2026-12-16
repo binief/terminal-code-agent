@@ -1555,3 +1555,164 @@ test("read coverage is session-scoped: refusals carry across runs, reset() clear
   agent.reset();
   assert.equal(await agent.run("four"), "line one\nline two\nline three");
 });
+
+test("permissions: deny refuses without running (and hides paths from map/list/search), ask routes to the approve handler with the rule, allow skips the per-tool approval", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.mkdir(path.join(dir, "src"));
+  await fs.mkdir(path.join(dir, "secrets"));
+  await fs.mkdir(path.join(dir, "deploy/config/prod"), { recursive: true });
+  await fs.writeFile(path.join(dir, ".env"), "SECRET=1\n", "utf8");
+  await fs.writeFile(path.join(dir, "secrets/key.pem"), "KEY\n", "utf8");
+  await fs.writeFile(path.join(dir, "deploy/config/prod/app.yml"), "prod: true\n", "utf8");
+  await fs.writeFile(path.join(dir, "src/index.js"), "export const SECRET = 1;\n", "utf8");
+  await fs.writeFile(path.join(dir, "README.md"), "SECRET docs\n", "utf8");
+  let calls = 0;
+  const server = await startMockLlm(() => {
+    calls += 1;
+    if (calls === 1) {
+      return toolCallsResponse([
+        { id: "r1", name: "read_file", arguments: { path: ".env" } },
+        { id: "r2", name: "read_file", arguments: { path: "secrets/key.pem", offset: 1, limit: 1 } },
+        { id: "r3", name: "read_file", arguments: { path: "README.md" } },
+        { id: "l1", name: "list_files", arguments: { depth: 4 } },
+        { id: "l2", name: "list_files", arguments: { path: "secrets" } },
+        { id: "s1", name: "search", arguments: { pattern: "SECRET" } },
+        { id: "s2", name: "search", arguments: { path: "deploy/config/prod", pattern: "prod" } },
+      ]);
+    }
+    if (calls === 2) {
+      return toolCallsResponse([
+        { id: "w1", name: "create_or_edit_file", arguments: { path: "src/new.js", content: "ok\n" } },
+        { id: "w2", name: "create_or_edit_file", arguments: { path: "deploy/config/prod/app.yml", content: "hacked\n" } },
+        { id: "w3", name: "create_or_edit_file", arguments: { path: "notes.md", content: "asked\n" } },
+        { id: "c1", name: "execute_command", arguments: { command: "echo npm run test" } },
+        { id: "c2", name: "execute_command", arguments: { command: "echo git commit -m x" } },
+        { id: "c3", name: "execute_command", arguments: { command: "cd src && git push origin main" } },
+        { id: "c4", name: "execute_command", arguments: { command: "cat .env" } },
+      ]);
+    }
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(
+    t,
+    server.url,
+    {
+      subagent: { delegateReads: false },
+      approval: { create_or_edit_file: "ask", execute_command: "never" },
+      commandPolicy: { fileReads: "allow" },
+      projectMap: { enabled: true },
+      permissions: {
+        allow: ["Bash(echo npm run test *)", "Edit(src/**)"],
+        ask: ["Bash(echo git commit *)"],
+        deny: ["Read(.env)", "Read(./secrets/**)", "Read(./deploy/config/prod/**)", "Edit(./deploy/config/prod/**)", "Bash(git push *)"],
+      },
+    },
+    dir,
+  );
+  const asked = [];
+  const events = [];
+  const agent = createAgent({
+    config,
+    onEvent: (e) => events.push(e),
+    approve: async (request) => {
+      asked.push(request);
+      return request.name === "execute_command";
+    },
+  });
+  assert.equal(agent.permissions.count, 8);
+  assert.equal(await agent.run("go"), "done");
+
+  // Pinned map: denied paths are absent.
+  const map = server.requests[0].body.messages.find((m) => m.role === "system" && m.content.startsWith("[project map")).content;
+  assert.doesNotMatch(map, /\.env|secrets|prod/);
+  assert.match(map, /deploy\/\n  config\/\n/);
+  assert.match(map, /src\/\n  index\.js\nREADME\.md/);
+
+  const results1 = Object.fromEntries(server.requests[1].body.messages.filter((m) => m.role === "tool").map((m) => [m.tool_call_id, m.content]));
+  assert.equal(
+    results1.r1,
+    "Error: read_file (.env) is denied by the permissions configuration (rule Read(.env)). Do not retry it and do not try to reach the same target another way (another tool, a shell command, a copy): it is off-limits. Continue without it, or tell the user what you needed and why.",
+  );
+  assert.match(results1.r2, /^Error: read_file \(secrets\/key\.pem \(lines 1-1\)\) is denied by the permissions configuration \(rule Read\(\.\/secrets\/\*\*\)\)/);
+  assert.equal(results1.r3, "SECRET docs\n");
+  assert.doesNotMatch(results1.l1, /\.env|secrets|prod/);
+  assert.match(results1.l1, /deploy\/\n  config\/\nsrc\/\n  index\.js/);
+  assert.match(results1.l2, /^Error: list_files \(secrets\) is denied by the permissions configuration \(rule Read\(\.\/secrets\/\*\*\)\)/);
+  assert.match(results1.s1, /README\.md:1/);
+  assert.match(results1.s1, /src\/index\.js:1/);
+  assert.doesNotMatch(results1.s1, /\.env|key\.pem/);
+  assert.match(results1.s2, /^Error: search \(.*deploy\/config\/prod.*\) is denied by the permissions configuration \(rule Read\(\.\/deploy\/config\/prod\/\*\*\)\)/);
+
+  const results2 = Object.fromEntries(server.requests[2].body.messages.filter((m) => m.role === "tool").map((m) => [m.tool_call_id, m.content]));
+  assert.equal(results2.w1, "Created src/new.js (3 bytes).", "Edit(src/**) allow skips approval.create_or_edit_file: ask");
+  assert.match(results2.w2, /^Error: create_or_edit_file \(deploy\/config\/prod\/app\.yml .*\) is denied by the permissions configuration \(rule Edit\(\.\/deploy\/config\/prod\/\*\*\)\)/);
+  assert.match(results2.w3, /^Error: The user declined create_or_edit_file \(notes\.md/, "unmatched edits still follow approval.create_or_edit_file");
+  assert.match(results2.c1, /stdout:\nnpm run test/);
+  assert.match(results2.c2, /stdout:\ngit commit -m x/, "ask rule: approved by the handler");
+  assert.match(results2.c3, /^Error: execute_command \(cd src && git push origin main\) is denied by the permissions configuration \(rule Bash\(git push \*\)\)/);
+  assert.match(results2.c4, /^Error: execute_command \(cat \.env\) is denied by the permissions configuration \(rule Read\(\.env\)\)/);
+  assert.equal(await fs.readFile(path.join(dir, "deploy/config/prod/app.yml"), "utf8"), "prod: true\n");
+  await assert.rejects(() => fs.access(path.join(dir, "notes.md")));
+
+  // Only two prompts: the ask rule (with its rule) and the per-tool approval.
+  assert.deepEqual(asked.map((r) => [r.name, r.summary, r.rule ?? null]), [
+    ["create_or_edit_file", "notes.md (write, 6 chars)", null],
+    ["execute_command", "echo git commit -m x", "Bash(echo git commit *)"],
+  ]);
+  const denied = events.filter((e) => e.type === "permission_denied");
+  assert.deepEqual(
+    denied.map((e) => [e.name, e.rule, e.action, e.target]),
+    [
+      ["read_file", "Read(.env)", "Read", ".env"],
+      ["read_file", "Read(./secrets/**)", "Read", "secrets/key.pem"],
+      ["list_files", "Read(./secrets/**)", "Read", "secrets/"],
+      ["search", "Read(./deploy/config/prod/**)", "Read", "deploy/config/prod/"],
+      ["create_or_edit_file", "Edit(./deploy/config/prod/**)", "Edit", "deploy/config/prod/app.yml"],
+      ["execute_command", "Bash(git push *)", "Bash", "git push origin main"],
+      ["execute_command", "Read(.env)", "Read", ".env"],
+    ],
+  );
+  const askEvents = events.filter((e) => e.type === "approval_request");
+  assert.equal(askEvents.find((e) => e.name === "execute_command").rule, "Bash(echo git commit *)");
+  assert.equal(events.find((e) => e.type === "approval_result" && e.name === "execute_command").rule, "Bash(echo git commit *)");
+  // Tools an ask rule may route to the prompt run serially; read_file stays parallel.
+  const toolCalls = events.filter((e) => e.type === "tool_call");
+  assert.equal(toolCalls.find((e) => e.id === "r3").parallel, true);
+  assert.equal(toolCalls.find((e) => e.id === "c1").parallel, false);
+});
+
+test("permissions: subagents inherit the rules; without an approve handler ask rules decline with the rule named", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, ".env"), "SECRET=1\n", "utf8");
+  await fs.writeFile(path.join(dir, "a.txt"), "a\n", "utf8");
+  const server = await startMockLlm((body) => {
+    const user = body.messages.filter((m) => m.role === "user").at(-1)?.content ?? "";
+    const tools = body.messages.filter((m) => m.role === "tool");
+    if (user.includes("SUBAGENT TASK") || user.includes("read the env")) {
+      if (tools.length === 0) {
+        return toolCallsResponse([
+          { id: "s1", name: "read_file", arguments: { path: ".env" } },
+          { id: "s2", name: "execute_command", arguments: { command: "echo deploy now" } },
+        ]);
+      }
+      return textResponse(`sub: ${tools.map((m) => m.content.slice(0, 90)).join(" | ")}`);
+    }
+    if (tools.length === 0) return toolCallsResponse([{ id: "d1", name: "delegate_to_subagent", arguments: { task: "read the env" } }]);
+    return textResponse(tools[0].content);
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(
+    t,
+    server.url,
+    { permissions: { deny: ["Read(.env)"], ask: ["Bash(echo deploy *)"] } },
+    dir,
+  );
+  const agent = createAgent({ config });
+  const answer = await agent.run("go");
+  assert.match(answer, /sub: Error: read_file \(\.env\) is denied by the permissions configuration/);
+  assert.match(answer, /Error: execute_command \(echo deploy now\) needs the user's approval before/);
+  const subResult = server.requests.find((r) => r.body.messages.some((m) => m.role === "tool" && m.tool_call_id === "s2")).body.messages.find((m) => m.tool_call_id === "s2").content;
+  assert.match(subResult, /nobody could be asked \(this run has no approval handler\)\. Do not retry it\. .* allow it with --yes, or change the permissions rule Bash\(echo deploy \*\)\.$/);
+});

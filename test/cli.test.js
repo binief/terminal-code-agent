@@ -1418,3 +1418,64 @@ test("CLI: project map is shown by /map, the banner reports map and cache, and `
   assert.match(help.stdout, /--no-cache/);
   assert.match(help.stdout, /--no-map/);
 });
+
+test("CLI permissions: /permissions lists the rules, denied calls show the rule, ask rules prompt with the rule and `a` is scoped to it, piped runs decline naming the rule", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.mkdir(path.join(dir, "secrets"));
+  await fs.writeFile(path.join(dir, ".env"), "SECRET=1\n", "utf8");
+  await fs.writeFile(path.join(dir, "secrets/key.pem"), "KEY\n", "utf8");
+  await fs.writeFile(path.join(dir, "README.md"), "docs\n", "utf8");
+  const server = await startMockLlm((body) => {
+    const lastUser = body.messages.findLastIndex((m) => m.role === "user");
+    const user = body.messages[lastUser].content;
+    const tools = body.messages.slice(lastUser).filter((m) => m.role === "tool");
+    if (tools.length === 0) {
+      if (user === "env") return toolCallsResponse([{ id: "r1", name: "read_file", arguments: { path: ".env", offset: 1, limit: 1 } }]);
+      if (user.startsWith("commit")) return toolCallsResponse([{ id: `c-${user}`, name: "execute_command", arguments: { command: `echo git commit -m ${user}` } }]);
+      if (user === "push") return toolCallsResponse([{ id: "p1", name: "execute_command", arguments: { command: "echo git push" } }]);
+    }
+    return textResponse(`answer: ${tools[0]?.content ?? "none"}`);
+  });
+  t.after(() => server.close());
+  const permissions = { allow: ["Edit(src/**)"], ask: ["Bash(echo git commit *)"], deny: ["Read(.env)", "Read(./secrets/**)", "Bash(echo git push *)"] };
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { delegateReads: false }, permissions }), "utf8");
+
+  const input = ["/permissions", "/map", "env", "commit one", "y", "commit two", "a", "commit three", "/approve", "push", "/exit"].join("\n") + "\n";
+  const chat = await runCli(["--chat", "--no-stream", "--no-color"], { cwd: dir, input });
+  assert.equal(chat.code, 0, chat.stderr);
+  assert.match(
+    chat.stderr,
+    /Permissions — 3 deny, 1 ask, 1 allow \(first match in that order wins; unmatched calls follow approval\.<tool>\):\n  deny: Read\(\.env\)  Read\(\.\/secrets\/\*\*\)  Bash\(echo git push \*\)\n  ask: Bash\(echo git commit \*\)\n  allow: Edit\(src\/\*\*\)\n  Paths denied for Read are hidden from the project map, list_files and search\./,
+  );
+  const mapBlock = /\[project map[^]*?Tree \(depth 3; 2 files, 0 directories; dependency\/build directories collapsed\):\nconfig\.json\nREADME\.md\n/.exec(chat.stdout);
+  assert.ok(mapBlock, "/map shows the tree without the denied .env and secrets/");
+  assert.match(chat.stderr, /✗ read_file \(\.env \(lines 1-1\)\) is denied by the permissions configuration \(rule Read\(\.env\)\)\./);
+  assert.match(chat.stdout, /answer: Error: read_file \(\.env \(lines 1-1\)\) is denied by the permissions configuration/);
+  assert.match(chat.stderr, /\? execute_command: echo git commit -m commit one \(permissions rule Bash\(echo git commit \*\)\) — approve\? \[y\]es \/ \[n\]o \/ \[a\]lways for Bash\(echo git commit \*\) /);
+  assert.match(chat.stdout, /answer: exit_code: 0\nstdout:\ngit commit -m commit one/);
+  assert.match(chat.stderr, /✓ Bash\(echo git commit \*\) is allowed without asking for the rest of this session/);
+  assert.match(chat.stderr, /✓ execute_command: echo git commit -m commit three \(permissions rule Bash\(echo git commit \*\)\) — approved \(always allowed for this session\)/);
+  assert.equal((chat.stderr.match(/approve\? \[y\]es/g) ?? []).length, 2, "one and two prompted; three did not");
+  assert.match(chat.stderr, /Approval — asks before: delete_path; allowed for this session: Bash\(echo git commit \*\)\./);
+  assert.match(chat.stderr, /✗ execute_command \(echo git push\) is denied by the permissions configuration \(rule Bash\(echo git push \*\)\)\./);
+  // The verbose line for a denial names the rule too.
+  const verbose = await runCli(["--once", "--no-stream", "--no-color", "-v", "push"], { cwd: dir });
+  assert.match(verbose.stderr, /\[permissions\] denied execute_command echo git push — rule Bash\(echo git push \*\)/);
+
+  // Piped single run: an ask rule cannot prompt, so the call is declined and the rule is named.
+  const piped = await runCli(["--once", "--no-stream", "--no-color", "commit piped"], { cwd: dir });
+  assert.equal(piped.code, 0, piped.stderr);
+  assert.match(piped.stderr, /✗ execute_command: echo git commit -m commit piped \(permissions rule Bash\(echo git commit \*\)\) — needs approval, but there is no terminal to ask on; declined \(run interactively, pass --yes, or move the rule to permissions\.allow\)/);
+  assert.match(piped.stdout, /answer: Error: execute_command \(echo git commit -m commit piped\) needs the user's approval before it runs, but nobody could be asked \(no terminal to ask on\)\. .*or change the permissions rule Bash\(echo git commit \*\)\./);
+  const yes = await runCli(["--once", "--no-stream", "--no-color", "--yes", "commit yes"], { cwd: dir });
+  assert.match(yes.stdout, /answer: exit_code: 0\nstdout:\ngit commit -m commit yes/);
+  // --yes never overrides deny.
+  const denyYes = await runCli(["--once", "--no-stream", "--no-color", "--yes", "env"], { cwd: dir });
+  assert.match(denyYes.stdout, /answer: Error: read_file \(\.env \(lines 1-1\)\) is denied by the permissions configuration/);
+
+  // Invalid rules are a configuration error.
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m" }, permissions: { deny: ["Write(x)"] } }), "utf8");
+  const bad = await runCli(["--once", "x"], { cwd: dir });
+  assert.equal(bad.code, 2);
+  assert.match(bad.stderr, /Configuration error: Invalid configuration: permissions\.deny\[0\]: "Write\(x\)" is not of the form Action\(pattern\)/);
+});
