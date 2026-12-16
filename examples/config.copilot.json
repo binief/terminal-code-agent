@@ -1,0 +1,12 @@
+{
+  "llm": {
+    "provider": "copilot",
+    "model": "gpt-4.1",
+    "timeoutMs": 120000
+  },
+  "contextLimit": 128000,
+  "maxSteps": 24,
+  "subagent": {
+    "enabled": true
+  }
+}

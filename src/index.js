@@ -1,4 +1,4 @@
-export { loadConfig, resolveConfig, combineInstructions, DEFAULT_CONFIG } from "./config.js";
+export { loadConfig, resolveConfig, combineInstructions, DEFAULT_CONFIG, LLM_PROVIDERS } from "./config.js";
 export { Agent, createAgent, groupToolCalls, buildSubagentConfig } from "./agent.js";
 export {
   estimateTokens,
@@ -17,6 +17,20 @@ export {
   createThinkTagSplitter,
   splitThinkTags,
 } from "./llm.js";
+export {
+  createCopilotAuth,
+  createCredentialStore,
+  login as copilotLogin,
+  logout as copilotLogout,
+  requestDeviceCode,
+  pollForAccessToken,
+  exchangeCopilotToken,
+  redactSecrets,
+  userConfigDir,
+  CopilotNotSignedInError,
+  DEFAULT_COPILOT_MODEL,
+  COPILOT_GITHUB_TOKEN_ENV,
+} from "./copilot.js";
 export { createTools, toOpenAiTools, runTool } from "./tools/index.js";
 export { DEFAULT_READ_PROMPT, createDelegatedReadFileTool, chunkLines } from "./tools/read-delegated.js";
 export { ConfigError, LlmError, ToolError, AgentError } from "./errors.js";

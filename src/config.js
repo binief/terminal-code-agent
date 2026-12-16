@@ -38,7 +38,13 @@ const TOP_LEVEL_KEYS = new Set([
   "subagent",
 ]);
 
+/** Supported `llm.provider` values: plain OpenAI-compatible endpoint, or GitHub Copilot. */
+export const LLM_PROVIDERS = Object.freeze(["openai", "copilot"]);
+/** Default model for `llm.provider: "copilot"` (mirrors src/copilot.js). */
+const DEFAULT_COPILOT_MODEL = "gpt-4.1";
+
 const LLM_KEYS = new Set([
+  "provider",
   "url",
   "model",
   "apiKey",
@@ -117,22 +123,41 @@ function normalizeLlm(rawLlm, env, sourceLabel) {
   }
   assertKnownKeys(rawLlm, LLM_KEYS, "llm");
 
-  if (rawLlm.url === undefined) {
+  let provider = "openai";
+  if (rawLlm.provider !== undefined) {
+    if (!LLM_PROVIDERS.includes(rawLlm.provider)) {
+      throw new ConfigError(
+        `Invalid configuration: llm.provider must be one of ${LLM_PROVIDERS.map((p) => JSON.stringify(p)).join(", ")}. Received ${JSON.stringify(rawLlm.provider)}.`,
+      );
+    }
+    provider = rawLlm.provider;
+  }
+
+  if (provider === "copilot") {
+    // Credentials come from `terminal-code-agent copilot login`, never from
+    // the config file; the endpoint comes from the Copilot token exchange.
+    if (rawLlm.apiKey !== undefined || rawLlm.apiKeyEnv !== undefined) {
+      throw new ConfigError(
+        'Invalid configuration: llm.apiKey/llm.apiKeyEnv cannot be used with llm.provider "copilot". ' +
+          "Sign in with `terminal-code-agent copilot login` instead; the token is stored outside the config file.",
+      );
+    }
+  } else if (rawLlm.url === undefined) {
     throw new ConfigError(`Missing required configuration: llm.url is required${sourceLabel}.`);
   }
-  if (typeof rawLlm.url !== "string" || rawLlm.url.trim().length === 0) {
+  if (rawLlm.url !== undefined && (typeof rawLlm.url !== "string" || rawLlm.url.trim().length === 0)) {
     throw new ConfigError(`Invalid configuration: llm.url must be a non-empty string.`);
   }
-  let parsed;
+  let parsed = null;
   try {
-    parsed = new URL(rawLlm.url);
+    if (rawLlm.url !== undefined) parsed = new URL(rawLlm.url);
   } catch {
     throw new ConfigError(
       `Invalid configuration: llm.url ${JSON.stringify(rawLlm.url)} is not a valid URL. ` +
         `Use an absolute http:// or https:// URL, e.g. "https://api.openai.com/v1/chat/completions".`,
     );
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+  if (parsed && parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new ConfigError(
       `Invalid configuration: llm.url must use http:// or https://. Received protocol "${parsed.protocol}".`,
     );
@@ -217,8 +242,9 @@ function normalizeLlm(rawLlm, env, sourceLabel) {
   }
 
   return {
+    provider,
     url: rawLlm.url,
-    model,
+    model: model ?? (provider === "copilot" ? DEFAULT_COPILOT_MODEL : undefined),
     apiKey,
     headers,
     timeoutMs,
