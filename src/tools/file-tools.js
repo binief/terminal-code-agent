@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { ToolError } from "../errors.js";
+import { coveredReadMessage, fileVersionKey, formatRanges } from "../read-coverage.js";
 import { relativeToWorkspace, resolveWorkspacePath } from "./paths.js";
 
 const MAX_READ_BYTES = 2 * 1024 * 1024;
@@ -138,7 +139,8 @@ export function createReadFileTool({ config }) {
       "the exact text of a function before editing it. Read each file or range once and work from what is already in the " +
       "conversation; do not page through a file in slices or re-read ranges you have seen. A read without limit that is " +
       "too large for one call ends with a marker stating which lines were shown and the exact `offset` to pass next; " +
-      "always continue from that offset, never from a guessed one, and never request overlapping ranges.",
+      "always continue from that offset, never from a guessed one, and never request overlapping ranges. A range whose lines " +
+      "were already returned in this conversation is refused (they are still in your context); a partly overlapping range returns only the new lines.",
     parameters: {
       type: "object",
       properties: {
@@ -159,9 +161,14 @@ export function createReadFileTool({ config }) {
       required: ["path"],
       additionalProperties: false,
     },
-    async execute(args) {
+    async execute(args, options = {}) {
       const absolutePath = resolveWorkspacePath(config.workspace, args?.path, "path");
       const { stats, text, allLines, endsWithNewline, totalLines } = await loadTextFile(absolutePath, args.path);
+      // Run-wide coverage (which lines are already in the model's context),
+      // supplied by the agent; absent when the tool is used standalone.
+      const coverage = options?.coverage ?? null;
+      const fileKey = fileVersionKey(absolutePath, stats);
+      const relPath = relativeToWorkspace(config.workspace, absolutePath);
 
       const offsetRaw = args?.offset;
       const limitRaw = args?.limit;
@@ -184,7 +191,21 @@ export function createReadFileTool({ config }) {
 
       const state = stateFor(absolutePath, stats);
       let overlapNote = "";
-      if (hasWindow && state.last) {
+      // Exact range with run-wide coverage: refuse what is fully in context
+      // already, and omit the already-seen part of a partial overlap.
+      let plan = null;
+      if (coverage && limitRaw !== undefined) {
+        const reqFirst = start + 1;
+        const reqLast = Math.min(start + limitRaw, totalLines);
+        plan = coverage.plan(fileKey, reqFirst, reqLast);
+        if (plan.fresh.length === 0) {
+          const refusals = coverage.refused(fileKey);
+          throw new ToolError(coveredReadMessage({ relPath, first: reqFirst, last: reqLast, shown: plan.shown, refusals }), {
+            code: "repeat",
+          });
+        }
+      }
+      if (hasWindow && state.last && !coverage) {
         const reqFirst = start + 1;
         const reqLast = limitRaw !== undefined ? Math.min(start + limitRaw, totalLines) : totalLines;
         const { first, last, next, truncated } = state.last;
@@ -250,11 +271,45 @@ export function createReadFileTool({ config }) {
           : null;
       }
 
+      if (coverage) {
+        if (plan && plan.seen.length > 0) {
+          // Partial overlap: return only the lines not yet in context, with
+          // the omitted parts marked in place.
+          const pieces = [];
+          const all = [...plan.fresh.map((r) => ({ r, fresh: true })), ...plan.seen.map((r) => ({ r, fresh: false }))].sort(
+            (a, b) => a.r[0] - b.r[0],
+          );
+          for (const { r, fresh } of all) {
+            if (fresh) {
+              pieces.push(allLines.slice(r[0] - 1, r[1]).join("\n"));
+              coverage.record({ fileKey, first: r[0], last: r[1], callId: options?.callId });
+            } else {
+              pieces.push(`[lines ${formatRanges([r])} omitted: already returned earlier in this conversation]`);
+            }
+          }
+          return pieces.join("\n") + coverageNote(coverage.ranges(fileKey), all[0].r[0], all.at(-1).r[1]);
+        }
+        if (shownLines > 0) coverage.record({ fileKey, first: shownFirst, last: shownLast, callId: options?.callId });
+        const note = hasWindow && shownLines > 0 ? coverageNote(coverage.ranges(fileKey), shownFirst, shownLast) : "";
+        if (!formatted.truncated && !hasWindow) return text;
+        return formatted.text + note;
+      }
+
       // Preserve an exact trailing newline for untruncated whole-file reads.
       if (!formatted.truncated && !hasWindow) return text;
       return formatted.text + overlapNote;
     },
   };
+}
+
+/**
+ * Trailing note listing what else of the file is already in context, so the
+ * model has the coverage picture on every windowed read. Empty when nothing
+ * beyond the lines just returned has been shown.
+ */
+export function coverageNote(allRanges, reqFirst, reqLast) {
+  if (allRanges.length === 1 && allRanges[0][0] === reqFirst && allRanges[0][1] === reqLast) return "";
+  return `\n\n[already in your context from earlier reads of this file: lines ${formatRanges(allRanges)}]`;
 }
 
 /**

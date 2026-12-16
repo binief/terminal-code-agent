@@ -61,3 +61,13 @@ test("summarizeToolCall describes delegate_to_subagent fan-out", () => {
   assert.equal(summarizeToolCall("delegate_to_subagent", { tasks: ["a", "b", "c"] }), "3 subagents: a | b | c");
   assert.equal(summarizeToolCall("delegate_to_subagent", { tasks: ["a", "b"], parallel: false }), "2 subagents (sequential): a | b");
 });
+
+test("summarizeToolCall describes list_files calls", () => {
+  assert.equal(summarizeToolCall("list_files", {}), "workspace");
+  assert.equal(summarizeToolCall("list_files", { path: "src", depth: 3, glob: "**/*.js" }), "src depth=3 glob=**/*.js");
+});
+
+test("summarizeToolCall describes delete_path calls", () => {
+  assert.equal(summarizeToolCall("delete_path", { path: "build" }), "build");
+  assert.equal(summarizeToolCall("delete_path", { path: "build", recursive: true }), "build (recursive)");
+});

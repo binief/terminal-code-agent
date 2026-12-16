@@ -410,3 +410,36 @@ test("subagent instructions larger than subagent.contextLimit are rejected", asy
     (e) => e instanceof ConfigError && /subagent instruction files require an estimated .* exceeds subagent\.contextLimit \(200 tokens\)/.test(e.message),
   );
 });
+
+test("approval config: defaults to asking only for delete_path, validates tool names and modes", async (t) => {
+  const dir = await makeTempDir(t);
+  const resolved = await resolveConfig(validConfig(), { baseDir: dir });
+  assert.deepEqual(resolved.approval, {
+    read_file: "never",
+    create_or_edit_file: "never",
+    delete_path: "ask",
+    search: "never",
+    list_files: "never",
+    execute_command: "never",
+    delegate_to_subagent: "never",
+  });
+  assert.ok(Object.isFrozen(resolved.approval));
+
+  const custom = await resolveConfig({ ...validConfig(), approval: { delete_path: "never", execute_command: "ask" } }, { baseDir: dir });
+  assert.equal(custom.approval.delete_path, "never");
+  assert.equal(custom.approval.execute_command, "ask");
+  assert.equal(custom.approval.read_file, "never");
+
+  await assert.rejects(
+    () => resolveConfig({ ...validConfig(), approval: "ask" }, { baseDir: dir }),
+    (e) => e instanceof ConfigError && /approval must be an object mapping tool names to "ask" or "never"/.test(e.message),
+  );
+  await assert.rejects(
+    () => resolveConfig({ ...validConfig(), approval: { delete: "ask" } }, { baseDir: dir }),
+    (e) => e instanceof ConfigError && /unknown key "approval\.delete"\. Allowed keys \(tool names\): read_file, create_or_edit_file, delete_path, search, list_files, execute_command, delegate_to_subagent/.test(e.message),
+  );
+  await assert.rejects(
+    () => resolveConfig({ ...validConfig(), approval: { delete_path: true } }, { baseDir: dir }),
+    (e) => e instanceof ConfigError && /approval\.delete_path must be "ask" or "never"\. Received true/.test(e.message),
+  );
+});

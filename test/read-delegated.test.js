@@ -19,7 +19,7 @@ async function makeTempDir(t) {
 async function makeConfig(t, llmUrl, extra = {}, dir) {
   const workspace = dir ?? (await makeTempDir(t));
   return resolveConfig(
-    { llm: { url: llmUrl, model: "mock-model", stream: false, timeoutMs: 5_000 }, workspace, ...extra },
+    { llm: { url: llmUrl, model: "mock-model", stream: false, timeoutMs: 5_000 }, workspace, projectMap: { enabled: false }, cache: { enabled: false }, ...extra },
     { baseDir: workspace },
   );
 }
@@ -314,4 +314,100 @@ test("delegated read_file with offset/limit returns the exact lines directly, un
   await assert.rejects(() => read.execute({ paths: ["big.py"], offset: 1, limit: 5 }), /pass `path`, not `paths`/);
   await assert.rejects(() => read.execute({ path: "big.py" }), /Invalid purpose.*or pass offset and limit/);
   await assert.rejects(() => read.execute({ path: "nope.py", offset: 1, limit: 5 }), /File not found/);
+});
+
+test("report cache: a second session gets the stored report without a reader call; misses mention other cached purposes; edits invalidate", async (t) => {
+  const dir = await makeTempDir(t);
+  const cacheDir = path.join(dir, "..", `${path.basename(dir)}-cache`);
+  t.after(() => fs.rm(cacheDir, { recursive: true, force: true }));
+  await fs.writeFile(path.join(dir, "db.py"), "def connect(url):\n    return Driver(url)\n", "utf8");
+  let readerCalls = 0;
+  const server = await startMockLlm((body) => {
+    if (isReaderRequest(body)) {
+      readerCalls += 1;
+      const purpose = body.messages.at(-1).content.match(/nothing else:\n\n(.*)\n\nRules/s)[1];
+      return textResponse(`report#${readerCalls} for "${purpose}"`);
+    }
+    return textResponse("unused");
+  });
+  t.after(() => server.close());
+  const makeSession = async (events = []) => {
+    const config = await makeConfig(t, server.url, { cache: { enabled: true, dir: cacheDir } }, dir);
+    assert.equal(config.cache.dir, path.resolve(cacheDir));
+    return createAgent({ config, onEvent: (e) => events.push(e) });
+  };
+
+  // Session 1: fresh read, stored.
+  const events1 = [];
+  const first = readTool(await makeSession(events1));
+  assert.equal(await first.execute({ path: "db.py", purpose: "What does connect return?" }), 'report#1 for "What does connect return?"');
+  assert.deepEqual(events1.filter((e) => e.type === "report_cache").map((e) => e.action), ["store"]);
+  assert.ok((await fs.readdir(cacheDir)).length === 1, "one workspace directory in the cache");
+  assert.ok(!(await fs.readdir(dir)).some((name) => /cache/i.test(name)), "nothing is written into the workspace");
+
+  // Session 2 (new agent, same cache dir): hit, no reader call, prefixed so the model knows it is cached.
+  const events2 = [];
+  const second = readTool(await makeSession(events2));
+  const hit = await second.execute({ path: "db.py", purpose: "what does connect return" });
+  assert.match(hit, /^\[cached report from \d{4}-\d{2}-\d{2}: db\.py is unchanged since it was read for this purpose in an earlier session\]\nreport#1 for "What does connect return\?"$/);
+  assert.equal(readerCalls, 1);
+  assert.deepEqual(events2.filter((e) => e.type === "report_cache").map((e) => e.action), ["hit"]);
+  // The in-session duplicate guard still applies after a cached hit.
+  await assert.rejects(() => second.execute({ path: "db.py", purpose: "what does connect return" }), /Duplicate read of db\.py/);
+
+  // A new purpose on the same unchanged file: reader runs, and the model is told what else is cached.
+  const other = await second.execute({ path: "db.py", purpose: "list the functions" });
+  assert.equal(readerCalls, 2);
+  assert.match(other, /^\(this unchanged file also has cached reports from earlier sessions for: "What does connect return\?" — ask with one of those purposes verbatim to get it instantly\)\nreport#2 for "list the functions"$/);
+
+  // Session 3: the note only lists purposes not already used in this session.
+  const third = readTool(await makeSession());
+  const plain = await third.execute({ path: "db.py", purpose: "count the lines" });
+  assert.equal(readerCalls, 3);
+  assert.match(plain, /cached reports from earlier sessions for: "What does connect return\?", "list the functions"/);
+  assert.equal(await third.execute({ path: "db.py", purpose: "list the functions" }), '[cached report from ' + new Date().toISOString().slice(0, 10) + ': db.py is unchanged since it was read for this purpose in an earlier session]\nreport#2 for "list the functions"');
+
+  // Edit the file: all cached reports for it are stale; the fresh read replaces one of them.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await fs.writeFile(path.join(dir, "db.py"), "def connect(url):\n    return Client(url)\n", "utf8");
+  const events4 = [];
+  const fourth = readTool(await makeSession(events4));
+  assert.equal(await fourth.execute({ path: "db.py", purpose: "What does connect return?" }), 'report#4 for "What does connect return?"');
+  assert.deepEqual(events4.filter((e) => e.type === "report_cache").map((e) => e.action), ["stale", "store"]);
+
+  // Disabled cache: never a hit, never a store.
+  const offConfig = await makeConfig(t, server.url, { cache: { enabled: false, dir: cacheDir } }, dir);
+  const offEvents = [];
+  const off = readTool(createAgent({ config: offConfig, onEvent: (e) => offEvents.push(e) }));
+  assert.equal(await off.execute({ path: "db.py", purpose: "What does connect return?" }), 'report#5 for "What does connect return?"');
+  assert.equal(offEvents.filter((e) => e.type === "report_cache").length, 0);
+});
+
+test("report cache: the model is part of the key, and subagents (which read directly) do not use the cache", async (t) => {
+  const dir = await makeTempDir(t);
+  const cacheDir = path.join(dir, "..", `${path.basename(dir)}-cache2`);
+  t.after(() => fs.rm(cacheDir, { recursive: true, force: true }));
+  await fs.writeFile(path.join(dir, "a.txt"), "alpha\n", "utf8");
+  let readerCalls = 0;
+  const server = await startMockLlm((body) => {
+    if (isReaderRequest(body)) {
+      readerCalls += 1;
+      return textResponse(`report#${readerCalls}`);
+    }
+    return textResponse("unused");
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { cache: { enabled: true, dir: cacheDir } }, dir);
+  const root = createAgent({ config });
+  assert.equal(await readTool(root).execute({ path: "a.txt", purpose: "p" }), "report#1");
+
+  const nested = createAgent({ config, depth: 1, reportCache: root.reportCache });
+  assert.equal(nested.reportCache, root.reportCache, "nested agents reuse the root instance (one index per process)");
+  assert.equal(readTool(nested).delegated, undefined);
+  assert.equal(await readTool(nested).execute({ path: "a.txt" }), "alpha\n");
+  assert.equal(readerCalls, 1);
+
+  const otherModel = createAgent({ config: await makeConfig(t, server.url, { llm: { url: server.url, model: "other-model", stream: false }, cache: { enabled: true, dir: cacheDir } }, dir) });
+  assert.equal(await readTool(otherModel).execute({ path: "a.txt", purpose: "p" }), "report#2");
 });

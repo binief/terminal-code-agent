@@ -15,6 +15,7 @@ const CLI = path.join(__dirname, "..", "bin", "terminal-code-agent.js");
 async function makeTempDir(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tca-cli-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(`${dir}-cfg`, { recursive: true, force: true }));
   return dir;
 }
 
@@ -22,7 +23,9 @@ function runCli(args, { cwd, input, env } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [CLI, ...args], {
       cwd,
-      env: { ...process.env, ...env },
+      // Keep the user config directory (credentials, report cache) per test
+      // and outside the workspace, unless a test sets its own.
+      env: { ...process.env, TERMINAL_CODE_AGENT_CONFIG_DIR: `${cwd}-cfg`, ...env },
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
@@ -213,7 +216,7 @@ test("CLI --chat keeps the session open for continuous multi-turn chats", async 
   t.after(() => server.close());
   await fs.writeFile(
     path.join(dir, "config.json"),
-    JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }),
+    JSON.stringify({ projectMap: { enabled: false }, llm: { url: server.url, model: "m", stream: false } }),
     "utf8",
   );
 
@@ -247,7 +250,7 @@ test("CLI chat mode supports /new, /help, unknown commands, and continues after 
   t.after(() => server.close());
   await fs.writeFile(
     path.join(dir, "config.json"),
-    JSON.stringify({ llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } }),
+    JSON.stringify({ projectMap: { enabled: false }, llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } }),
     "utf8",
   );
 
@@ -277,7 +280,7 @@ test("CLI chat mode resumes an interrupted or failed task with /continue", async
   t.after(() => server.close());
   await fs.writeFile(
     path.join(dir, "config.json"),
-    JSON.stringify({ llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } }),
+    JSON.stringify({ projectMap: { enabled: false }, llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } }),
     "utf8",
   );
 
@@ -306,7 +309,7 @@ test("CLI chat mode with a task argument runs the task then reads follow-ups", a
   t.after(() => server.close());
   await fs.writeFile(
     path.join(dir, "config.json"),
-    JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }),
+    JSON.stringify({ projectMap: { enabled: false }, llm: { url: server.url, model: "m", stream: false } }),
     "utf8",
   );
   const result = await runCli(["--chat", "--no-stream", "initial task"], { cwd: dir, input: "follow up\n/exit\n" });
@@ -504,14 +507,14 @@ test("CLI /delegate, --delegate and /tools make subagent use explicit and visibl
   t.after(() => server.close());
   await fs.writeFile(
     path.join(dir, "config.json"),
-    JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { maxSteps: 3, maxConcurrency: 4 } }),
+    JSON.stringify({ projectMap: { enabled: false }, llm: { url: server.url, model: "m", stream: false }, subagent: { maxSteps: 3, maxConcurrency: 4 } }),
     "utf8",
   );
 
   const input = ["/tools", "/delegate", "/delegate SUB one | SUB two", "/delegate SUB three", "/exit"].join("\n") + "\n";
   const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input });
   assert.equal(result.code, 0, result.stderr);
-  assert.match(result.stderr, /Tools: read_file, create_or_edit_file, search, execute_command, delegate_to_subagent — subagents enabled \(maxDepth 2, maxConcurrency 4, maxSteps 3\); file reads go through reader subagents\./);
+  assert.match(result.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, delegate_to_subagent — subagents enabled \(maxDepth 2, maxConcurrency 4, maxSteps 3\); file reads go through reader subagents\./);
   assert.match(result.stderr, /Usage: \/delegate <task>/);
   assert.match(result.stderr, /· delegate_to_subagent: 2 tasks in parallel|· delegate_to_subagent: .*SUB one/);
   assert.match(result.stderr, /▶ sub-1 \(1\/2\) started .*: SUB one/);
@@ -539,7 +542,7 @@ test("CLI /delegate, --delegate and /tools make subagent use explicit and visibl
   );
   const disabled = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "/tools\n/delegate SUB x\n/exit\n" });
   assert.equal(disabled.code, 0, disabled.stderr);
-  assert.match(disabled.stderr, /Tools: read_file, create_or_edit_file, search, execute_command — subagents disabled/);
+  assert.match(disabled.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command — subagents disabled/);
   assert.match(disabled.stderr, /Cannot delegate: subagents are disabled/);
 });
 
@@ -704,7 +707,7 @@ test("CLI shows subagent thinking and answer blocks tagged with the subagent id,
     return msg({ content: "All done.", reasoning: "Wrap up." }, "stop");
   });
   t.after(() => server.close());
-  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { maxSteps: 3 } }), "utf8");
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ cache: { enabled: false }, llm: { url: server.url, model: "m", stream: false }, subagent: { maxSteps: 3 } }), "utf8");
 
   const result = await runCli(["--once", "go"], { cwd: dir });
   assert.equal(result.code, 0, result.stderr);
@@ -1004,7 +1007,7 @@ test("CLI streams subagent thinking and answers live, line by line, for task and
     return reply(body, [ev({ content: "All done." }), ev({}, "stop")]);
   });
   t.after(() => server.close());
-  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m" }, subagent: { maxSteps: 3 } }), "utf8");
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ cache: { enabled: false }, llm: { url: server.url, model: "m" }, subagent: { maxSteps: 3 } }), "utf8");
 
   const result = await runCli(["--once", "go"], { cwd: dir });
   assert.equal(result.code, 0, result.stderr);
@@ -1244,4 +1247,235 @@ test("CLI: the command policy refuses shell file reads/writes with the right too
   assert.match(result.stderr, /· execute_command: Get-Content app\.py\n  ✗ execute_command is not for reading files \(app\.py\)\. Use read_file instead: read_file \{ path \} for the whole file, or read_file \{ path, offset, limit \} for exactly those lines, verbatim and untruncated…\n· read_file: app\.py \(lines 1-1\)/);
   assert.match(result.stderr, /· execute_command: echo "y = 2" >> app\.py\n  ✗ execute_command is not for writing or editing files \(app\.py\)\. Use create_or_edit_file instead/);
   assert.equal(await fs.readFile(path.join(dir, "app.py"), "utf8"), "x = 1\n");
+});
+
+test("CLI asks before delete_path: y runs it, n declines it, a allows the tool for the session, /approve reports the state", async (t) => {
+  const dir = await makeTempDir(t);
+  for (const name of ["a.txt", "b.txt", "c.txt", "d.txt"]) await fs.writeFile(path.join(dir, name), name, "utf8");
+  const server = await startMockLlm((body) => {
+    const user = body.messages.filter((m) => m.role === "user").at(-1)?.content ?? "";
+    const target = /delete (\w\.txt)/.exec(user)?.[1];
+    if (target && !body.messages.some((m) => m.role === "tool" && m.content.includes(target))) {
+      return toolCallsResponse([{ id: `del-${target}`, name: "delete_path", arguments: { path: target } }]);
+    }
+    const last = body.messages.at(-1);
+    return textResponse(last.role === "tool" ? `result: ${last.content}` : "ok");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }), "utf8");
+
+  const input = [
+    "/approve",
+    "delete a.txt",
+    "y",
+    "delete b.txt",
+    "maybe", // not an answer: ignored, asked again
+    "n",
+    "delete c.txt",
+    "a",
+    "delete d.txt", // no prompt: allowed for the session
+    "/approve",
+    "/exit",
+  ].join("\n") + "\n";
+  const result = await runCli(["--chat", "--no-stream", "--no-color"], { cwd: dir, input });
+  assert.equal(result.code, 0, result.stderr);
+
+  assert.match(result.stderr, /Approval — asks before: delete_path\. \/approve <tool> stops asking for that tool until \/exit\./);
+  assert.match(result.stderr, /\? delete_path: a\.txt — approve\? \[y\]es \/ \[n\]o \/ \[a\]lways for delete_path /);
+  assert.match(result.stdout, /result: Deleted file a\.txt \(5 B\)\./);
+  assert.match(result.stderr, /\(ignored "maybe" — answer y, n or a\)/);
+  assert.match(result.stderr, /✗ The user declined delete_path \(b\.txt\)\./);
+  assert.match(result.stdout, /result: Error: The user declined delete_path \(b\.txt\)\. Do not retry the same call\./);
+  assert.match(result.stderr, /✓ delete_path is allowed without asking for the rest of this session/);
+  assert.match(result.stdout, /result: Deleted file c\.txt \(5 B\)\./);
+  assert.match(result.stderr, /✓ delete_path: d\.txt — approved \(always allowed for this session\)/);
+  assert.match(result.stdout, /result: Deleted file d\.txt \(5 B\)\./);
+  assert.match(result.stderr, /Approval — allowed for this session: delete_path\./);
+  assert.equal((result.stderr.match(/approve\? \[y\]es/g) ?? []).length, 4, "a.txt, b.txt (twice), c.txt prompted; d.txt did not");
+
+  await assert.rejects(() => fs.access(path.join(dir, "a.txt")));
+  assert.equal(await fs.readFile(path.join(dir, "b.txt"), "utf8"), "b.txt", "declined delete left the file alone");
+  await assert.rejects(() => fs.access(path.join(dir, "c.txt")));
+  await assert.rejects(() => fs.access(path.join(dir, "d.txt")));
+});
+
+test("CLI single-run mode without a terminal declines approval-gated calls unless --yes is given; shell deletions are refused", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "old.txt"), "old", "utf8");
+  const server = await startMockLlm((body) => {
+    const tools = body.messages.filter((m) => m.role === "tool");
+    if (tools.length === 0) return toolCallsResponse([{ id: "sh", name: "execute_command", arguments: { command: "rm -f old.txt" } }]);
+    if (tools.length === 1) return toolCallsResponse([{ id: "d1", name: "delete_path", arguments: { path: "old.txt" } }]);
+    return textResponse(`final: ${tools.at(-1).content}`);
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }), "utf8");
+
+  const declined = await runCli(["--once", "--no-stream", "--no-color", "remove old.txt"], { cwd: dir });
+  assert.equal(declined.code, 0, declined.stderr);
+  assert.match(declined.stderr, /✗ execute_command is not for deleting files or directories \(old\.txt\)\. Use delete_path instead/);
+  assert.match(declined.stderr, /✗ delete_path: old\.txt — needs approval, but there is no terminal to ask on; declined \(run interactively, pass --yes, or set approval\.delete_path to "never"\)/);
+  assert.match(declined.stdout, /final: Error: delete_path \(old\.txt\) needs the user's approval before it runs, but nobody could be asked \(no terminal to ask on\)\. Do not retry it\. Tell the user exactly what you wanted to do/);
+  assert.equal(await fs.readFile(path.join(dir, "old.txt"), "utf8"), "old");
+
+  const approved = await runCli(["--once", "--no-stream", "--no-color", "--yes", "remove old.txt"], { cwd: dir });
+  assert.equal(approved.code, 0, approved.stderr);
+  assert.match(approved.stderr, /✓ delete_path: old\.txt — approved \(--yes\)/);
+  assert.match(approved.stdout, /final: Deleted file old\.txt \(3 B\)\./);
+  await assert.rejects(() => fs.access(path.join(dir, "old.txt")));
+
+  // approval.<tool>: "never" in config removes the prompt entirely.
+  await fs.writeFile(path.join(dir, "old.txt"), "old", "utf8");
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, approval: { delete_path: "never" } }), "utf8");
+  const silent = await runCli(["--once", "--no-stream", "--no-color", "remove old.txt"], { cwd: dir });
+  assert.equal(silent.code, 0, silent.stderr);
+  assert.ok(!/needs approval|approve\?|approved \(/.test(silent.stderr), silent.stderr);
+  assert.match(silent.stdout, /final: Deleted file old\.txt \(3 B\)\./);
+});
+
+test("CLI: project map is shown by /map, the banner reports map and cache, and `cache status|clear` manage the report cache outside the workspace", async (t) => {
+  const dir = await makeTempDir(t);
+  const cacheDir = `${dir}-reports`;
+  t.after(() => fs.rm(cacheDir, { recursive: true, force: true }));
+  await fs.mkdir(path.join(dir, "src"));
+  await fs.writeFile(path.join(dir, "src/db.py"), "def connect(url):\n    return Driver(url)\n", "utf8");
+  await fs.writeFile(path.join(dir, "package.json"), JSON.stringify({ name: "demo", version: "0.1.0", scripts: { test: "pytest -q" } }), "utf8");
+  let readerCalls = 0;
+  const server = await startMockLlm((body) => {
+    if (!body.tools || body.tools.length === 0) {
+      readerCalls += 1;
+      return textResponse(`connect returns Driver(url) [reader #${readerCalls}]`);
+    }
+    const lastUser = body.messages.findLastIndex((m) => m.role === "user");
+    const tools = body.messages.slice(lastUser).filter((m) => m.role === "tool");
+    if (tools.length === 0) return toolCallsResponse([{ id: `r${lastUser}`, name: "read_file", arguments: { path: "src/db.py", purpose: "What does connect return?" } }]);
+    return textResponse(`answer: ${tools[0].content}`);
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, cache: { dir: cacheDir } }), "utf8");
+
+  // Empty cache to start with.
+  const statusBefore = await runCli(["cache", "status"], { cwd: dir });
+  assert.equal(statusBefore.code, 0, statusBefore.stderr);
+  assert.match(statusBefore.stdout, new RegExp(`^Report cache: ${cacheDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(cache\\.enabled: true, maxBytes 50\\.0 MB, maxAgeDays 30\\)\\n  \\(empty\\)\\n$`));
+
+  // Chat: /map before any prompt builds the map; the read goes to a reader and is stored.
+  const chat = await runCli(["--chat", "--no-stream", "--no-color", "-v"], { cwd: dir, input: "/map\nwhat does connect return\n/exit\n" });
+  assert.equal(chat.code, 0, chat.stderr);
+  assert.match(chat.stdout, /\[project map — a snapshot of the workspace taken at the start of this session\./);
+  assert.match(chat.stdout, /package\.json: demo 0\.1\.0\n  scripts: test="pytest -q"\n/);
+  assert.match(chat.stdout, /src\/\n  db\.py\n/);
+  assert.match(chat.stderr, /~\d+ tokens, depth 3; rebuilt at the start of every prompt \(projectMap\.maxTokens: 3000\)\./);
+  assert.match(chat.stderr, /\[map\] project map pinned: ~\d+ tokens, depth 3, 3 files, 1 directories\n/);
+  assert.match(chat.stderr, /\[map\] project map pinned: ~\d+ tokens, depth 3, 3 files, 1 directories \(unchanged\)\n/, "rebuilt when the prompt is sent");
+  assert.match(chat.stderr, /\[cache\] store src\/db\.py \(What does connect return\?\)/);
+  assert.match(chat.stdout, /answer: connect returns Driver\(url\) \[reader #1\]/);
+  assert.equal(readerCalls, 1);
+  // The first request carries the pinned map right after the (empty → absent) instructions.
+  const firstMain = server.requests.find((r) => r.body.tools?.length > 0).body.messages;
+  assert.equal(firstMain[0].role, "system");
+  assert.match(firstMain[0].content, /^\[project map/);
+  assert.equal(firstMain[1].role, "user");
+  assert.ok(!(await fs.readdir(dir)).some((name) => /cache|reports/i.test(name)), "nothing cache-related is written into the workspace");
+
+  // A new process (new session) gets the cached report without a reader call.
+  const second = await runCli(["--once", "--no-color", "-v", "what does connect return"], { cwd: dir });
+  assert.equal(second.code, 0, second.stderr);
+  assert.match(second.stderr, /\[cache\] hit src\/db\.py \(What does connect return\?\)/);
+  assert.match(second.stdout, /answer: \[cached report from \d{4}-\d{2}-\d{2}: src\/db\.py is unchanged since it was read for this purpose in an earlier session\]\nconnect returns Driver\(url\) \[reader #1\]/);
+  assert.equal(readerCalls, 1);
+
+  // --no-cache: neither hit nor store for this run.
+  const noCache = await runCli(["--once", "--no-color", "-v", "--no-cache", "what does connect return"], { cwd: dir });
+  assert.equal(noCache.code, 0, noCache.stderr);
+  assert.doesNotMatch(noCache.stderr, /\[cache\] (hit|store)/);
+  assert.match(noCache.stdout, /answer: connect returns Driver\(url\) \[reader #2\]/);
+  assert.equal(readerCalls, 2);
+
+  // --no-map: no pinned map.
+  const noMap = await runCli(["--once", "--no-color", "-v", "--no-map", "what does connect return"], { cwd: dir });
+  assert.equal(noMap.code, 0, noMap.stderr);
+  assert.doesNotMatch(noMap.stderr, /\[map\]/);
+  assert.ok(server.requests.at(-1).body.messages.every((m) => !String(m.content).startsWith("[project map")));
+
+  // status now lists the workspace; clear empties it; the next run reads afresh.
+  const status = await runCli(["cache", "status"], { cwd: dir });
+  assert.equal(status.code, 0, status.stderr);
+  assert.match(status.stdout, /  1 report, \d+ B, 1 workspace:\n  .*: 1 report, \d+ B, last used \d{4}-\d{2}-\d{2}\n/);
+  const clear = await runCli(["cache", "clear"], { cwd: dir });
+  assert.equal(clear.code, 0, clear.stderr);
+  assert.match(clear.stdout, /^Cleared 1 cached report \(\d+ B\) for 1 workspace from .*-reports\.\n$/);
+  assert.match((await runCli(["cache", "status"], { cwd: dir })).stdout, /\(empty\)/);
+  const third = await runCli(["--once", "--no-color", "what does connect return"], { cwd: dir });
+  assert.match(third.stdout, /answer: connect returns Driver\(url\) \[reader #3\]/);
+
+  // Usage errors and help.
+  const bad = await runCli(["cache", "nuke"], { cwd: dir });
+  assert.equal(bad.code, 2);
+  assert.match(bad.stderr, /Usage: terminal-code-agent cache <status\|clear> \(unknown subcommand "nuke"\)/);
+  const help = await runCli(["--help"], { cwd: dir });
+  assert.match(help.stdout, /terminal-code-agent cache <status\|clear>/);
+  assert.match(help.stdout, /--no-cache/);
+  assert.match(help.stdout, /--no-map/);
+});
+
+test("CLI permissions: /permissions lists the rules, denied calls show the rule, ask rules prompt with the rule and `a` is scoped to it, piped runs decline naming the rule", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.mkdir(path.join(dir, "secrets"));
+  await fs.writeFile(path.join(dir, ".env"), "SECRET=1\n", "utf8");
+  await fs.writeFile(path.join(dir, "secrets/key.pem"), "KEY\n", "utf8");
+  await fs.writeFile(path.join(dir, "README.md"), "docs\n", "utf8");
+  const server = await startMockLlm((body) => {
+    const lastUser = body.messages.findLastIndex((m) => m.role === "user");
+    const user = body.messages[lastUser].content;
+    const tools = body.messages.slice(lastUser).filter((m) => m.role === "tool");
+    if (tools.length === 0) {
+      if (user === "env") return toolCallsResponse([{ id: "r1", name: "read_file", arguments: { path: ".env", offset: 1, limit: 1 } }]);
+      if (user.startsWith("commit")) return toolCallsResponse([{ id: `c-${user}`, name: "execute_command", arguments: { command: `echo git commit -m ${user}` } }]);
+      if (user === "push") return toolCallsResponse([{ id: "p1", name: "execute_command", arguments: { command: "echo git push" } }]);
+    }
+    return textResponse(`answer: ${tools[0]?.content ?? "none"}`);
+  });
+  t.after(() => server.close());
+  const permissions = { allow: ["Edit(src/**)"], ask: ["Bash(echo git commit *)"], deny: ["Read(.env)", "Read(./secrets/**)", "Bash(echo git push *)"] };
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { delegateReads: false }, permissions }), "utf8");
+
+  const input = ["/permissions", "/map", "env", "commit one", "y", "commit two", "a", "commit three", "/approve", "push", "/exit"].join("\n") + "\n";
+  const chat = await runCli(["--chat", "--no-stream", "--no-color"], { cwd: dir, input });
+  assert.equal(chat.code, 0, chat.stderr);
+  assert.match(
+    chat.stderr,
+    /Permissions — 3 deny, 1 ask, 1 allow \(first match in that order wins; unmatched calls follow approval\.<tool>\):\n  deny: Read\(\.env\)  Read\(\.\/secrets\/\*\*\)  Bash\(echo git push \*\)\n  ask: Bash\(echo git commit \*\)\n  allow: Edit\(src\/\*\*\)\n  Paths denied for Read are hidden from the project map, list_files and search\./,
+  );
+  const mapBlock = /\[project map[^]*?Tree \(depth 3; 2 files, 0 directories; dependency\/build directories collapsed\):\nconfig\.json\nREADME\.md\n/.exec(chat.stdout);
+  assert.ok(mapBlock, "/map shows the tree without the denied .env and secrets/");
+  assert.match(chat.stderr, /✗ read_file \(\.env \(lines 1-1\)\) is denied by the permissions configuration \(rule Read\(\.env\)\)\./);
+  assert.match(chat.stdout, /answer: Error: read_file \(\.env \(lines 1-1\)\) is denied by the permissions configuration/);
+  assert.match(chat.stderr, /\? execute_command: echo git commit -m commit one \(permissions rule Bash\(echo git commit \*\)\) — approve\? \[y\]es \/ \[n\]o \/ \[a\]lways for Bash\(echo git commit \*\) /);
+  assert.match(chat.stdout, /answer: exit_code: 0\nstdout:\ngit commit -m commit one/);
+  assert.match(chat.stderr, /✓ Bash\(echo git commit \*\) is allowed without asking for the rest of this session/);
+  assert.match(chat.stderr, /✓ execute_command: echo git commit -m commit three \(permissions rule Bash\(echo git commit \*\)\) — approved \(always allowed for this session\)/);
+  assert.equal((chat.stderr.match(/approve\? \[y\]es/g) ?? []).length, 2, "one and two prompted; three did not");
+  assert.match(chat.stderr, /Approval — asks before: delete_path; allowed for this session: Bash\(echo git commit \*\)\./);
+  assert.match(chat.stderr, /✗ execute_command \(echo git push\) is denied by the permissions configuration \(rule Bash\(echo git push \*\)\)\./);
+  // The verbose line for a denial names the rule too.
+  const verbose = await runCli(["--once", "--no-stream", "--no-color", "-v", "push"], { cwd: dir });
+  assert.match(verbose.stderr, /\[permissions\] denied execute_command echo git push — rule Bash\(echo git push \*\)/);
+
+  // Piped single run: an ask rule cannot prompt, so the call is declined and the rule is named.
+  const piped = await runCli(["--once", "--no-stream", "--no-color", "commit piped"], { cwd: dir });
+  assert.equal(piped.code, 0, piped.stderr);
+  assert.match(piped.stderr, /✗ execute_command: echo git commit -m commit piped \(permissions rule Bash\(echo git commit \*\)\) — needs approval, but there is no terminal to ask on; declined \(run interactively, pass --yes, or move the rule to permissions\.allow\)/);
+  assert.match(piped.stdout, /answer: Error: execute_command \(echo git commit -m commit piped\) needs the user's approval before it runs, but nobody could be asked \(no terminal to ask on\)\. .*or change the permissions rule Bash\(echo git commit \*\)\./);
+  const yes = await runCli(["--once", "--no-stream", "--no-color", "--yes", "commit yes"], { cwd: dir });
+  assert.match(yes.stdout, /answer: exit_code: 0\nstdout:\ngit commit -m commit yes/);
+  // --yes never overrides deny.
+  const denyYes = await runCli(["--once", "--no-stream", "--no-color", "--yes", "env"], { cwd: dir });
+  assert.match(denyYes.stdout, /answer: Error: read_file \(\.env \(lines 1-1\)\) is denied by the permissions configuration/);
+
+  // Invalid rules are a configuration error.
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m" }, permissions: { deny: ["Write(x)"] } }), "utf8");
+  const bad = await runCli(["--once", "x"], { cwd: dir });
+  assert.equal(bad.code, 2);
+  assert.match(bad.stderr, /Configuration error: Invalid configuration: permissions\.deny\[0\]: "Write\(x\)" is not of the form Action\(pattern\)/);
 });

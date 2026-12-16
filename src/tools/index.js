@@ -1,19 +1,32 @@
 import { ToolError } from "../errors.js";
 import { createReadFileTool, createCreateOrEditFileTool } from "./file-tools.js";
 import { createSearchTool } from "./search.js";
+import { createListFilesTool } from "./list-files.js";
+import { createDeletePathTool } from "./delete.js";
 import { createExecuteCommandTool } from "./shell.js";
 import { createDelegateTool } from "./subagent.js";
 import { createDelegatedReadFileTool } from "./read-delegated.js";
 
 export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./paths.js";
 
+/** Names of every tool the agent can expose, in registration order. */
+export const TOOL_NAMES = Object.freeze([
+  "read_file",
+  "create_or_edit_file",
+  "delete_path",
+  "search",
+  "list_files",
+  "execute_command",
+  "delegate_to_subagent",
+]);
+
 /**
- * Create the agent's tool set. There are five tools in total, grouped into
- * the categories: read files, create/edit files, search, execute commands,
- * and delegate to subagents.
+ * Create the agent's tool set. There are seven tools in total, grouped into
+ * the categories: read files, create/edit files, delete files/directories,
+ * search, list files, execute commands, and delegate to subagents.
  *
  * `delegate_to_subagent` is only registered when `config.subagent.enabled` is
- * not `false`; with subagents disabled the agent exposes the four remaining
+ * not `false`; with subagents disabled the agent exposes the six remaining
  * tools and the model never sees a delegation tool.
  *
  * `read_file` comes in two flavours. When subagents are enabled,
@@ -27,10 +40,10 @@ export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./pat
  *
  * Each tool carries a `parallelSafe` flag used by the agent to schedule
  * independent calls from the same assistant turn concurrently:
- *   - `read_file`, `search`, `delegate_to_subagent` are read-only / isolated
- *     and may run in parallel;
- *   - `create_or_edit_file` and `execute_command` mutate the workspace and
- *     always run one at a time, in the model's requested order.
+ *   - `read_file`, `search`, `list_files`, `delegate_to_subagent` are
+ *     read-only / isolated and may run in parallel;
+ *   - `create_or_edit_file`, `delete_path` and `execute_command` mutate the
+ *     workspace and always run one at a time, in the model's requested order.
  *
  * @param {{
  *   config: object,
@@ -38,9 +51,11 @@ export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./pat
  *   runSubagent: (task: string, depth: number) => Promise<string>,
  *   runSubagents?: (tasks: string[], depth: number) => Promise<Array<object>>,
  *   readWithSubagent?: (spec: object) => Promise<string>,
- * }} options
+ *   reportCache?: object | null,
+ * }} options  `reportCache`: persistent cache of reader reports (see
+ *   src/report-cache.js), used by the delegated read_file only.
  */
-export function createTools({ config, depth = 0, runSubagent, runSubagents, readWithSubagent }) {
+export function createTools({ config, depth = 0, runSubagent, runSubagents, readWithSubagent, reportCache = null, permissions = null }) {
   const subagentsEnabled = config.subagent?.enabled !== false;
   const delegateReads =
     subagentsEnabled &&
@@ -49,9 +64,11 @@ export function createTools({ config, depth = 0, runSubagent, runSubagents, read
     (config.subagent?.maxDepth ?? 0) >= 1 &&
     typeof readWithSubagent === "function";
   const tools = [
-    delegateReads ? createDelegatedReadFileTool({ config, readWithSubagent }) : createReadFileTool({ config }),
+    delegateReads ? createDelegatedReadFileTool({ config, readWithSubagent, reportCache }) : createReadFileTool({ config }),
     createCreateOrEditFileTool({ config }),
-    createSearchTool({ config }),
+    createDeletePathTool({ config }),
+    createSearchTool({ config, permissions }),
+    createListFilesTool({ config, permissions }),
     createExecuteCommandTool({ config, delegatedReads: delegateReads }),
   ];
   if (subagentsEnabled) {
@@ -83,7 +100,9 @@ export function toOpenAiTools(tools) {
  * @param {string} name
  * @param {object} args
  * @param {{ signal?: AbortSignal }} [options]
- * @returns {Promise<{ ok: boolean, output: string }>}
+ * @returns {Promise<{ ok: boolean, output: string, code?: string }>} `code` is the
+ *   ToolError code of a failed call (e.g. "repeat" for a read refused because
+ *   the lines are already in context).
  */
 export async function runTool(tools, name, args, options = {}) {
   const tool = tools.find((candidate) => candidate.name === name);
@@ -101,7 +120,7 @@ export async function runTool(tools, name, args, options = {}) {
     return { ok: true, output: typeof output === "string" ? output : JSON.stringify(output) };
   } catch (error) {
     if (error instanceof ToolError) {
-      return { ok: false, output: `Error: ${error.message}` };
+      return { ok: false, output: `Error: ${error.message}`, code: error.code };
     }
     return { ok: false, output: `Error: ${error?.message ?? String(error)}` };
   }

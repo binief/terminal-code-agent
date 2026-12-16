@@ -20,6 +20,10 @@ async function makeConfig(t, llmUrl, extra = {}, workspace) {
   const config = {
     llm: { url: llmUrl, model: "mock-model", timeoutMs: 5_000 },
     workspace: workspace ?? dir,
+    // Tests assert exact message layouts and fresh reads: no pinned project
+    // map and no persistent report cache unless a test asks for them.
+    projectMap: { enabled: false },
+    cache: { enabled: false },
     ...extra,
   };
   // Relative paths in `extra.instructions` resolve against `baseDir`; pass the
@@ -38,6 +42,8 @@ test("agent uses configured instruction files verbatim as the system message, in
   const config = await resolveConfig(
     {
       instructions: ["first.md", "second.md"],
+      projectMap: { enabled: false },
+      cache: { enabled: false },
       llm: { url: server.url, model: "mock-model" },
       workspace: dir,
     },
@@ -336,7 +342,7 @@ test("agent reports LLM errors and validates the task", async (t) => {
   assert.throws(() => new Agent(), /requires a resolved config/);
 });
 
-test("agent passes tool definitions with the five requested tools on every request", async (t) => {
+test("agent passes tool definitions with the seven requested tools on every request", async (t) => {
   const server = await startMockLlm(() => textResponse("ok"));
   t.after(() => server.close());
   const config = await makeConfig(t, server.url);
@@ -345,7 +351,9 @@ test("agent passes tool definitions with the five requested tools on every reque
   assert.deepEqual(toolNames, [
     "create_or_edit_file",
     "delegate_to_subagent",
+    "delete_path",
     "execute_command",
+    "list_files",
     "read_file",
     "search",
   ]);
@@ -623,6 +631,8 @@ test("agent keeps conversation history across run() calls for continuous chats",
   const config = await resolveConfig(
     {
       instructions: ["prefs.md"],
+      projectMap: { enabled: false },
+      cache: { enabled: false },
       llm: { url: server.url, model: "m", stream: false },
       workspace: dir,
     },
@@ -881,12 +891,12 @@ test("subagent.enabled: false removes the delegation tool and disables runSubage
   const agent = createAgent({ config });
   assert.deepEqual(
     agent.tools.map((tool) => tool.name),
-    ["read_file", "create_or_edit_file", "search", "execute_command"],
+    ["read_file", "create_or_edit_file", "delete_path", "search", "list_files", "execute_command"],
   );
   await agent.run("hello");
   assert.deepEqual(
     server.requests[0].body.tools.map((tool) => tool.function.name).sort(),
-    ["create_or_edit_file", "execute_command", "read_file", "search"],
+    ["create_or_edit_file", "delete_path", "execute_command", "list_files", "read_file", "search"],
   );
   await assert.rejects(() => agent.runSubagent("task", 1), /Subagents are disabled/);
   await assert.rejects(() => agent.runSubagents(["a"], 1), /Subagents are disabled/);
@@ -1040,6 +1050,8 @@ test("subagent context management: separate contextLimit and instructions, repor
   const config = await resolveConfig(
     {
       instructions: ["main.md"],
+      projectMap: { enabled: false },
+      cache: { enabled: false },
       llm: { url: server.url, model: "m", stream: false },
       workspace: dir,
       contextLimit: 10_000,
@@ -1134,6 +1146,8 @@ test("subagents inherit top-level instructions and contextLimit when not overrid
   const config = await resolveConfig(
     {
       instructions: ["main.md"],
+      projectMap: { enabled: false },
+      cache: { enabled: false },
       llm: { url: server.url, model: "m", stream: false },
       workspace: dir,
       contextLimit: 4321,
@@ -1324,4 +1338,381 @@ test("agent appends loop-guard notes to tool results: shell file reads and ident
   assert.equal(await agent.run("again"), "done");
   const secondRun = agent.messages.filter((m) => m.role === "tool").map((m) => m.content).slice(6);
   assert.ok(secondRun.every((content) => !content.includes("[loop guard")), secondRun.join("\n---\n"));
+});
+
+test("tools under approval: \"ask\" wait for the approve handler; declined calls never run and the model is told not to retry", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "old.txt"), "old", "utf8");
+  await fs.writeFile(path.join(dir, "keep.txt"), "keep", "utf8");
+  let calls = 0;
+  const server = await startMockLlm(() => {
+    calls += 1;
+    if (calls === 1) {
+      return toolCallsResponse([
+        { id: "d1", name: "delete_path", arguments: { path: "old.txt" } },
+        { id: "d2", name: "delete_path", arguments: { path: "keep.txt" } },
+        { id: "e1", name: "execute_command", arguments: { command: "echo ran" } },
+      ]);
+    }
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { approval: { execute_command: "ask" } }, dir);
+  const asked = [];
+  const events = [];
+  const agent = createAgent({
+    config,
+    onEvent: (event) => events.push(event),
+    approve: async (request) => {
+      asked.push(request);
+      return request.arguments.path === "old.txt";
+    },
+  });
+  assert.equal(agent.requiresApproval("delete_path"), true);
+  assert.equal(agent.requiresApproval("execute_command"), true);
+  assert.equal(agent.requiresApproval("read_file"), false);
+  assert.equal(await agent.run("clean up"), "done");
+
+  assert.deepEqual(
+    asked.map((r) => [r.name, r.summary, r.agentDepth]),
+    [["delete_path", "old.txt", 0], ["delete_path", "keep.txt", 0], ["execute_command", "echo ran", 0]],
+  );
+  await assert.rejects(() => fs.access(path.join(dir, "old.txt")), "approved delete ran");
+  assert.equal(await fs.readFile(path.join(dir, "keep.txt"), "utf8"), "keep", "declined delete did not run");
+
+  const toolMessages = server.requests[1].body.messages.filter((m) => m.role === "tool");
+  assert.equal(toolMessages[0].content, "Deleted file old.txt (3 B).");
+  assert.equal(
+    toolMessages[1].content,
+    "Error: The user declined delete_path (keep.txt). Do not retry the same call. Explain what you intended to do and why, then ask the user how to proceed or continue without it.",
+  );
+  assert.match(toolMessages[2].content, /^Error: The user declined execute_command \(echo ran\)\./);
+
+  const requests = events.filter((e) => e.type === "approval_request");
+  const results = events.filter((e) => e.type === "approval_result");
+  assert.deepEqual(requests.map((e) => e.id), ["d1", "d2", "e1"]);
+  assert.deepEqual(results.map((e) => [e.id, e.approved]), [["d1", true], ["d2", false], ["e1", false]]);
+  assert.ok(events.filter((e) => e.type === "tool_result").every((e) => e.parallel === false), "approval-gated calls run one at a time");
+});
+
+test("without an approve handler, calls that need approval are refused with an explanation; approval: never skips the prompt", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "old.txt"), "old", "utf8");
+  const server = await startMockLlm((body) =>
+    body.messages.some((m) => m.role === "tool")
+      ? textResponse("done")
+      : toolCallsResponse([{ id: "d1", name: "delete_path", arguments: { path: "old.txt" } }]),
+  );
+  t.after(() => server.close());
+
+  const strict = createAgent({ config: await makeConfig(t, server.url, {}, dir) });
+  assert.equal(await strict.run("delete old.txt"), "done");
+  assert.equal(await fs.readFile(path.join(dir, "old.txt"), "utf8"), "old");
+  assert.equal(
+    server.requests[1].body.messages.find((m) => m.role === "tool").content,
+    "Error: delete_path (old.txt) needs the user's approval before it runs, but nobody could be asked (this run has no approval handler). " +
+      "Do not retry it. Tell the user exactly what you wanted to do so they can approve it in an interactive run, allow it with --yes, or set approval.delete_path to \"never\".",
+  );
+
+  const open = createAgent({ config: await makeConfig(t, server.url, { approval: { delete_path: "never" } }, dir), approve: () => assert.fail("must not ask") });
+  assert.equal(open.requiresApproval("delete_path"), false);
+  assert.equal(await open.run("delete old.txt"), "done");
+  await assert.rejects(() => fs.access(path.join(dir, "old.txt")));
+});
+
+test("approval requests from subagents reach the root handler tagged with the subagent id", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "tmp.log"), "x", "utf8");
+  const server = await startMockLlm((body) => {
+    const user = body.messages.find((m) => m.role === "user")?.content ?? "";
+    const done = body.messages.some((m) => m.role === "tool");
+    if (user.includes("SUB:")) {
+      return done ? textResponse(`sub result: ${body.messages.find((m) => m.role === "tool").content}`) : toolCallsResponse([{ id: "s1", name: "delete_path", arguments: { path: "tmp.log" } }]);
+    }
+    return done ? textResponse("main done") : toolCallsResponse([{ id: "m1", name: "delegate_to_subagent", arguments: { task: "SUB: remove tmp.log" } }]);
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { subagent: { maxDepth: 2, maxSteps: 4, delegateReads: false } }, dir);
+  const asked = [];
+  const agent = createAgent({
+    config,
+    approve: (request) => {
+      asked.push(request);
+      return true;
+    },
+  });
+  assert.equal(await agent.run("tidy"), "main done");
+  assert.equal(asked.length, 1);
+  assert.equal(asked[0].name, "delete_path");
+  assert.equal(asked[0].subagentId, "sub-1");
+  assert.equal(asked[0].agentDepth, 1);
+  await assert.rejects(() => fs.access(path.join(dir, "tmp.log")));
+});
+
+test("project map: pinned after the instructions, rebuilt from disk on every run, dropped by reset() and failed first runs", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.mkdir(path.join(dir, "src"));
+  await fs.writeFile(path.join(dir, "src/a.js"), "export {};\n", "utf8");
+  await fs.writeFile(path.join(dir, "rules.md"), "RULES", "utf8");
+  let fail = false;
+  const server = await startMockLlm((body) => {
+    if (fail) return { status: 500, body: { error: { message: "boom" } } };
+    const user = body.messages.filter((m) => m.role === "user").at(-1).content;
+    if (user === "create") {
+      const tools = body.messages.filter((m) => m.role === "tool");
+      if (tools.length === 0) return toolCallsResponse([{ id: "w1", name: "create_or_edit_file", arguments: { path: "src/b.js", content: "export {};\n" } }]);
+    }
+    return textResponse(`ok: ${user}`);
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { instructions: ["rules.md"], projectMap: { enabled: true, maxTokens: 500 } }, dir);
+  const events = [];
+  const agent = createAgent({ config, onEvent: (e) => events.push(e) });
+  assert.equal(agent.projectMap, null);
+
+  assert.equal(await agent.run("first"), "ok: first");
+  const first = server.requests[0].body.messages;
+  assert.equal(first[0].role, "system");
+  assert.equal(first[0].content, "RULES");
+  assert.equal(first[1].role, "system");
+  assert.match(first[1].content, /^\[project map — a snapshot of the workspace/);
+  assert.match(first[1].content, /Instruction files in effect: rules\.md/);
+  assert.match(first[1].content, /src\/\n  a\.js/);
+  assert.doesNotMatch(first[1].content, /b\.js/);
+  assert.equal(first[2].role, "user");
+  assert.equal(first[2].content, "first");
+  assert.ok(agent.projectMap.tokens <= 500);
+  let mapEvents = events.filter((e) => e.type === "project_map");
+  assert.equal(mapEvents.length, 1);
+  assert.equal(mapEvents[0].ok, true);
+  assert.equal(mapEvents[0].changed, true);
+  assert.equal(mapEvents[0].files, 2);
+
+  // Second run: the file created by the model shows up; the pinned message is
+  // replaced in place (still exactly one map, right after the instructions).
+  assert.equal(await agent.run("create"), "ok: create");
+  assert.equal(await agent.run("third"), "ok: third");
+  const third = server.requests.at(-1).body.messages;
+  assert.equal(third.filter((m) => m.role === "system" && m.content.startsWith("[project map")).length, 1);
+  assert.match(third[1].content, /src\/\n  a\.js\n  b\.js/);
+  assert.equal(third.filter((m) => m.role === "user").length, 3, "history is kept across runs");
+  mapEvents = events.filter((e) => e.type === "project_map");
+  assert.deepEqual(mapEvents.map((e) => e.changed), [true, false, true]);
+
+  // reset() drops the map; a failed first run rolls it back too.
+  agent.reset();
+  assert.equal(agent.projectMap, null);
+  fail = true;
+  await assert.rejects(() => agent.run("fails"), LlmError);
+  assert.deepEqual(agent.messages, []);
+  assert.equal(agent.projectMap, null);
+  fail = false;
+  assert.equal(await agent.run("again"), "ok: again");
+  const again = server.requests.at(-1).body.messages;
+  assert.equal(again[1].role, "system");
+  assert.match(again[1].content, /^\[project map/);
+  assert.equal(again.filter((m) => m.role === "user").length, 1);
+
+  // Disabled: no system message, no event. Nested agents never pin a map.
+  const offConfig = await makeConfig(t, server.url, {}, dir);
+  const offEvents = [];
+  const off = createAgent({ config: offConfig, onEvent: (e) => offEvents.push(e) });
+  await off.run("plain");
+  assert.ok(server.requests.at(-1).body.messages.every((m) => !String(m.content).startsWith("[project map")));
+  assert.equal(offEvents.filter((e) => e.type === "project_map").length, 0);
+  const nested = createAgent({ config, depth: 1, onEvent: (e) => offEvents.push(e) });
+  await nested.run("sub");
+  assert.ok(server.requests.at(-1).body.messages.every((m) => !String(m.content).startsWith("[project map")));
+});
+
+test("read coverage is session-scoped: refusals carry across runs, reset() clears them, a changed file is readable again", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "notes.txt"), "line one\nline two\n", "utf8");
+  const server = await startMockLlm((body) => {
+    const lastUser = body.messages.findLastIndex((m) => m.role === "user");
+    const user = body.messages[lastUser].content;
+    const tools = body.messages.slice(lastUser).filter((m) => m.role === "tool");
+    if (tools.length === 0) return toolCallsResponse([{ id: `c-${user}`, name: "read_file", arguments: { path: "notes.txt", offset: 1, limit: 50 } }]);
+    return textResponse(tools[0].content);
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { subagent: { delegateReads: false } }, dir);
+  const agent = createAgent({ config });
+  assert.equal(await agent.run("one"), "line one\nline two");
+  // Second prompt, same conversation: the full result is still in the history, so the re-read is refused.
+  const second = await agent.run("two");
+  assert.match(second, /^Error: lines 1-2 of notes\.txt were already returned in full by earlier read_file calls in this conversation/);
+
+  // After a change the file is new again.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await fs.writeFile(path.join(dir, "notes.txt"), "line one\nline two\nline three\n", "utf8");
+  assert.equal(await agent.run("three"), "line one\nline two\nline three");
+  assert.match(await agent.run("three-again"), /^Error: lines 1-3 of notes\.txt were already returned/);
+
+  // /new (reset) starts over.
+  agent.reset();
+  assert.equal(await agent.run("four"), "line one\nline two\nline three");
+});
+
+test("permissions: deny refuses without running (and hides paths from map/list/search), ask routes to the approve handler with the rule, allow skips the per-tool approval", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.mkdir(path.join(dir, "src"));
+  await fs.mkdir(path.join(dir, "secrets"));
+  await fs.mkdir(path.join(dir, "deploy/config/prod"), { recursive: true });
+  await fs.writeFile(path.join(dir, ".env"), "SECRET=1\n", "utf8");
+  await fs.writeFile(path.join(dir, "secrets/key.pem"), "KEY\n", "utf8");
+  await fs.writeFile(path.join(dir, "deploy/config/prod/app.yml"), "prod: true\n", "utf8");
+  await fs.writeFile(path.join(dir, "src/index.js"), "export const SECRET = 1;\n", "utf8");
+  await fs.writeFile(path.join(dir, "README.md"), "SECRET docs\n", "utf8");
+  let calls = 0;
+  const server = await startMockLlm(() => {
+    calls += 1;
+    if (calls === 1) {
+      return toolCallsResponse([
+        { id: "r1", name: "read_file", arguments: { path: ".env" } },
+        { id: "r2", name: "read_file", arguments: { path: "secrets/key.pem", offset: 1, limit: 1 } },
+        { id: "r3", name: "read_file", arguments: { path: "README.md" } },
+        { id: "l1", name: "list_files", arguments: { depth: 4 } },
+        { id: "l2", name: "list_files", arguments: { path: "secrets" } },
+        { id: "s1", name: "search", arguments: { pattern: "SECRET" } },
+        { id: "s2", name: "search", arguments: { path: "deploy/config/prod", pattern: "prod" } },
+      ]);
+    }
+    if (calls === 2) {
+      return toolCallsResponse([
+        { id: "w1", name: "create_or_edit_file", arguments: { path: "src/new.js", content: "ok\n" } },
+        { id: "w2", name: "create_or_edit_file", arguments: { path: "deploy/config/prod/app.yml", content: "hacked\n" } },
+        { id: "w3", name: "create_or_edit_file", arguments: { path: "notes.md", content: "asked\n" } },
+        { id: "c1", name: "execute_command", arguments: { command: "echo npm run test" } },
+        { id: "c2", name: "execute_command", arguments: { command: "echo git commit -m x" } },
+        { id: "c3", name: "execute_command", arguments: { command: "cd src && git push origin main" } },
+        { id: "c4", name: "execute_command", arguments: { command: "cat .env" } },
+      ]);
+    }
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(
+    t,
+    server.url,
+    {
+      subagent: { delegateReads: false },
+      approval: { create_or_edit_file: "ask", execute_command: "never" },
+      commandPolicy: { fileReads: "allow" },
+      projectMap: { enabled: true },
+      permissions: {
+        allow: ["Bash(echo npm run test *)", "Edit(src/**)"],
+        ask: ["Bash(echo git commit *)"],
+        deny: ["Read(.env)", "Read(./secrets/**)", "Read(./deploy/config/prod/**)", "Edit(./deploy/config/prod/**)", "Bash(git push *)"],
+      },
+    },
+    dir,
+  );
+  const asked = [];
+  const events = [];
+  const agent = createAgent({
+    config,
+    onEvent: (e) => events.push(e),
+    approve: async (request) => {
+      asked.push(request);
+      return request.name === "execute_command";
+    },
+  });
+  assert.equal(agent.permissions.count, 8);
+  assert.equal(await agent.run("go"), "done");
+
+  // Pinned map: denied paths are absent.
+  const map = server.requests[0].body.messages.find((m) => m.role === "system" && m.content.startsWith("[project map")).content;
+  assert.doesNotMatch(map, /\.env|secrets|prod/);
+  assert.match(map, /deploy\/\n  config\/\n/);
+  assert.match(map, /src\/\n  index\.js\nREADME\.md/);
+
+  const results1 = Object.fromEntries(server.requests[1].body.messages.filter((m) => m.role === "tool").map((m) => [m.tool_call_id, m.content]));
+  assert.equal(
+    results1.r1,
+    "Error: read_file (.env) is denied by the permissions configuration (rule Read(.env)). Do not retry it and do not try to reach the same target another way (another tool, a shell command, a copy): it is off-limits. Continue without it, or tell the user what you needed and why.",
+  );
+  assert.match(results1.r2, /^Error: read_file \(secrets\/key\.pem \(lines 1-1\)\) is denied by the permissions configuration \(rule Read\(\.\/secrets\/\*\*\)\)/);
+  assert.equal(results1.r3, "SECRET docs\n");
+  assert.doesNotMatch(results1.l1, /\.env|secrets|prod/);
+  assert.match(results1.l1, /deploy\/\n  config\/\nsrc\/\n  index\.js/);
+  assert.match(results1.l2, /^Error: list_files \(secrets\) is denied by the permissions configuration \(rule Read\(\.\/secrets\/\*\*\)\)/);
+  assert.match(results1.s1, /README\.md:1/);
+  assert.match(results1.s1, /src\/index\.js:1/);
+  assert.doesNotMatch(results1.s1, /\.env|key\.pem/);
+  assert.match(results1.s2, /^Error: search \(.*deploy\/config\/prod.*\) is denied by the permissions configuration \(rule Read\(\.\/deploy\/config\/prod\/\*\*\)\)/);
+
+  const results2 = Object.fromEntries(server.requests[2].body.messages.filter((m) => m.role === "tool").map((m) => [m.tool_call_id, m.content]));
+  assert.equal(results2.w1, "Created src/new.js (3 bytes).", "Edit(src/**) allow skips approval.create_or_edit_file: ask");
+  assert.match(results2.w2, /^Error: create_or_edit_file \(deploy\/config\/prod\/app\.yml .*\) is denied by the permissions configuration \(rule Edit\(\.\/deploy\/config\/prod\/\*\*\)\)/);
+  assert.match(results2.w3, /^Error: The user declined create_or_edit_file \(notes\.md/, "unmatched edits still follow approval.create_or_edit_file");
+  assert.match(results2.c1, /stdout:\nnpm run test/);
+  assert.match(results2.c2, /stdout:\ngit commit -m x/, "ask rule: approved by the handler");
+  assert.match(results2.c3, /^Error: execute_command \(cd src && git push origin main\) is denied by the permissions configuration \(rule Bash\(git push \*\)\)/);
+  assert.match(results2.c4, /^Error: execute_command \(cat \.env\) is denied by the permissions configuration \(rule Read\(\.env\)\)/);
+  assert.equal(await fs.readFile(path.join(dir, "deploy/config/prod/app.yml"), "utf8"), "prod: true\n");
+  await assert.rejects(() => fs.access(path.join(dir, "notes.md")));
+
+  // Only two prompts: the ask rule (with its rule) and the per-tool approval.
+  assert.deepEqual(asked.map((r) => [r.name, r.summary, r.rule ?? null]), [
+    ["create_or_edit_file", "notes.md (write, 6 chars)", null],
+    ["execute_command", "echo git commit -m x", "Bash(echo git commit *)"],
+  ]);
+  const denied = events.filter((e) => e.type === "permission_denied");
+  assert.deepEqual(
+    denied.map((e) => [e.name, e.rule, e.action, e.target]),
+    [
+      ["read_file", "Read(.env)", "Read", ".env"],
+      ["read_file", "Read(./secrets/**)", "Read", "secrets/key.pem"],
+      ["list_files", "Read(./secrets/**)", "Read", "secrets/"],
+      ["search", "Read(./deploy/config/prod/**)", "Read", "deploy/config/prod/"],
+      ["create_or_edit_file", "Edit(./deploy/config/prod/**)", "Edit", "deploy/config/prod/app.yml"],
+      ["execute_command", "Bash(git push *)", "Bash", "git push origin main"],
+      ["execute_command", "Read(.env)", "Read", ".env"],
+    ],
+  );
+  const askEvents = events.filter((e) => e.type === "approval_request");
+  assert.equal(askEvents.find((e) => e.name === "execute_command").rule, "Bash(echo git commit *)");
+  assert.equal(events.find((e) => e.type === "approval_result" && e.name === "execute_command").rule, "Bash(echo git commit *)");
+  // Tools an ask rule may route to the prompt run serially; read_file stays parallel.
+  const toolCalls = events.filter((e) => e.type === "tool_call");
+  assert.equal(toolCalls.find((e) => e.id === "r3").parallel, true);
+  assert.equal(toolCalls.find((e) => e.id === "c1").parallel, false);
+});
+
+test("permissions: subagents inherit the rules; without an approve handler ask rules decline with the rule named", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, ".env"), "SECRET=1\n", "utf8");
+  await fs.writeFile(path.join(dir, "a.txt"), "a\n", "utf8");
+  const server = await startMockLlm((body) => {
+    const user = body.messages.filter((m) => m.role === "user").at(-1)?.content ?? "";
+    const tools = body.messages.filter((m) => m.role === "tool");
+    if (user.includes("SUBAGENT TASK") || user.includes("read the env")) {
+      if (tools.length === 0) {
+        return toolCallsResponse([
+          { id: "s1", name: "read_file", arguments: { path: ".env" } },
+          { id: "s2", name: "execute_command", arguments: { command: "echo deploy now" } },
+        ]);
+      }
+      return textResponse(`sub: ${tools.map((m) => m.content.slice(0, 90)).join(" | ")}`);
+    }
+    if (tools.length === 0) return toolCallsResponse([{ id: "d1", name: "delegate_to_subagent", arguments: { task: "read the env" } }]);
+    return textResponse(tools[0].content);
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(
+    t,
+    server.url,
+    { permissions: { deny: ["Read(.env)"], ask: ["Bash(echo deploy *)"] } },
+    dir,
+  );
+  const agent = createAgent({ config });
+  const answer = await agent.run("go");
+  assert.match(answer, /sub: Error: read_file \(\.env\) is denied by the permissions configuration/);
+  assert.match(answer, /Error: execute_command \(echo deploy now\) needs the user's approval before/);
+  const subResult = server.requests.find((r) => r.body.messages.some((m) => m.role === "tool" && m.tool_call_id === "s2")).body.messages.find((m) => m.tool_call_id === "s2").content;
+  assert.match(subResult, /nobody could be asked \(this run has no approval handler\)\. Do not retry it\. .* allow it with --yes, or change the permissions rule Bash\(echo deploy \*\)\.$/);
 });

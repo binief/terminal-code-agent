@@ -38,6 +38,14 @@ export function summarizeToolCall(name, args = {}) {
       }
       return path;
     }
+    case "list_files": {
+      const where = typeof a.path === "string" && a.path !== "." ? clip(a.path, 60) : "workspace";
+      const depth = Number.isInteger(a.depth) ? ` depth=${a.depth}` : "";
+      const glob = a.glob ? ` glob=${clip(a.glob, 30)}` : "";
+      return `${where}${depth}${glob}`;
+    }
+    case "delete_path":
+      return `${clip(a.path ?? "", 80)}${a.recursive === true ? " (recursive)" : ""}`;
     case "create_or_edit_file": {
       const path = clip(a.path, 60);
       if (typeof a.content === "string") {
