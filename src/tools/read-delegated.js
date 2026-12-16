@@ -1,6 +1,6 @@
 import { ToolError } from "../errors.js";
 import { estimateTokens, CHARS_PER_TOKEN } from "../context.js";
-import { loadTextFile } from "./file-tools.js";
+import { formatReadOutput, loadTextFile } from "./file-tools.js";
 import { relativeToWorkspace, resolveWorkspacePath, truncateOutput } from "./paths.js";
 
 const MAX_PATHS = 8;
@@ -215,21 +215,66 @@ export function createDelegatedReadFileTool({ config, readWithSubagent }) {
     return { relPath, totalLines: file.totalLines, report };
   }
 
+  /**
+   * Exact line range, read directly (no subagent): the caller said precisely
+   * which lines it needs, so it gets them verbatim and untruncated. Only an
+   * open-ended range (offset without limit) is capped with a continue marker.
+   */
+  async function readRange(rawPath, offsetRaw, limitRaw) {
+    if (offsetRaw !== undefined && (!Number.isInteger(offsetRaw) || offsetRaw < 1)) {
+      throw new ToolError("Invalid offset: expected a positive integer (1-based line number).");
+    }
+    if (limitRaw !== undefined && (!Number.isInteger(limitRaw) || limitRaw < 1)) {
+      throw new ToolError("Invalid limit: expected a positive integer.");
+    }
+    const absolutePath = resolveWorkspacePath(config.workspace, rawPath, "path");
+    const relPath = relativeToWorkspace(config.workspace, absolutePath);
+    const file = await loadCached(absolutePath, rawPath);
+    const start = (offsetRaw ?? 1) - 1;
+    if (start >= file.totalLines) {
+      throw new ToolError(
+        file.totalLines === 0
+          ? `offset ${offsetRaw} is past the end of file: ${relPath} is empty.`
+          : `offset ${offsetRaw} is past the end of file: ${relPath} has ${file.totalLines} line${file.totalLines === 1 ? "" : "s"}.`,
+      );
+    }
+    const end = limitRaw !== undefined ? Math.min(start + limitRaw, file.totalLines) : file.totalLines;
+    const lines = file.lines.slice(start, end);
+    const formatted = formatReadOutput(lines, {
+      firstLineNo: start + 1,
+      totalLines: file.totalLines,
+      maxChars: limitRaw !== undefined ? Infinity : config.maxToolOutputChars,
+    });
+    const last = start + formatted.lines;
+    return `${relPath}: lines ${start + 1}-${last} of ${file.totalLines}\n${formatted.text}`;
+  }
+
   return {
     name: "read_file",
     parallelSafe: true,
     delegated: true,
     description:
-      "Read one or more text files inside the workspace through a reader subagent. State a precise `purpose`: what you need " +
-      "to know, or which exact text you need. The subagent reads the whole file (however large) and returns ONLY the details " +
-      "relevant to that purpose, with line numbers, so the file does not enter your context. When you intend to edit, ask for " +
-      "the exact current text verbatim (e.g. \"return the exact text of function foo\") so old_text matches. Pass `paths` to read " +
-      "several files for the same purpose in parallel. Each file is read once: do not repeat an identical read of an unchanged file; " +
-      "ask with a different purpose instead.",
+      "Read text files inside the workspace. Two modes. (1) With `offset` and `limit`: returns exactly those lines of one file, " +
+      "verbatim and never truncated — use this for the specific lines you need (e.g. a function before editing it; line numbers " +
+      "come from search results or earlier reports). (2) With a `purpose`: a reader subagent reads the whole file (however large) " +
+      "and returns ONLY the details relevant to that purpose, with line numbers, so the file does not enter your context; when you " +
+      "intend to edit, ask for the exact current text verbatim (e.g. \"return the exact text of function foo\") so old_text matches. " +
+      "Pass `paths` to read several files for the same purpose in parallel. Each file is read once per purpose: do not repeat an " +
+      "identical read of an unchanged file. Never read files through execute_command (cat, sed, type, python -c …).",
     parameters: {
       type: "object",
       properties: {
         path: { type: "string", description: "Path to the file, relative to the workspace root or absolute inside it." },
+        offset: {
+          type: "integer",
+          minimum: 1,
+          description: "1-based first line to return. With `limit`, the exact range is returned verbatim (no subagent, no truncation).",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          description: "Number of lines to return starting at `offset`. Omit to read from `offset` to the end of the file.",
+        },
         paths: {
           type: "array",
           items: { type: "string" },
@@ -240,16 +285,25 @@ export function createDelegatedReadFileTool({ config, readWithSubagent }) {
         purpose: {
           type: "string",
           description:
-            "Exactly what you need from the file(s): a question to answer, the symbols/sections to extract, or the exact text to quote verbatim.",
+            "What you need from the file(s): a question to answer, the symbols/sections to extract, or the exact text to quote verbatim. Required unless offset/limit are given.",
         },
       },
-      required: ["purpose"],
+      required: [],
       additionalProperties: false,
     },
     async execute(args, options = {}) {
       const purpose = typeof args?.purpose === "string" ? args.purpose.trim() : "";
+      const hasRange = args?.offset !== undefined || args?.limit !== undefined;
+      if (hasRange) {
+        if (args?.paths !== undefined) throw new ToolError("offset/limit read one file: pass `path`, not `paths`.");
+        const { paths } = normalizePaths(args);
+        return readRange(paths[0], args.offset, args.limit);
+      }
       if (purpose.length === 0) {
-        throw new ToolError("Invalid purpose: say what you need from the file (a question, the symbols to extract, or the exact text to quote).");
+        throw new ToolError(
+          "Invalid purpose: say what you need from the file (a question, the symbols to extract, or the exact text to quote), " +
+            "or pass offset and limit to get an exact line range.",
+        );
       }
       const { paths, multiple } = normalizePaths(args);
       const unique = [...new Set(paths)];

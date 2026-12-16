@@ -1171,3 +1171,30 @@ test("CLI prefers config.local.json (git-ignored) over config.json when no --con
   const viaEnv = await runCli(["--once", "go"], { cwd: dir, env: { TERMINAL_CODE_AGENT_CONFIG: "other.json" } });
   assert.equal(viaEnv.stdout, "model=env\n");
 });
+
+test("CLI shows loop-guard notes (shell file reads, repeated identical calls) as short status lines", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "app.py"), "x = 1\n", "utf8");
+  const steps = [
+    toolCallsResponse([{ id: "c1", name: "execute_command", arguments: { command: "cat app.py" } }]),
+    toolCallsResponse([{ id: "c2", name: "execute_command", arguments: { command: "sed -n '1,1p' app.py" } }]),
+    toolCallsResponse([{ id: "c3", name: "execute_command", arguments: { command: "cat app.py" } }]),
+  ];
+  const server = await startMockLlm((body) => {
+    const done = body.messages.filter((m) => m.role === "tool").length;
+    return done < steps.length ? steps[done] : textResponse("done");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { enabled: false } }), "utf8");
+
+  const result = await runCli(["--once", "go"], { cwd: dir, env: { NO_COLOR: "1", FORCE_COLOR: undefined } });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, "done\n");
+  assert.match(result.stderr, /· execute_command: cat app\.py\n  · reading files via cat wastes steps and loses line addressing\. read_file with `path`, `off…\n/);
+  assert.match(result.stderr, /· execute_command: sed -n '1,1p' app\.py\n  · reading files via sed/);
+  assert.match(result.stderr, /· execute_command: cat app\.py\n  ↻ app\.py has now been read 3 times through shell commands \(cat\), in overlapping or repeated slices\. Stop paging through it this way/);
+
+  const verbose = await runCli(["--once", "-v", "go"], { cwd: dir, env: { NO_COLOR: "1", FORCE_COLOR: undefined } });
+  assert.match(verbose.stderr, /\[tool\] execute_command loop guard: hint: reading files via cat/);
+  assert.match(verbose.stderr, /\[tool\] execute_command loop guard: loop guard: app\.py has now been read 3 times/);
+});
