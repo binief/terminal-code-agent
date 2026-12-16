@@ -31,6 +31,7 @@ export function createExecuteCommandTool({ config, delegatedReads = false }) {
   if (policy.fileReads !== "allow") excluded.push("reading files (cat, type, head, tail, sed -n, Get-Content, python -c \"print(open(f).read())\" …) — use read_file");
   if (policy.fileWrites !== "allow") excluded.push("writing or editing files (echo > f, tee, sed -i, Set-Content, Out-File, python/node one-liners that open files for writing …) — use create_or_edit_file");
   if (policy.search !== "allow") excluded.push("searching file contents or names (grep, rg, findstr, Select-String, git grep, find -name …) — use search");
+  if (policy.listing !== "allow") excluded.push("listing directories (ls, dir, tree, find, Get-ChildItem …) — use list_files");
   const blocked = Object.entries(policy).filter(([, action]) => action === "block").map(([kind]) => kind);
   return {
     name: "execute_command",

@@ -23,7 +23,8 @@
   "commandPolicy": {
     "fileReads": "block",
     "fileWrites": "block",
-    "search": "warn"
+    "search": "warn",
+    "listing": "block"
   },
   "loopGuard": {
     "maxUnproductiveCalls": 10

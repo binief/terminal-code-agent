@@ -61,7 +61,7 @@ test("classifyCommand sorts shell commands into file reads, file writes, searche
     `node -e "console.log(require('./package.json').version)"`,
     "git status",
     "git diff HEAD~1 -- app.py",
-    "ls -la",
+    "lsof -i :3000",
     "python manage.py migrate",
     "pip install -r requirements.txt",
     "echo $PATH",
@@ -72,7 +72,7 @@ test("classifyCommand sorts shell commands into file reads, file writes, searche
 });
 
 test("applyCommandPolicy blocks, warns, or allows per kind and names the right tool", () => {
-  assert.deepEqual(DEFAULT_COMMAND_POLICY, { fileReads: "block", fileWrites: "block", search: "warn" });
+  assert.deepEqual(DEFAULT_COMMAND_POLICY, { fileReads: "block", fileWrites: "block", search: "warn", listing: "block" });
   assert.deepEqual(applyCommandPolicy("npm test", DEFAULT_COMMAND_POLICY), { action: "allow" });
 
   const read = applyCommandPolicy("cat app.py", DEFAULT_COMMAND_POLICY, { delegatedReads: true });
@@ -112,7 +112,8 @@ test("execute_command enforces the command policy and describes its exclusions",
 
   // Defaults: reads and writes are refused with the right tool named; searches run with a note.
   const strict = await toolsFor();
-  assert.match(strict.description, /NOT for: reading files \(cat, type, head.*— use read_file; writing or editing files .*— use create_or_edit_file; searching file contents or names .*— use search\. Such commands are refused/);
+  assert.match(strict.description, /NOT for: reading files \(cat, type, head.*— use read_file; writing or editing files .*— use create_or_edit_file; searching file contents or names .*— use search; listing directories \(ls, dir, tree, find, Get-ChildItem …\) — use list_files\. Such commands are refused/);
+  await assert.rejects(() => strict.execute({ command: "ls -la" }), /not for listing directories\. Use list_files instead: list_files \{ path\?, depth\?, glob\? \} returns an indented tree.*Blocked by commandPolicy\.listing: "block"/);
   await assert.rejects(() => strict.execute({ command: "cat app.py" }), /not for reading files \(app\.py\)\. Use read_file instead.*Blocked by commandPolicy\.fileReads/);
   await assert.rejects(() => strict.execute({ command: `echo "y = 2" >> app.py` }), /not for writing or editing files \(app\.py\)\. Use create_or_edit_file/);
   assert.equal(await fs.readFile(path.join(workspace, "app.py"), "utf8"), "x = 1\n", "a blocked write must not touch the file");
@@ -122,13 +123,15 @@ test("execute_command enforces the command policy and describes its exclusions",
   assert.match(ran, /^exit_code: 0\nstdout:\nhello$/);
 
   // warn: runs, note appended. allow: silent, description drops the exclusion.
-  const lenient = await toolsFor({ fileReads: "warn", fileWrites: "allow", search: "allow" });
+  const lenient = await toolsFor({ fileReads: "warn", fileWrites: "allow", search: "allow", listing: "warn" });
   assert.match(lenient.description, /NOT for: reading files/);
   assert.ok(!/create_or_edit_file|use search/.test(lenient.description));
+  assert.match(await lenient.execute({ command: "ls" }), /^exit_code: 0\nstdout:\napp\.py\n\n\[policy note: execute_command is not for listing directories\. Use list_files instead.*commandPolicy\.listing is "warn"\.\]$/);
   assert.ok(!/refused/.test(lenient.description));
   const warned = await lenient.execute({ command: "cat app.py" });
   assert.match(warned, /^exit_code: 0\nstdout:\nx = 1\n\n\[policy note: execute_command is not for reading files \(app\.py\)\..*commandPolicy\.fileReads is "warn"\.\]$/);
-  const open = await toolsFor({ fileReads: "allow", fileWrites: "allow", search: "allow" });
+  const open = await toolsFor({ fileReads: "allow", fileWrites: "allow", search: "allow", listing: "allow" });
+  assert.match(await open.execute({ command: "ls" }), /^exit_code: 0\nstdout:\napp\.py$/);
   assert.ok(!/NOT for/.test(open.description));
   assert.match(await open.execute({ command: "cat app.py" }), /^exit_code: 0\nstdout:\nx = 1$/);
 });
@@ -138,19 +141,43 @@ test("commandPolicy config is validated", async (t) => {
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const base = { llm: { url: "http://127.0.0.1:1/v1", model: "m" }, workspace: dir };
   const resolved = await resolveConfig(base, { baseDir: dir });
-  assert.deepEqual(resolved.commandPolicy, { fileReads: "block", fileWrites: "block", search: "warn" });
-  const partial = await resolveConfig({ ...base, commandPolicy: { search: "block" } }, { baseDir: dir });
-  assert.deepEqual(partial.commandPolicy, { fileReads: "block", fileWrites: "block", search: "block" });
+  assert.deepEqual(resolved.commandPolicy, { fileReads: "block", fileWrites: "block", search: "warn", listing: "block" });
+  const partial = await resolveConfig({ ...base, commandPolicy: { search: "block", listing: "warn" } }, { baseDir: dir });
+  assert.deepEqual(partial.commandPolicy, { fileReads: "block", fileWrites: "block", search: "block", listing: "warn" });
   await assert.rejects(
     () => resolveConfig({ ...base, commandPolicy: "strict" }, { baseDir: dir }),
     (e) => e instanceof ConfigError && /commandPolicy must be an object/.test(e.message),
   );
   await assert.rejects(
     () => resolveConfig({ ...base, commandPolicy: { reads: "block" } }, { baseDir: dir }),
-    (e) => e instanceof ConfigError && /unknown key "commandPolicy\.reads"\. Allowed keys: fileReads, fileWrites, search/.test(e.message),
+    (e) => e instanceof ConfigError && /unknown key "commandPolicy\.reads"\. Allowed keys: fileReads, fileWrites, search, listing/.test(e.message),
   );
   await assert.rejects(
     () => resolveConfig({ ...base, commandPolicy: { fileReads: "deny" } }, { baseDir: dir }),
     (e) => e instanceof ConfigError && /commandPolicy\.fileReads must be "block", "warn", or "allow"\. Received "deny"/.test(e.message),
   );
+});
+
+test("classifyCommand recognizes directory listings and leaves searches, reads and programs alone", () => {
+  const listing = (command) => classifyCommand(command);
+  assert.deepEqual(listing("ls -la src"), { kind: "listing", paths: ["src"], via: "ls" });
+  assert.deepEqual(listing("dir /b"), { kind: "listing", paths: [], via: "dir" });
+  assert.deepEqual(listing("tree src | head -50"), { kind: "listing", paths: ["src"], via: "tree" });
+  assert.deepEqual(listing("find . -type f"), { kind: "listing", paths: ["."], via: "find" });
+  assert.deepEqual(listing("Get-ChildItem -Recurse src"), { kind: "listing", paths: ["src"], via: "Get-ChildItem" });
+  assert.deepEqual(listing("gci"), { kind: "listing", paths: [], via: "Get-ChildItem" });
+  assert.deepEqual(listing("cd src && ls"), { kind: "listing", paths: [], via: "ls" });
+  assert.equal(listing("ls | wc -l").kind, "listing");
+  // Searches stay searches; real programs are not listings.
+  assert.equal(listing("find . -name '*.py'").kind, "search");
+  assert.equal(listing("Get-ChildItem -Recurse -Filter *.py").kind, "search");
+  assert.equal(listing("npm ls"), null);
+  assert.equal(listing("ls src | xargs wc -l"), null);
+  assert.equal(listing("lsof -i :3000"), null);
+  assert.equal(listing("dirname foo/bar"), null);
+  assert.equal(classifyCommand("cat app.py").kind, "fileReads");
+  assert.equal(DEFAULT_COMMAND_POLICY.listing, "block");
+  const decision = applyCommandPolicy("ls -la", undefined);
+  assert.equal(decision.action, "block");
+  assert.equal(decision.tool, "list_files");
 });

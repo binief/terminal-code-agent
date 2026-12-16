@@ -336,7 +336,7 @@ test("agent reports LLM errors and validates the task", async (t) => {
   assert.throws(() => new Agent(), /requires a resolved config/);
 });
 
-test("agent passes tool definitions with the five requested tools on every request", async (t) => {
+test("agent passes tool definitions with the six requested tools on every request", async (t) => {
   const server = await startMockLlm(() => textResponse("ok"));
   t.after(() => server.close());
   const config = await makeConfig(t, server.url);
@@ -346,6 +346,7 @@ test("agent passes tool definitions with the five requested tools on every reque
     "create_or_edit_file",
     "delegate_to_subagent",
     "execute_command",
+    "list_files",
     "read_file",
     "search",
   ]);
@@ -881,12 +882,12 @@ test("subagent.enabled: false removes the delegation tool and disables runSubage
   const agent = createAgent({ config });
   assert.deepEqual(
     agent.tools.map((tool) => tool.name),
-    ["read_file", "create_or_edit_file", "search", "execute_command"],
+    ["read_file", "create_or_edit_file", "search", "list_files", "execute_command"],
   );
   await agent.run("hello");
   assert.deepEqual(
     server.requests[0].body.tools.map((tool) => tool.function.name).sort(),
-    ["create_or_edit_file", "execute_command", "read_file", "search"],
+    ["create_or_edit_file", "execute_command", "list_files", "read_file", "search"],
   );
   await assert.rejects(() => agent.runSubagent("task", 1), /Subagents are disabled/);
   await assert.rejects(() => agent.runSubagents(["a"], 1), /Subagents are disabled/);

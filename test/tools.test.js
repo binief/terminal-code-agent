@@ -26,15 +26,15 @@ function toolByName(tools, name) {
   return tools.find((tool) => tool.name === name);
 }
 
-test("exactly five tools are exposed with OpenAI-compatible schemas", async (t) => {
+test("exactly six tools are exposed with OpenAI-compatible schemas", async (t) => {
   const workspace = await makeWorkspace(t);
   const tools = createTools({ config: makeConfig(workspace), runSubagent: async () => "ok" });
   assert.deepEqual(
     tools.map((tool) => tool.name),
-    ["read_file", "create_or_edit_file", "search", "execute_command", "delegate_to_subagent"],
+    ["read_file", "create_or_edit_file", "search", "list_files", "execute_command", "delegate_to_subagent"],
   );
   const openAi = toOpenAiTools(tools);
-  assert.equal(openAi.length, 5);
+  assert.equal(openAi.length, 6);
   for (const entry of openAi) {
     assert.equal(entry.type, "function");
     assert.equal(typeof entry.function.description, "string");
@@ -357,7 +357,7 @@ test("runTool wraps errors and validates tool arguments", async (t) => {
 
   const unknown = await runTool(tools, "delete_everything", {});
   assert.equal(unknown.ok, false);
-  assert.match(unknown.output, /Unknown tool "delete_everything".*read_file, create_or_edit_file, search, execute_command, delegate_to_subagent/);
+  assert.match(unknown.output, /Unknown tool "delete_everything".*read_file, create_or_edit_file, search, list_files, execute_command, delegate_to_subagent/);
 
   const parseError = await runTool(tools, "read_file", { __parseError: "Invalid JSON in tool arguments: {" });
   assert.deepEqual(parseError, { ok: false, output: "Invalid JSON in tool arguments: {" });
@@ -418,4 +418,56 @@ test("create_or_edit_file matches old_text across LF/CRLF, keeps the file's line
   assert.equal(detectLineEnding("a\nb"), "\n");
   assert.equal(detectLineEnding("plain"), null);
   assert.equal(normalizeLineEndings("a\r\nb\rc\nd", "\r\n"), "a\r\nb\r\nc\r\nd");
+});
+
+test("list_files renders an indented tree with sizes, skips dependency dirs, honors depth/glob/include/maxEntries, and refuses files", async (t) => {
+  const workspace = await makeWorkspace(t);
+  const write = (rel, content = "x") => fs.mkdir(path.dirname(path.join(workspace, rel)), { recursive: true }).then(() => fs.writeFile(path.join(workspace, rel), content, "utf8"));
+  await write("README.md", "hello");
+  await write("src/app.py", "a".repeat(2048));
+  await write("src/util/helpers.py", "b".repeat(100));
+  await write("src/util/deep/inner.py");
+  await write("tests/test_app.py");
+  await write("node_modules/pkg/index.js");
+  await write(".git/HEAD");
+  const tools = createTools({ config: makeConfig(workspace), runSubagent: async () => "" });
+  const list = toolByName(tools, "list_files");
+  assert.equal(list.parallelSafe, true);
+
+  assert.equal(
+    await list.execute({}),
+    [
+      "workspace root (depth 2): 3 files, 5 directories shown",
+      ".git/ (skipped)",
+      "node_modules/ (skipped)",
+      "src/",
+      "  util/ (2 files, 1 dir; not expanded — raise depth or list this path)",
+      "  app.py  2.0 KB",
+      "tests/",
+      "  test_app.py  1 B",
+      "README.md  5 B",
+    ].join("\n"),
+  );
+  // depth 1: only the directory's own entries; depth 3 expands util/ too.
+  assert.match(await list.execute({ path: "src", depth: 1 }), /^src\/ \(depth 1\): 1 file, 1 directory shown\nutil\/ \(2 files, 1 dir; not expanded[^\n]*\napp\.py  2\.0 KB$/);
+  assert.match(await list.execute({ path: "src", depth: 3 }), /^src\/ \(depth 3\): 3 files, 2 directories shown\nutil\/\n  deep\/\n    inner\.py  1 B\n  helpers\.py  100 B\napp\.py  2\.0 KB$/);
+  // glob keeps only matching files and the directories that contain them.
+  assert.equal(
+    await list.execute({ glob: "**/*.py", depth: 5 }),
+    "workspace root (depth 5, glob \"**/*.py\"): 4 files, 4 directories shown\nsrc/\n  util/\n    deep/\n      inner.py  1 B\n    helpers.py  100 B\n  app.py  2.0 KB\ntests/\n  test_app.py  1 B",
+  );
+  assert.equal(await list.execute({ glob: "*.rs" }), "workspace root (depth 2, glob \"*.rs\"): 0 files, 0 directories shown\n(no files match)");
+  // include expands a normally skipped directory.
+  assert.match(await list.execute({ include: ["node_modules"] }), /\nnode_modules\/\n  pkg\/ \(1 file; not expanded/);
+  // maxEntries caps the listing with a pointer.
+  assert.match(await list.execute({ maxEntries: 3 }), /^workspace root[^\n]*\n\.git\/ \(skipped\)\nnode_modules\/ \(skipped\)\nsrc\/\n… \(listing stopped at 3 entries; narrow with path, glob or depth, or raise maxEntries\)$/);
+  // Validation.
+  await assert.rejects(() => list.execute({ path: "README.md" }), /Not a directory: README\.md \(use read_file for files\)/);
+  await assert.rejects(() => list.execute({ path: "missing" }), /Directory not found: missing/);
+  await assert.rejects(() => list.execute({ path: "../" }), /outside the workspace/);
+  await assert.rejects(() => list.execute({ depth: 0 }), /Invalid depth/);
+  await assert.rejects(() => list.execute({ glob: "" }), /Invalid glob/);
+  await assert.rejects(() => list.execute({ include: "dist" }), /Invalid include/);
+  await fs.mkdir(path.join(workspace, "empty"));
+  assert.equal(await list.execute({ path: "empty" }), "empty/ (depth 2): 0 files, 0 directories shown\n(empty directory)");
 });

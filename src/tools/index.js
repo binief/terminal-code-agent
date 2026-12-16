@@ -1,6 +1,7 @@
 import { ToolError } from "../errors.js";
 import { createReadFileTool, createCreateOrEditFileTool } from "./file-tools.js";
 import { createSearchTool } from "./search.js";
+import { createListFilesTool } from "./list-files.js";
 import { createExecuteCommandTool } from "./shell.js";
 import { createDelegateTool } from "./subagent.js";
 import { createDelegatedReadFileTool } from "./read-delegated.js";
@@ -8,9 +9,9 @@ import { createDelegatedReadFileTool } from "./read-delegated.js";
 export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./paths.js";
 
 /**
- * Create the agent's tool set. There are five tools in total, grouped into
- * the categories: read files, create/edit files, search, execute commands,
- * and delegate to subagents.
+ * Create the agent's tool set. There are six tools in total, grouped into
+ * the categories: read files, create/edit files, search, list files,
+ * execute commands, and delegate to subagents.
  *
  * `delegate_to_subagent` is only registered when `config.subagent.enabled` is
  * not `false`; with subagents disabled the agent exposes the four remaining
@@ -27,8 +28,8 @@ export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./pat
  *
  * Each tool carries a `parallelSafe` flag used by the agent to schedule
  * independent calls from the same assistant turn concurrently:
- *   - `read_file`, `search`, `delegate_to_subagent` are read-only / isolated
- *     and may run in parallel;
+ *   - `read_file`, `search`, `list_files`, `delegate_to_subagent` are
+ *     read-only / isolated and may run in parallel;
  *   - `create_or_edit_file` and `execute_command` mutate the workspace and
  *     always run one at a time, in the model's requested order.
  *
@@ -52,6 +53,7 @@ export function createTools({ config, depth = 0, runSubagent, runSubagents, read
     delegateReads ? createDelegatedReadFileTool({ config, readWithSubagent }) : createReadFileTool({ config }),
     createCreateOrEditFileTool({ config }),
     createSearchTool({ config }),
+    createListFilesTool({ config }),
     createExecuteCommandTool({ config, delegatedReads: delegateReads }),
   ];
   if (subagentsEnabled) {

@@ -36,6 +36,7 @@ export {
   COPILOT_GITHUB_TOKEN_ENV,
 } from "./copilot.js";
 export { createTools, toOpenAiTools, runTool } from "./tools/index.js";
+export { createListFilesTool, DEFAULT_SKIP_DIRS } from "./tools/list-files.js";
 export { DEFAULT_READ_PROMPT, createDelegatedReadFileTool, chunkLines } from "./tools/read-delegated.js";
 export { ConfigError, LlmError, ToolError, AgentError } from "./errors.js";
 export { summarizeToolCall, summarizeToolError } from "./format.js";

@@ -17,8 +17,8 @@
 import { detectShellFileRead } from "./loop-guard.js";
 
 export const COMMAND_POLICY_ACTIONS = Object.freeze(["block", "warn", "allow"]);
-export const COMMAND_POLICY_KINDS = Object.freeze(["fileReads", "fileWrites", "search"]);
-export const DEFAULT_COMMAND_POLICY = Object.freeze({ fileReads: "block", fileWrites: "block", search: "warn" });
+export const COMMAND_POLICY_KINDS = Object.freeze(["fileReads", "fileWrites", "search", "listing"]);
+export const DEFAULT_COMMAND_POLICY = Object.freeze({ fileReads: "block", fileWrites: "block", search: "warn", listing: "block" });
 
 const FILE_TOKEN = String.raw`(?:"[^"]+"|'[^']+'|[^\s;&|<>"']+)`;
 const NULL_SINKS = /^(?:\/dev\/null|nul|\$null)$/i;
@@ -125,13 +125,59 @@ export function detectShellSearch(command) {
 }
 
 /**
- * @returns {{ kind: "fileWrites" | "fileReads" | "search", paths: string[], via: string } | null}
+ * Detect a shell command whose job is to list a directory: `ls`, `dir`,
+ * `tree`, `find <dir>` without a name/path test, `Get-ChildItem`/`gci`
+ * (without the -Recurse -Filter form, which is a search). Anything piped
+ * into a real program other than a pager/counter/sorter is left alone.
+ * @returns {{ paths: string[], via: string } | null}
+ */
+export function detectShellListing(command) {
+  if (typeof command !== "string") return null;
+  const text = command.trim();
+  if (text.length === 0) return null;
+  const segments = text.split(/\s*(?:;|&&|\|\|)\s*/);
+  const paths = [];
+  let via = null;
+  for (const segment of segments) {
+    if (/^cd\s/.test(segment) || segment.length === 0) continue;
+    // Output redirected into a file or the null device is not a listing
+    // the model is going to read (`dir > NUL` is a common no-op).
+    if (/(?:^|[^<>\d])\d?>>?\s*\S/.test(segment)) return null;
+    const stages = segment.split(/\s*\|\s*/);
+    const first = stages[0].trim();
+    if (!stages.slice(1).every((stage) => /^(?:head|tail|less|more|wc|sort|cat|Select-Object|Format-Table|ft|Out-String|Measure-Object)\b/i.test(stage.trim()))) return null;
+    let match;
+    if ((match = /^(?:ls|dir|tree|vdir|exa|eza|lsd)\b(.*)$/.exec(first))) {
+      via = via ?? first.split(/\s+/)[0];
+    } else if ((match = /^(?:Get-ChildItem|gci)\b(.*)$/i.exec(first))) {
+      via = via ?? "Get-ChildItem";
+    } else if ((match = /^find\b(.*)$/.exec(first)) && !/\s-(?:i?name|i?path|i?regex|exec|delete|newer)\b/.test(first)) {
+      via = via ?? "find";
+    } else {
+      return null;
+    }
+    const tokens = match[1].match(new RegExp(FILE_TOKEN, "g")) ?? [];
+    for (const token of tokens) {
+      const name = unquote(token);
+      if (!name.startsWith("-") && !/^\/[a-z]+$/i.test(name) && !/^(?:f|d|l)$/.test(name) && !/^\d+$/.test(name)) {
+        paths.push(name);
+      }
+    }
+  }
+  if (!via) return null;
+  return { paths: [...new Set(paths)], via };
+}
+
+/**
+ * @returns {{ kind: "fileWrites" | "fileReads" | "search" | "listing", paths: string[], via: string } | null}
  */
 export function classifyCommand(command) {
   const write = detectShellFileWrite(command);
   if (write) return { kind: "fileWrites", paths: write.paths, via: write.via };
   const search = detectShellSearch(command);
   if (search) return { kind: "search", paths: [], via: search.via, pattern: search.pattern };
+  const listing = detectShellListing(command);
+  if (listing) return { kind: "listing", paths: listing.paths, via: listing.via };
   const read = detectShellFileRead(command);
   if (read) return { kind: "fileReads", paths: read.paths, via: read.via };
   return null;
@@ -141,6 +187,7 @@ const TOOL_FOR_KIND = {
   fileReads: "read_file",
   fileWrites: "create_or_edit_file",
   search: "search",
+  listing: "list_files",
 };
 
 function adviceFor(kind, classification, { delegatedReads }) {
@@ -163,6 +210,11 @@ function adviceFor(kind, classification, { delegatedReads }) {
         `execute_command is not for searching files${classification.pattern ? ` ("${classification.pattern}")` : ""}. Use search instead: ` +
         "search { pattern, path?, glob? } returns matching lines with file paths and line numbers across the workspace."
       );
+    case "listing":
+      return (
+        `execute_command is not for listing directories${files}. Use list_files instead: ` +
+        "list_files { path?, depth?, glob? } returns an indented tree with file sizes, skipping node_modules, .git and build output."
+      );
     default:
       return "";
   }
@@ -172,7 +224,7 @@ function adviceFor(kind, classification, { delegatedReads }) {
  * Decide what to do with a command under the configured policy.
  *
  * @param {string} command
- * @param {{ fileReads?: string, fileWrites?: string, search?: string } | undefined} policy
+ * @param {{ fileReads?: string, fileWrites?: string, search?: string, listing?: string } | undefined} policy
  * @param {{ delegatedReads?: boolean }} [context]
  * @returns {{ action: "allow" } | { action: "warn" | "block", kind: string, tool: string, message: string, via: string, paths: string[] }}
  */
