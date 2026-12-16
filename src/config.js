@@ -12,6 +12,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   maxToolOutputChars: 24_000,
   parallelToolCalls: true,
   lineEndings: "auto",
+  color: "auto",
+  markdown: true,
   subagent: Object.freeze({
     enabled: true,
     maxDepth: 2,
@@ -35,8 +37,17 @@ const TOP_LEVEL_KEYS = new Set([
   "maxToolOutputChars",
   "parallelToolCalls",
   "lineEndings",
+  "color",
+  "markdown",
   "subagent",
 ]);
+
+/**
+ * Supported `color` values: `auto` (colors on a terminal unless NO_COLOR is
+ * set), `always`, `never` (plain, uncolored text — same as --no-color), and
+ * `plain` (an alias of `never`).
+ */
+export const COLOR_MODES = Object.freeze(["auto", "always", "never", "plain"]);
 
 /** Supported `llm.provider` values: plain OpenAI-compatible endpoint, or GitHub Copilot. */
 export const LLM_PROVIDERS = Object.freeze(["openai", "copilot"]);
@@ -425,6 +436,24 @@ export async function resolveConfig(raw, options = {}) {
     lineEndings = raw.lineEndings;
   }
 
+  let color = DEFAULT_CONFIG.color;
+  if (raw.color !== undefined) {
+    if (!COLOR_MODES.includes(raw.color)) {
+      throw new ConfigError(
+        `Invalid configuration: color must be "auto", "always", "never", or "plain". Received ${JSON.stringify(raw.color)}.`,
+      );
+    }
+    color = raw.color === "plain" ? "never" : raw.color;
+  }
+
+  let markdown = DEFAULT_CONFIG.markdown;
+  if (raw.markdown !== undefined) {
+    if (typeof raw.markdown !== "boolean") {
+      throw new ConfigError(`Invalid configuration: markdown must be a boolean. Received ${JSON.stringify(raw.markdown)}.`);
+    }
+    markdown = raw.markdown;
+  }
+
   let subagentRaw = raw.subagent ?? {};
   if (!isPlainObject(subagentRaw)) {
     throw new ConfigError("Invalid configuration: subagent must be an object.");
@@ -534,6 +563,8 @@ export async function resolveConfig(raw, options = {}) {
     maxToolOutputChars,
     parallelToolCalls,
     lineEndings,
+    color,
+    markdown,
     subagent,
     source,
   };

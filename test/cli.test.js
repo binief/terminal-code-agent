@@ -1036,3 +1036,138 @@ test("CLI --verbose includes subagent ids in bracketed events", async (t) => {
   assert.match(result.stderr, /\[llm\] \[sub-1\] request \(step 1\/\d+, ~\d+ tokens/);
   assert.match(result.stderr, /\[subagent\] sub-1 end \(depth 1, ok, \d+(ms|\.\d+s)\): SUB/);
 });
+
+test("CLI renders Markdown in answers, thinking and subagent blocks on terminals (or with --markdown), raw when piped", async (t) => {
+  const dir = await makeTempDir(t);
+  const event = (delta, finish = null) => ({ choices: [{ index: 0, delta, finish_reason: finish }] });
+  const msg = (m, finish) => ({ status: 200, body: { choices: [{ index: 0, message: { role: "assistant", ...m }, finish_reason: finish }] } });
+  const answer = "## Summary\n\nEdit **two files**:\n- `src/a.js`\n- `src/b.js`\n\n```js\nconst x = **y**;\n```\n";
+  const server = await startMockLlm((body) => {
+    const user = body.messages.filter((m) => m.role === "user").at(-1)?.content ?? "";
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    if (user.startsWith("SUB")) {
+      return body.stream
+        ? { sse: [event({ reasoning: "Check **this** `now`.\n" }), event({ content: "Report: **ok** and\n- `done`" }), event({}, "stop")] }
+        : msg({ content: "Report: **ok** and\n- `done`", reasoning: "Check **this** `now`." }, "stop");
+    }
+    if (toolMessages.length === 0) {
+      const call = { id: "m1", type: "function", function: { name: "delegate_to_subagent", arguments: JSON.stringify({ task: "SUB one" }) } };
+      return body.stream
+        ? { sse: [event({ reasoning: "Plan: run `npm test` **first**.\n" }), event({ tool_calls: [{ index: 0, ...call }] }), event({}, "tool_calls")] }
+        : msg({ reasoning: "Plan: run `npm test` **first**.", tool_calls: [call] }, "tool_calls");
+    }
+    if (!body.stream) return msg({ content: answer }, "stop");
+    const chunks = [];
+    for (let i = 0; i < answer.length; i += 5) chunks.push(event({ content: answer.slice(i, i + 5) }));
+    return { sse: [...chunks, event({}, "stop")] };
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m" }, subagent: { maxSteps: 3, delegateReads: false } }), "utf8");
+
+  const BOLD = "\x1b[1m";
+  const UNBOLD = "\x1b[22m";
+  const CODE = "\x1b[96m"; // inline code uses the tool color (16-color palette)
+  const GRAY = "\x1b[90m";
+  const THINK = "\x1b[94m";
+  const OFF = "\x1b[39m";
+
+  // Piped output without --markdown: the model's text, byte for byte.
+  const raw = await runCli(["--once", "go"], { cwd: dir, env: { NO_COLOR: "1", FORCE_COLOR: undefined } });
+  assert.equal(raw.code, 0, raw.stderr);
+  assert.equal(raw.stdout, answer);
+  assert.match(raw.stderr, /│ Plan: run `npm test` \*\*first\*\*\.\n/);
+  assert.match(raw.stderr, /│ sub-1 ▸ Report: \*\*ok\*\* and\n/);
+
+  // Colors forced on a pipe (as on a terminal): Markdown is rendered while streaming.
+  const colored = await runCli(["--once", "go"], { cwd: dir, env: { FORCE_COLOR: "1", NO_COLOR: undefined } });
+  assert.equal(colored.code, 0, colored.stderr);
+  assert.equal(
+    colored.stdout,
+    `${BOLD}Summary${UNBOLD}\n\nEdit ${BOLD}two files${UNBOLD}:\n• ${CODE}src/a.js${OFF}\n• ${CODE}src/b.js${OFF}\n\n` +
+      `${GRAY}── js ──────────────────────────${OFF}\n${GRAY}│ ${OFF}const x = **y**;\n${GRAY}────────────────────────────────${OFF}\n`,
+  );
+  // Thinking keeps its own color around styled spans; subagent lines are rendered too.
+  assert.ok(colored.stderr.includes(`${THINK}│ Plan: run ${CODE}npm test${OFF}${THINK} ${BOLD}first${UNBOLD}${THINK}.${OFF}`), colored.stderr);
+  assert.ok(colored.stderr.includes(`${THINK}│ Check ${BOLD}this${UNBOLD}${THINK} ${CODE}now${OFF}${THINK}.${OFF}`), colored.stderr);
+  assert.ok(colored.stderr.includes(`${BOLD}▸ ${UNBOLD}Report: ${BOLD}ok${UNBOLD} and\n`), colored.stderr);
+  assert.ok(colored.stderr.includes(`  • ${CODE}done${OFF}\n`), colored.stderr);
+
+  // --no-markdown keeps the raw text even with colors on.
+  const noMd = await runCli(["--once", "--no-markdown", "go"], { cwd: dir, env: { FORCE_COLOR: "1", NO_COLOR: undefined } });
+  assert.equal(noMd.stdout, answer);
+
+  // --markdown on a plain pipe: tidied text (bullets, fence rules, markers dropped) without escape codes.
+  const plainMd = await runCli(["--once", "--markdown", "--no-stream", "go"], { cwd: dir, env: { NO_COLOR: "1", FORCE_COLOR: undefined } });
+  assert.equal(plainMd.code, 0, plainMd.stderr);
+  assert.equal(plainMd.stdout, "Summary\n\nEdit two files:\n• src/a.js\n• src/b.js\n\n── js ──────────────────────────\n│ const x = **y**;\n────────────────────────────────\n");
+  assert.match(plainMd.stderr, /│ Plan: run npm test first\.\n/);
+  assert.match(plainMd.stderr, /│ sub-1 │ Check this now\.\n/);
+  assert.match(plainMd.stderr, /│ sub-1 ▸ Report: ok and\n\s*│ sub-1   • done\n/);
+  assert.ok(!/\x1b\[/.test(plainMd.stdout + plainMd.stderr));
+
+  // "markdown": false in the config turns rendering off (the flag still wins).
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m" }, markdown: false, subagent: { maxSteps: 3, delegateReads: false } }), "utf8");
+  const cfgOff = await runCli(["--once", "go"], { cwd: dir, env: { FORCE_COLOR: "1", NO_COLOR: undefined } });
+  assert.equal(cfgOff.stdout, answer);
+  const flagWins = await runCli(["--once", "--markdown", "go"], { cwd: dir, env: { NO_COLOR: "1", FORCE_COLOR: undefined } });
+  assert.match(flagWins.stdout, /^Summary\n\nEdit two files:\n• src\/a\.js\n/);
+});
+
+test("CLI \"color\" config setting gives plain uncolored output and is overridden by --color flags", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm(() => textResponse("Done."));
+  t.after(() => server.close());
+  const write = (extra) => fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, ...extra }), "utf8");
+
+  // color: "never" → no escape codes, even where FORCE_COLOR would have enabled them.
+  await write({ color: "never" });
+  const plain = await runCli(["--once", "-v", "go"], { cwd: dir, env: { FORCE_COLOR: "1", NO_COLOR: undefined } });
+  assert.equal(plain.code, 0, plain.stderr);
+  assert.ok(!/\x1b\[/.test(plain.stdout + plain.stderr), plain.stderr);
+  assert.match(plain.stderr, /\[llm\] request/);
+  // "plain" is an alias of "never".
+  await write({ color: "plain" });
+  const alias = await runCli(["--once", "-v", "go"], { cwd: dir, env: { FORCE_COLOR: "1", NO_COLOR: undefined } });
+  assert.ok(!/\x1b\[/.test(alias.stdout + alias.stderr), alias.stderr);
+  // --color (always) on the command line beats the config.
+  const forced = await runCli(["--once", "-v", "--color", "go"], { cwd: dir, env: { NO_COLOR: "1", FORCE_COLOR: undefined } });
+  assert.match(forced.stderr, /\x1b\[1m\[llm\]\x1b\[22m request/);
+
+  // color: "always" colors even a pipe; --no-color still turns it off.
+  await write({ color: "always" });
+  const always = await runCli(["--once", "-v", "go"], { cwd: dir, env: { NO_COLOR: undefined, FORCE_COLOR: undefined } });
+  assert.match(always.stderr, /\x1b\[1m\[llm\]\x1b\[22m request/);
+  const flagOff = await runCli(["--once", "-v", "--no-color", "go"], { cwd: dir, env: { NO_COLOR: undefined, FORCE_COLOR: undefined } });
+  assert.ok(!/\x1b\[/.test(flagOff.stdout + flagOff.stderr));
+
+  // Invalid values are rejected up-front.
+  await write({ color: "rainbow" });
+  const bad = await runCli(["--once", "go"], { cwd: dir });
+  assert.equal(bad.code, 2);
+  assert.match(bad.stderr, /color must be "auto", "always", "never", or "plain"\. Received "rainbow"/);
+  await write({ markdown: "yes" });
+  const badMd = await runCli(["--once", "go"], { cwd: dir });
+  assert.equal(badMd.code, 2);
+  assert.match(badMd.stderr, /markdown must be a boolean/);
+});
+
+test("CLI prefers config.local.json (git-ignored) over config.json when no --config is given", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body) => textResponse(`model=${body.model}`));
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "shared", stream: false } }), "utf8");
+
+  const shared = await runCli(["--once", "go"], { cwd: dir, env: { TERMINAL_CODE_AGENT_CONFIG: undefined } });
+  assert.equal(shared.stdout, "model=shared\n");
+
+  await fs.writeFile(path.join(dir, "config.local.json"), JSON.stringify({ llm: { url: server.url, model: "personal", stream: false } }), "utf8");
+  const local = await runCli(["--once", "go"], { cwd: dir, env: { TERMINAL_CODE_AGENT_CONFIG: undefined } });
+  assert.equal(local.stdout, "model=personal\n");
+
+  // An explicit --config, or TERMINAL_CODE_AGENT_CONFIG, still wins.
+  const explicit = await runCli(["--once", "-c", "config.json", "go"], { cwd: dir });
+  assert.equal(explicit.stdout, "model=shared\n");
+  await fs.writeFile(path.join(dir, "other.json"), JSON.stringify({ llm: { url: server.url, model: "env", stream: false } }), "utf8");
+  const viaEnv = await runCli(["--once", "go"], { cwd: dir, env: { TERMINAL_CODE_AGENT_CONFIG: "other.json" } });
+  assert.equal(viaEnv.stdout, "model=env\n");
+});

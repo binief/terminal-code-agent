@@ -14,7 +14,7 @@ Requires Node.js 20 or newer. There are no runtime dependencies; the LLM is call
 
 ## Quick start
 
-1. Create or edit `config.json` (see [Configuration](#configuration) and the checked-in [`config.json`](./config.json) example).
+1. Copy the checked-in [`config.json`](./config.json) example to **`config.local.json`** and edit that (see [Configuration](#configuration)). `*.local.json` is git-ignored and is picked up automatically when present, so your server URL, API key and workspace path survive `git pull` and never land in a commit. Editing `config.json` itself works too, but it is a tracked file: a pull that touches it will conflict with (or ask you to discard) your local changes.
 2. Point `llm.url` at any OpenAI-compatible `/chat/completions` endpoint and set `llm.model`.
 3. Put your agent instructions in files and list their paths in `instructions` (see [`instructions/base.md`](./instructions/base.md)).
 4. Run the agent. On a terminal it opens an interactive chat session that stays open for continuous follow-up messages, and responses stream to the terminal as they are generated:
@@ -67,13 +67,14 @@ node bin/terminal-code-agent.js "Summarize README.md"
 
 | Option | Meaning |
 | --- | --- |
-| `-c, --config <file>` | Path to a JSON configuration file (default: `config.json`). |
+| `-c, --config <file>` | Path to a JSON configuration file. Default: `config.local.json` when it exists in the current directory, else `config.json`; the `TERMINAL_CODE_AGENT_CONFIG` environment variable overrides the default. |
 | `-w, --workspace <dir>` | Override `workspace` from the config file (resolved against the current directory). |
 | `-v, --verbose` | Print LLM requests, context trimming, full tool-call arguments and results to stderr (instead of the short per-tool summaries). |
 | `-s, --stream` / `--no-stream` | Force streaming on/off for this run (default comes from `llm.stream`, which defaults to `true`). |
 | `--no-thinking` | Hide the model's thinking (reasoning) blocks; they are shown by default. See [Thinking and answer blocks](#thinking-and-answer-blocks). |
 | `copilot <login\|status\|logout\|models>` | GitHub Copilot sign-in and account commands; see [GitHub Copilot](#github-copilot). |
-| `--color[=auto\|always\|never]`, `--no-color` | Colored output. Default `auto`: on when stderr is a terminal, off when piped or when `NO_COLOR` is set. See [Colors and separators](#colors-and-separators). |
+| `--color[=auto\|always\|never]`, `--no-color` | Colored output. Default: the `color` config setting, then `auto` (on when stderr is a terminal, off when piped or when `NO_COLOR` is set). `--no-color` gives plain, uncolored text. See [Colors and separators](#colors-and-separators). |
+| `--markdown` / `--no-markdown` | Render the model's Markdown (bold, inline code, fenced code, headings, bullets, quotes) in the terminal, or show it raw. Default: the `markdown` config setting (`true`), which renders on terminals only. See [Markdown rendering](#markdown-rendering). |
 | `--timeout <ms>` / `--connect-timeout <ms>` | Override `llm.timeoutMs` / `llm.connectTimeoutMs` for this run (see [Timeouts and unavailable servers](#timeouts-and-unavailable-servers)). |
 | `--once` | Single-run mode: run the task (or piped stdin) once, print the answer, and exit — even on a terminal. |
 | `--chat` | Stay in chat mode after the task even when stdin is not a terminal (useful for scripted multi-turn tests). |
@@ -208,6 +209,8 @@ Configuration is a JSON object, supplied as a file (`loadConfig({ configFile })`
 | `commandTimeoutMs` | `integer ≥ 1` | no | `30000` | Default timeout for `execute_command` (a tool call may override it per command, up to 600000 ms). |
 | `maxToolOutputChars` | `integer 100–10000000` | no | `24000` | Maximum characters returned to the model from a single tool result; longer output is truncated with a marker. For `read_file` the marker names the exact `offset` to continue from (see [Tools](#tools)). Raise it if files you expect to be read in one call are being split. |
 | `parallelToolCalls` | `boolean` | no | `true` | Run independent tool calls from the same assistant turn concurrently (see [Parallel execution](#parallel-execution)). Set to `false` to force every tool call to run one at a time. |
+| `color` | `"auto" \| "always" \| "never" \| "plain"` | no | `"auto"` | Terminal colors. `auto`: on when stderr is a terminal (unless `NO_COLOR` is set); `always`: also on pipes; `never` (alias `plain`): colorless output in the terminal's default color — no escape codes at all. `--color` / `--no-color` on the command line override it. See [Colors and separators](#colors-and-separators). |
+| `markdown` | `boolean` | no | `true` | Render Markdown in answers, thinking and subagent blocks when the output is a terminal (or colors are forced). `false` shows the model's text verbatim. `--markdown` / `--no-markdown` override it. See [Markdown rendering](#markdown-rendering). |
 | `lineEndings` | `"auto" \| "lf" \| "crlf"` | no | `"auto"` | Line-ending convention for files **created** by `create_or_edit_file` (`auto` = the operating system's, i.e. CRLF on Windows, LF elsewhere). Edits and overwrites always keep the existing file's convention. |
 | `subagent.enabled` | `boolean` | no | `true` | Enable subagents. When `false`, `delegate_to_subagent` is not registered at all (the agent exposes only the four file/search/command tools) and `runSubagent`/`runSubagents` reject. |
 | `subagent.maxDepth` | `integer 0–5` | no | `2` | Maximum delegation depth (how many levels of subagents may nest). `0` disables delegation with a clear tool error. |
@@ -382,6 +385,24 @@ The text a model says *alongside* its tool calls ("Let me check the file first."
 "llm": { "url": "http://localhost:11434/v1/chat/completions", "model": "qwen3:8b", "extraBody": { "think": true } }
 ```
 
+## Markdown rendering
+
+Models write Markdown, and raw markers (`**bold**`, `` `code` ``, ```` ``` ```` fences, `#`, `-`) are noise in a terminal. On a terminal the agent renders them as it streams, in the answer, in thinking blocks and in subagent `│ sub-1` lines alike:
+
+| Markdown | Shown as |
+| --- | --- |
+| `**bold**` | **bold** (ANSI bold) |
+| `` `code` `` | `code` in the tool color (soft aqua) |
+| `# Heading` … `###### Heading` | bold line, markers removed |
+| `- item`, `* item`, `+ item` | `• item` (nesting kept) |
+| `> quote` | `│ quote` in gray |
+| `---` / `***` | a gray rule |
+| ```` ```python … ``` ```` | `── python ──…` rule, lines with a gray `│` rail, closing rule — the code itself is left untouched |
+
+Numbered lists, links, tables, italics and underscores pass through unchanged (so `snake_case`, `a*b` and `2 ** 3` are never mangled). Rendering is streaming-safe: prose is printed the moment it arrives, only an open `**` or backtick holds the few characters that follow until its closing marker shows up (or the line ends — an unmatched marker is printed literally, so nothing is lost). Inside a thinking block the styled spans keep the block's color around them.
+
+Markdown is rendered only when the output is a terminal (or colors are forced on with `--color` / `FORCE_COLOR`), so `terminal-code-agent "…" > answer.md` and piped output stay **byte-for-byte what the model wrote**. `--markdown` forces rendering on a pipe (without colors it still tidies bullets, headings and fences and drops the markers), `--no-markdown` or `"markdown": false` in the config shows the raw text everywhere.
+
 ## Colors and separators
 
 Each kind of activity has one color and one glyph, used the same way everywhere it appears — at the top level, inside subagents, and in `--verbose` event lines — so a conversation can be followed at a glance:
@@ -415,6 +436,8 @@ Let me look around first.                    ← default (stdout)
 ────────────────────────────────────────
 connect() returns a Driver; nope.py does not exist.
 ```
+
+**Colorless output.** Set `"color": "never"` (or `"plain"`) in the config — or pass `--no-color`, or set `NO_COLOR=1` — to get everything in the terminal's default color, with no escape codes at all. The layout is unchanged: the glyphs (`┌ │ └`, `·`, `▶ ✓ ✗`, `▸`) and rules alone keep thinking, tools, subagents and answers apart. `"color": "always"` forces colors even when piping (useful for `| less -R`); the command-line flags always win over the config.
 
 The palette is deliberately light and low-saturation — pastel tones from the 256-color set that read well on both dark and light backgrounds — with the "bright" ANSI variants as the fallback on 16-color terminals (`TERM=xterm`, `FORCE_COLOR=1`). Color depth is taken from the terminal (`getColorDepth`), or from `FORCE_COLOR` (`1` → 16 colors, `2`/`3` → 256) and `TERM`/`COLORTERM` when forcing colors on a pipe. Color detection follows the usual conventions, in this order of precedence: `--color=always` / `--color=never` (`--no-color`), the [`NO_COLOR`](https://no-color.org) environment variable (any non-empty value disables), `FORCE_COLOR` (`0` disables, anything else enables — also for pipes and CI logs), `TERM=dumb` (disables), and finally whether stderr is a terminal that reports color support. When colors are off the output is byte-for-byte the same minus the escape codes: the glyphs and rules alone keep the roles apart.
 
@@ -535,7 +558,7 @@ Configuration problems throw `ConfigError` (CLI exit code 2) with a specific mes
 - missing instruction file, instruction path is a directory, permission denied;
 - `llm.apiKeyEnv` referencing an unset/empty variable; both `apiKey` and `apiKeyEnv` set; `llm.provider` not `"openai"`/`"copilot"`; `apiKey`/`apiKeyEnv` together with `provider: "copilot"`;
 - `llm.stream` not a boolean; `parallelToolCalls` not a boolean;
-- `lineEndings` not `"auto"`/`"lf"`/`"crlf"`; `llm.extraBody` not an object or setting a reserved field; `subagent.enabled` / `subagent.delegateReads` not a boolean; `subagent.readPrompt` empty or missing `{purpose}`; `subagent.maxConcurrency` out of range; `subagent.contextLimit` / `subagent.maxReportChars` invalid; subagent instruction files missing or larger than `subagent.contextLimit`;
+- `lineEndings` not `"auto"`/`"lf"`/`"crlf"`; `color` not `"auto"`/`"always"`/`"never"`/`"plain"`; `markdown` not a boolean; `llm.extraBody` not an object or setting a reserved field; `subagent.enabled` / `subagent.delegateReads` not a boolean; `subagent.readPrompt` empty or missing `{purpose}`; `subagent.maxConcurrency` out of range; `subagent.contextLimit` / `subagent.maxReportChars` invalid; subagent instruction files missing or larger than `subagent.contextLimit`;
 - `workspace` not existing or not a directory;
 - instructions larger than `contextLimit`.
 
@@ -547,7 +570,7 @@ Runtime errors use `LlmError` (network failure, timeout, non-2xx response, inval
 npm test
 ```
 
-The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), timeouts and unavailable servers (connect timeout, silent servers, cause-specific errors, CLI waiting notice, `--timeout`), thinking/reasoning (fields, split `<think>` tags, events, CLI blocks, `/thinking`, `--no-thinking`, `llm.extraBody`), multi-turn history and rollback, and GitHub Copilot (device flow, credential store permissions, token exchange errors, session caching/refresh/401 retry, `copilot login|status|logout|models`, secret redaction), CLI chat-mode behavior (streamed output, role colors and separators with `NO_COLOR`/`FORCE_COLOR`/`--color`, `/new`, `/continue` after an interruption, error recovery, `--once`/`--chat`), whole-file reads, gap-free `read_file` continuation and overlap rejection, delegated reads (reader subagents, chunking, duplicate rejection, `paths`, `readPrompt`), resumable runs, plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, explicit delegation via `run(msg, { delegate })`, `/delegate`, `--delegate`, `/tools`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures, subagent lifecycle events with ids/queueing/timings, CLI subagent status lines).
+The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), timeouts and unavailable servers (connect timeout, silent servers, cause-specific errors, CLI waiting notice, `--timeout`), thinking/reasoning (fields, split `<think>` tags, events, CLI blocks, `/thinking`, `--no-thinking`, `llm.extraBody`), multi-turn history and rollback, and GitHub Copilot (device flow, credential store permissions, token exchange errors, session caching/refresh/401 retry, `copilot login|status|logout|models`, secret redaction), CLI chat-mode behavior (streamed output, role colors and separators with `NO_COLOR`/`FORCE_COLOR`/`--color`, the `color` and `markdown` config settings, streaming Markdown rendering in answers/thinking/subagent blocks, `config.local.json` precedence, `/new`, `/continue` after an interruption, error recovery, `--once`/`--chat`), whole-file reads, gap-free `read_file` continuation and overlap rejection, delegated reads (reader subagents, chunking, duplicate rejection, `paths`, `readPrompt`), resumable runs, plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, explicit delegation via `run(msg, { delegate })`, `/delegate`, `--delegate`, `/tools`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures, subagent lifecycle events with ids/queueing/timings, CLI subagent status lines).
 
 ## Project layout
 
@@ -560,7 +583,8 @@ src/llm.js                   OpenAI-compatible HTTP client (with the per-request
 src/copilot.js               GitHub Copilot sign-in (device flow), credential store, token exchange
 src/agent.js                 agent loop and subagent delegation
 src/tools/                   the five tools (file, read-delegated, search, shell, subagent)
-config.json                  example configuration (local Ollama)
+src/markdown.js              streaming Markdown → terminal renderer
+config.json                  example configuration (local Ollama) — copy to config.local.json (git-ignored) for personal settings
 examples/config.copilot.json example configuration for GitHub Copilot
 instructions/                example instruction files
 test/                        node:test suite
