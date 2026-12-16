@@ -816,7 +816,7 @@ test("agent serializes writes and commands between parallel read batches", async
   });
   t.after(() => server.close());
 
-  const config = await makeConfig(t, server.url, { subagent: { delegateReads: false } }, dir);
+  const config = await makeConfig(t, server.url, { subagent: { delegateReads: false }, commandPolicy: { fileReads: "allow" } }, dir);
   const events = [];
   const agent = createAgent({ config, onEvent: (e) => events.push(e) });
   assert.equal(await agent.run("edit with reads around it"), "ordered");
@@ -1295,7 +1295,8 @@ test("agent appends loop-guard notes to tool results: shell file reads and ident
   });
   t.after(() => server.close());
 
-  const config = await makeConfig(t, server.url, { subagent: { enabled: false } }, dir);
+  // fileReads "allow": the loop guard alone handles shell reads here.
+  const config = await makeConfig(t, server.url, { subagent: { enabled: false }, commandPolicy: { fileReads: "allow" } }, dir);
   const events = [];
   const agent = createAgent({ config, onEvent: (e) => events.push(e) });
   assert.equal(await agent.run("look"), "done");

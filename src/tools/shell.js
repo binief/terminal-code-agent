@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 
 import { ToolError } from "../errors.js";
+import { applyCommandPolicy } from "../command-policy.js";
 import { truncateOutput } from "./paths.js";
 
 const MAX_CAPTURED_CHARS = 512 * 1024;
@@ -24,13 +25,23 @@ function killTree(child) {
   }
 }
 
-export function createExecuteCommandTool({ config }) {
+export function createExecuteCommandTool({ config, delegatedReads = false }) {
+  const policy = config.commandPolicy ?? {};
+  const excluded = [];
+  if (policy.fileReads !== "allow") excluded.push("reading files (cat, type, head, tail, sed -n, Get-Content, python -c \"print(open(f).read())\" …) — use read_file");
+  if (policy.fileWrites !== "allow") excluded.push("writing or editing files (echo > f, tee, sed -i, Set-Content, Out-File, python/node one-liners that open files for writing …) — use create_or_edit_file");
+  if (policy.search !== "allow") excluded.push("searching file contents or names (grep, rg, findstr, Select-String, git grep, find -name …) — use search");
+  const blocked = Object.entries(policy).filter(([, action]) => action === "block").map(([kind]) => kind);
   return {
     name: "execute_command",
     parallelSafe: false,
     description:
-      "Execute a shell command in the workspace directory. Returns exit code, stdout, and stderr. " +
-      "Commands are non-interactive and time out after the configured limit.",
+      "Execute a shell command in the workspace directory: run tests, builds, linters, formatters, git, package managers, " +
+      "scripts, and other programs. Returns exit code, stdout, and stderr. Commands are non-interactive and time out after " +
+      "the configured limit." +
+      (excluded.length > 0
+        ? ` NOT for: ${excluded.join("; ")}.${blocked.length > 0 ? " Such commands are refused and must be done with the named tool." : ""}`
+        : ""),
     parameters: {
       type: "object",
       properties: {
@@ -52,6 +63,10 @@ export function createExecuteCommandTool({ config }) {
       }
       if (signal?.aborted) {
         throw new ToolError("Command aborted by the user.");
+      }
+      const decision = applyCommandPolicy(args.command, policy, { delegatedReads });
+      if (decision.action === "block") {
+        throw new ToolError(decision.message);
       }
       let timeoutMs = config.commandTimeoutMs;
       if (args.timeoutMs !== undefined) {
@@ -136,7 +151,8 @@ export function createExecuteCommandTool({ config }) {
           if (stderr.length > 0) sections.push(`stderr:\n${stderr.replace(/\s+$/, "")}`);
           if (stdout.length === 0 && stderr.length === 0) sections.push("(no output)");
 
-          resolve(truncateOutput(sections.join("\n"), config.maxToolOutputChars).text);
+          const output = truncateOutput(sections.join("\n"), config.maxToolOutputChars).text;
+          resolve(decision.action === "warn" ? `${output}\n\n${decision.message}` : output);
         });
       });
     },
