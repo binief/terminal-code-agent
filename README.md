@@ -55,6 +55,14 @@ Try it against a local Ollama server with an OpenAI-compatible endpoint:
 node bin/terminal-code-agent.js "Summarize README.md"
 ```
 
+Or use your GitHub Copilot subscription — sign in once, then point the config at the provider (no URL or API key needed; see [GitHub Copilot](#github-copilot)):
+
+```sh
+node bin/terminal-code-agent.js copilot login
+echo '{ "llm": { "provider": "copilot" } }' > config.json
+node bin/terminal-code-agent.js "Summarize README.md"
+```
+
 ### CLI options
 
 | Option | Meaning |
@@ -64,6 +72,7 @@ node bin/terminal-code-agent.js "Summarize README.md"
 | `-v, --verbose` | Print LLM requests, context trimming, full tool-call arguments and results to stderr (instead of the short per-tool summaries). |
 | `-s, --stream` / `--no-stream` | Force streaming on/off for this run (default comes from `llm.stream`, which defaults to `true`). |
 | `--no-thinking` | Hide the model's thinking (reasoning) blocks; they are shown by default. See [Thinking and answer blocks](#thinking-and-answer-blocks). |
+| `copilot <login\|status\|logout\|models>` | GitHub Copilot sign-in and account commands; see [GitHub Copilot](#github-copilot). |
 | `--color[=auto\|always\|never]`, `--no-color` | Colored output. Default `auto`: on when stderr is a terminal, off when piped or when `NO_COLOR` is set. See [Colors and separators](#colors-and-separators). |
 | `--timeout <ms>` / `--connect-timeout <ms>` | Override `llm.timeoutMs` / `llm.connectTimeoutMs` for this run (see [Timeouts and unavailable servers](#timeouts-and-unavailable-servers)). |
 | `--once` | Single-run mode: run the task (or piped stdin) once, print the answer, and exit — even on a terminal. |
@@ -182,10 +191,11 @@ Configuration is a JSON object, supplied as a file (`loadConfig({ configFile })`
 | --- | --- | --- | --- | --- |
 | `instructions` | `string[]` | no | `[]` | Array of instruction-file paths, loaded **in the given order** and concatenated (with one blank line between files) into the system message. Relative paths resolve against the directory containing `config.json` (or `baseDir` for programmatic config). |
 | `llm` | `object` | **yes** | — | LLM endpoint settings (see below). |
-| `llm.url` | `string` (URL) | **yes** | — | Absolute `http://` or `https://` URL of an OpenAI-compatible chat-completions endpoint, e.g. `https://api.openai.com/v1/chat/completions`. |
-| `llm.model` | `string` | no | — (omitted from request) | Model name sent as `model` in the request body. |
-| `llm.apiKey` | `string` | no | — | Literal API key, sent as `Authorization: Bearer <key>`. Avoid committing secrets. |
-| `llm.apiKeyEnv` | `string` | no | — | Name of an environment variable to read the API key from. If set but missing/empty at load time, config loading fails. Mutually exclusive with `apiKey`. |
+| `llm.provider` | `"openai" \| "copilot"` | no | `"openai"` | `"openai"`: any OpenAI-compatible endpoint given by `llm.url`. `"copilot"`: GitHub Copilot, authenticated with `terminal-code-agent copilot login` — see [GitHub Copilot](#github-copilot). |
+| `llm.url` | `string` (URL) | **yes** unless `provider` is `"copilot"` | — (Copilot: endpoint from the token exchange) | Absolute `http://` or `https://` URL of an OpenAI-compatible chat-completions endpoint, e.g. `https://api.openai.com/v1/chat/completions`. With `provider: "copilot"` it is optional and overrides the Copilot API URL (e.g. for a proxy). |
+| `llm.model` | `string` | no | — (omitted from request); `"gpt-4.1"` for Copilot | Model name sent as `model` in the request body. |
+| `llm.apiKey` | `string` | no | — | Literal API key, sent as `Authorization: Bearer <key>`. Avoid committing secrets. Not allowed with `provider: "copilot"`. |
+| `llm.apiKeyEnv` | `string` | no | — | Name of an environment variable to read the API key from. If set but missing/empty at load time, config loading fails. Mutually exclusive with `apiKey`. Not allowed with `provider: "copilot"`. |
 | `llm.headers` | `object<string,string>` | no | `{}` | Extra request headers. `Authorization` is only added from the key if not already present (case-insensitive). |
 | `llm.timeoutMs` | `integer ≥ 1` | no | `120000` | Response timeout in milliseconds: time allowed for the server to start answering (non-streaming: the whole response; streaming: inactivity between chunks). Reported as `no response within …ms (llm.timeoutMs)`. |
 | `llm.connectTimeoutMs` | `integer ≥ 0` | no | `10000` | TCP connect timeout in milliseconds, checked before every request so an unreachable or down server fails in seconds instead of after `timeoutMs`. `0` disables the check. |
@@ -248,6 +258,67 @@ Configuration is a JSON object, supplied as a file (`loadConfig({ configFile })`
 and expects a standard chat-completions response: `{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[…]}}]}`. Both string `content` and content-part arrays are accepted; tool arguments may be a JSON string or object.
 
 **Streaming:** with `llm.stream: true` (the default) requests set `"stream": true` and the client reads `text/event-stream` Server-Sent Events — `data: {"choices":[{"delta":{…}}]}` chunks terminated by `data: [DONE]`. Content deltas are emitted as they arrive; tool-call fragments are reassembled per index into complete tool calls (`id`, `name`, `arguments`). Comments (`: keep-alive`), `event:`/`id:` lines, and missing `[DONE]` markers are tolerated. If a server ignores `stream: true` and answers with a plain JSON completion, that response is accepted and emitted as a single delta. With `stream: false`, requests send `"stream": false` and expect a single JSON body. `llm.timeoutMs` bounds the whole request when non-streaming and the connection setup plus inactivity between chunks when streaming. Tests can pass any `fetchImpl` to `chatCompletion`/`streamChatCompletion`/`createAgent`.
+
+## GitHub Copilot
+
+The agent can use a GitHub Copilot subscription instead of a self-hosted or API-key endpoint. Setup is two steps and no secret ever goes into `config.json`:
+
+```bash
+terminal-code-agent copilot login     # sign in to GitHub and authorize Copilot (one time)
+```
+
+```json
+{ "llm": { "provider": "copilot" } }
+```
+
+That is enough — `llm.url` and `llm.apiKey` are not needed (and `apiKey`/`apiKeyEnv` are rejected). `llm.model` defaults to `gpt-4.1`; everything else (`stream`, `timeoutMs`, `maxRetries`, `headers`, `extraBody`, subagents, …) works as with any other endpoint. See `examples/config.copilot.json`.
+
+### Subcommands
+
+| Command | What it does | Exit code |
+| --- | --- | --- |
+| `copilot login` | Runs GitHub's **device flow**: prints a URL (`https://github.com/login/device`) and a short code, waits while you approve the *GitHub Copilot* app in a browser (Ctrl-C cancels), stores the resulting GitHub token, then verifies Copilot access. Works without a `config.json`. | `0` signed in with Copilot access; `3` sign-in failed / no Copilot access (the GitHub sign-in is kept so `status` can explain); `130` cancelled |
+| `copilot status` | Shows the signed-in account, where the credentials come from, whether Copilot access works (API endpoint, plan, remaining session-token lifetime), and the configured model. Never prints tokens. | `0` access OK; `3` not signed in or Copilot unavailable |
+| `copilot logout` | Deletes the stored credentials file. The authorization on GitHub's side stays until you revoke it under [Settings → Applications](https://github.com/settings/applications). | `0` |
+| `copilot models` | Lists the chat models available to your account (`id`, name, vendor, and flags such as `[current]`, `[no tool calls]`, `[disabled by policy]`). Use an `id` as `llm.model`. | `0` |
+
+```text
+$ terminal-code-agent copilot login
+
+To sign in, open https://github.com/login/device in a browser and enter the code:
+
+    ABCD-1234
+
+Waiting for you to authorize GitHub Copilot… (code valid for 15 min, Ctrl-C to cancel)
+✓ Signed in as octocat. Copilot access confirmed (plan: copilot_for_individual).
+  Credentials stored in ~/.config/terminal-code-agent/copilot.json (readable only by you). Nothing was added to config.json.
+
+$ terminal-code-agent copilot status
+GitHub Copilot
+  Signed in:  yes, as octocat, since 2026-12-15 — credentials in ~/.config/terminal-code-agent/copilot.json
+  Copilot:    access OK — API https://api.individual.githubcopilot.com, plan copilot_for_individual, session token valid for 28 more min (renewed automatically)
+  Config:     llm.provider "copilot", model gpt-4.1 (config.json)
+```
+
+### How authentication works
+
+1. **Sign-in (once).** `copilot login` asks GitHub for a device code using the public client id of GitHub Copilot's editor integration and the minimal `read:user` scope, polls `https://github.com/login/oauth/access_token` at the interval GitHub requests (honoring `slow_down`), and receives a long-lived GitHub OAuth token. Expired codes, denied requests, and cancellation each produce a specific message and store nothing.
+2. **Storage.** Only that GitHub token is persisted, as JSON in `copilot.json` under the user config directory — `$TERMINAL_CODE_AGENT_CONFIG_DIR`, else `$XDG_CONFIG_HOME/terminal-code-agent`, else `%APPDATA%\terminal-code-agent` (Windows), else `~/.config/terminal-code-agent`. The file is created with mode `0600` inside a `0700` directory, written atomically (temp file + rename), and lives outside any repository, so it cannot be committed by accident. It is never copied into `config.json`.
+3. **Per request.** Before each LLM call the agent exchanges the GitHub token for a short-lived **Copilot session token** (`GET https://api.github.com/copilot_internal/v2/token`, ~30 minutes), caches it in memory, renews it two minutes before expiry, and sends it as `Authorization: Bearer …` to the Copilot API endpoint GitHub returns (`https://api.githubcopilot.com` or your plan's regional/business endpoint) together with the client headers Copilot expects (`Editor-Version`, `Copilot-Integration-Id: vscode-chat`, `X-Initiator: user|agent`). If the API answers `401` the cached token is dropped and the request repeated once with a fresh one. The root agent and all subagents share one session cache.
+4. **Headless machines / CI.** Set `COPILOT_GITHUB_TOKEN` to a GitHub OAuth token obtained with `copilot login` elsewhere; it takes precedence over the file and is never written to disk. `copilot status` shows which source is in use and `copilot logout` reminds you if the variable is still set.
+
+### Errors you may see
+
+| Message | Meaning / fix |
+| --- | --- |
+| `Not signed in to GitHub Copilot. Run \`terminal-code-agent copilot login\` …` | No credentials file and no `COPILOT_GITHUB_TOKEN`. |
+| `This GitHub account does not have access to GitHub Copilot (HTTP 403/404) …` | Signed in, but the account has no active Copilot plan (or the organization has not enabled it). Activate it at <https://github.com/settings/copilot>, or `copilot logout` and sign in with another account. |
+| `GitHub rejected the GitHub token (HTTP 401): it is invalid or was revoked …` | The stored token no longer works (revoked in GitHub settings, or a stale `COPILOT_GITHUB_TOKEN`). Run `copilot login` again. |
+| `Copilot token request failed: … HTTP 5xx` | GitHub-side problem; retry later. |
+| `LLM endpoint https://api.githubcopilot.com/chat/completions returned HTTP 400: … model …` | The configured `llm.model` is not available to your account; pick one from `copilot models`. |
+| `llm.apiKey/llm.apiKeyEnv cannot be used with llm.provider "copilot"` | Remove the key fields; Copilot authenticates through the stored sign-in. |
+
+Credential-handling guarantees: tokens are never written to stdout/stderr (including `--verbose` event lines, which carry only sizes and names), every error message passes through a redaction step that masks `gho_…`/`ghp_…`/`github_pat_…` and Copilot `tid=…` tokens even if a server echoes them, `copilot status` reports sources and paths but never values, and the credentials file is outside the workspace and the repository. Note that Copilot's `/chat/completions` endpoint is OpenAI-compatible, so tool calls, streaming, and thinking blocks behave as described elsewhere in this README; GitHub counts requests according to your plan.
 
 ## Timeouts and unavailable servers
 
@@ -315,37 +386,37 @@ The text a model says *alongside* its tool calls ("Let me check the file first."
 
 Each kind of activity has one color and one glyph, used the same way everywhere it appears — at the top level, inside subagents, and in `--verbose` event lines — so a conversation can be followed at a glance:
 
-| Activity | Glyph | Color |
-| --- | --- | --- |
-| Model thinking | `┌ thinking` / `│ …` / `└ thought for 1.2s` | magenta |
-| Tool calls | `· read_file: db.py` | cyan |
-| Tool failures, LLM/agent errors, failed subagents | `✗ …`, `LLM error: …` | red |
-| Subagent lifecycle | `▶ sub-1 started`, `✓ sub-1 finished` | green |
-| Subagent rail, queued subagents, waiting indicator, hints, banner | `│ sub-1 …`, `… queued`, `⏳ waiting…`, `(interrupted)` | dim |
-| Chat text (the model's answer, text alongside tool calls, `▸` subagent answers) | — | terminal default |
-| Chat prompt | `> ` | bold green |
+| Activity | Glyph | Color (256-color terminals) | Fallback (16 colors) |
+| --- | --- | --- | --- |
+| Model thinking | `┌ thinking` / `│ …` / `└ thought for 1.2s` | light steel blue (`110`) | bright blue |
+| Tool calls | `· read_file: db.py` | soft aqua (`80`) | bright cyan |
+| Tool failures, LLM/agent errors, failed subagents | `✗ …`, `LLM error: …` | light coral (`210`) | bright red |
+| Subagent lifecycle | `▶ sub-1 started`, `✓ sub-1 finished` | soft green (`114`) | bright green |
+| Subagent rail, queued subagents, waiting indicator, hints, banner | `│ sub-1 …`, `… queued`, `⏳ waiting…`, `(interrupted)` | gray (`245`) | bright black |
+| Chat text (the model's answer, text alongside tool calls, `▸` subagent answers) | — | terminal default | terminal default |
+| Chat prompt | `> ` | bold soft green | bold bright green |
 
 A dim rule (`──────…`) separates a stretch of progress lines (thinking, tool calls, subagents) from the chat text that follows it, so a turn reads as *thinking → tools → answer*; in chat mode a blank line separates turns. Answer text on stdout is never colored, and all styling lives on stderr, so `terminal-code-agent "…" > answer.txt` still captures just the answer.
 
 ```text
-┌ thinking                                   ← magenta
+┌ thinking                                   ← light steel blue
 │ Delegate one task and read db.py.
 └ thought for 0.8s
-────────────────────────────────────────     ← dim rule: progress → chat text
+────────────────────────────────────────     ← gray rule: progress → chat text
 Let me look around first.                    ← default (stdout)
-· delegate_to_subagent: SUB one              ← cyan
-▶ sub-1 started (1 running): SUB one         ← green
-    │ sub-1 ┌ thinking                       ← dim rail + magenta block
+· delegate_to_subagent: SUB one              ← soft aqua
+▶ sub-1 started (1 running): SUB one         ← soft green
+    │ sub-1 ┌ thinking                       ← gray rail + steel-blue block
     │ sub-1 └
-    │ sub-1 · read_file: nope.py             ← dim rail + cyan
-    │   ✗ File not found: nope.py            ← red
+    │ sub-1 · read_file: nope.py             ← gray rail + aqua
+    │   ✗ File not found: nope.py            ← light coral
     │ sub-1 ▸ Report: nope.py is missing.    ← default
-✓ sub-1 finished in 11ms: SUB one            ← green
+✓ sub-1 finished in 11ms: SUB one            ← soft green
 ────────────────────────────────────────
 connect() returns a Driver; nope.py does not exist.
 ```
 
-Only the basic 16-color ANSI palette is used, and neither yellow nor blue (poorly legible on light and dark backgrounds respectively), so the roles stay readable on both dark and light terminals. Color detection follows the usual conventions, in this order of precedence: `--color=always` / `--color=never` (`--no-color`), the [`NO_COLOR`](https://no-color.org) environment variable (any non-empty value disables), `FORCE_COLOR` (`0` disables, anything else enables — also for pipes and CI logs), `TERM=dumb` (disables), and finally whether stderr is a terminal that reports color support. When colors are off the output is byte-for-byte the same minus the escape codes: the glyphs and rules alone keep the roles apart.
+The palette is deliberately light and low-saturation — pastel tones from the 256-color set that read well on both dark and light backgrounds — with the "bright" ANSI variants as the fallback on 16-color terminals (`TERM=xterm`, `FORCE_COLOR=1`). Color depth is taken from the terminal (`getColorDepth`), or from `FORCE_COLOR` (`1` → 16 colors, `2`/`3` → 256) and `TERM`/`COLORTERM` when forcing colors on a pipe. Color detection follows the usual conventions, in this order of precedence: `--color=always` / `--color=never` (`--no-color`), the [`NO_COLOR`](https://no-color.org) environment variable (any non-empty value disables), `FORCE_COLOR` (`0` disables, anything else enables — also for pipes and CI logs), `TERM=dumb` (disables), and finally whether stderr is a terminal that reports color support. When colors are off the output is byte-for-byte the same minus the escape codes: the glyphs and rules alone keep the roles apart.
 
 ## Context limit
 
@@ -462,13 +533,13 @@ Configuration problems throw `ConfigError` (CLI exit code 2) with a specific mes
 - wrong types or out-of-range numbers (`contextLimit` ≤ 0, non-integer values, etc.);
 - `instructions` not an array, non-string entries;
 - missing instruction file, instruction path is a directory, permission denied;
-- `llm.apiKeyEnv` referencing an unset/empty variable; both `apiKey` and `apiKeyEnv` set;
+- `llm.apiKeyEnv` referencing an unset/empty variable; both `apiKey` and `apiKeyEnv` set; `llm.provider` not `"openai"`/`"copilot"`; `apiKey`/`apiKeyEnv` together with `provider: "copilot"`;
 - `llm.stream` not a boolean; `parallelToolCalls` not a boolean;
 - `lineEndings` not `"auto"`/`"lf"`/`"crlf"`; `llm.extraBody` not an object or setting a reserved field; `subagent.enabled` / `subagent.delegateReads` not a boolean; `subagent.readPrompt` empty or missing `{purpose}`; `subagent.maxConcurrency` out of range; `subagent.contextLimit` / `subagent.maxReportChars` invalid; subagent instruction files missing or larger than `subagent.contextLimit`;
 - `workspace` not existing or not a directory;
 - instructions larger than `contextLimit`.
 
-Runtime errors use `LlmError` (network failure, timeout, non-2xx response, invalid JSON, missing choices; CLI exit 3), `AgentError` (empty task, step limit exceeded; CLI exit 4), and `ToolError` (tool validation failures, surfaced to the model as error results).
+Runtime errors use `LlmError` (network failure, timeout, non-2xx response, invalid JSON, missing choices, Copilot sign-in/access problems; CLI exit 3), `AgentError` (empty task, step limit exceeded; CLI exit 4), and `ToolError` (tool validation failures, surfaced to the model as error results).
 
 ## Tests
 
@@ -476,7 +547,7 @@ Runtime errors use `LlmError` (network failure, timeout, non-2xx response, inval
 npm test
 ```
 
-The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), timeouts and unavailable servers (connect timeout, silent servers, cause-specific errors, CLI waiting notice, `--timeout`), thinking/reasoning (fields, split `<think>` tags, events, CLI blocks, `/thinking`, `--no-thinking`, `llm.extraBody`), multi-turn history and rollback, and CLI chat-mode behavior (streamed output, role colors and separators with `NO_COLOR`/`FORCE_COLOR`/`--color`, `/new`, `/continue` after an interruption, error recovery, `--once`/`--chat`), whole-file reads, gap-free `read_file` continuation and overlap rejection, delegated reads (reader subagents, chunking, duplicate rejection, `paths`, `readPrompt`), resumable runs, plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, explicit delegation via `run(msg, { delegate })`, `/delegate`, `--delegate`, `/tools`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures, subagent lifecycle events with ids/queueing/timings, CLI subagent status lines).
+The test suite uses Node's built-in test runner with a local mock HTTP server and a mock LLM — no network access or API key required. It covers config validation and instruction ordering, context trimming and truncation, all five tools, the delegation depth limit, full agent loops, SSE streaming (delta text, streamed tool-call fragments, JSON fallback, retries, aborts), timeouts and unavailable servers (connect timeout, silent servers, cause-specific errors, CLI waiting notice, `--timeout`), thinking/reasoning (fields, split `<think>` tags, events, CLI blocks, `/thinking`, `--no-thinking`, `llm.extraBody`), multi-turn history and rollback, and GitHub Copilot (device flow, credential store permissions, token exchange errors, session caching/refresh/401 retry, `copilot login|status|logout|models`, secret redaction), CLI chat-mode behavior (streamed output, role colors and separators with `NO_COLOR`/`FORCE_COLOR`/`--color`, `/new`, `/continue` after an interruption, error recovery, `--once`/`--chat`), whole-file reads, gap-free `read_file` continuation and overlap rejection, delegated reads (reader subagents, chunking, duplicate rejection, `paths`, `readPrompt`), resumable runs, plus parallel batching (concurrent reads/subagents, ordering, write/command barriers, `parallelToolCalls: false`) and subagents (`subagent.enabled: false`, explicit delegation via `run(msg, { delegate })`, `/delegate`, `--delegate`, `/tools`, `tasks` fan-out with concurrency limits, per-subagent context limits/instructions, report caps, partial failures, subagent lifecycle events with ids/queueing/timings, CLI subagent status lines).
 
 ## Project layout
 
@@ -485,11 +556,13 @@ bin/terminal-code-agent.js   CLI entry point
 src/index.js                 public library exports
 src/config.js                config loading, validation, instruction loading
 src/context.js               token estimation and context-budget trimming
-src/llm.js                   OpenAI-compatible HTTP client
+src/llm.js                   OpenAI-compatible HTTP client (with the per-request `llm.auth` hook)
+src/copilot.js               GitHub Copilot sign-in (device flow), credential store, token exchange
 src/agent.js                 agent loop and subagent delegation
 src/tools/                   the five tools (file, read-delegated, search, shell, subagent)
-config.json                  example configuration
+config.json                  example configuration (local Ollama)
+examples/config.copilot.json example configuration for GitHub Copilot
 instructions/                example instruction files
 test/                        node:test suite
-test-support/                test helpers (mock OpenAI-compatible server)
+test-support/                test helpers (mock OpenAI-compatible server, mock GitHub/Copilot server)
 ```

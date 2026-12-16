@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { startMockGithub } from "../test-support/mock-github.js";
 import { startMockLlm, textResponse, toolCallsResponse } from "../test-support/mock-llm.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -752,11 +753,12 @@ test("CLI colors thinking, tool calls, errors and subagent lines distinctly, and
   t.after(() => server.close());
   await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { maxSteps: 3, delegateReads: false } }), "utf8");
 
-  const MAGENTA = "\x1b[35m";
-  const CYAN = "\x1b[36m";
-  const RED = "\x1b[31m";
-  const GREEN = "\x1b[32m";
-  const DIM = "\x1b[2m";
+  // FORCE_COLOR=1 selects the 16-color fallback palette (bright ANSI tones).
+  const MAGENTA = "\x1b[94m"; // thinking (bright blue in the 16-color palette)
+  const CYAN = "\x1b[96m"; // tool calls
+  const RED = "\x1b[91m"; // errors
+  const GREEN = "\x1b[92m"; // subagent lifecycle
+  const DIM = "\x1b[90m"; // rail / separators (gray)
 
   // Not a terminal: no escape codes at all, roles are told apart by glyphs and rules.
   const plain = await runCli(["--once", "go"], { cwd: dir, env: { NO_COLOR: "", FORCE_COLOR: undefined } });
@@ -775,13 +777,23 @@ test("CLI colors thinking, tool calls, errors and subagent lines distinctly, and
   assert.ok(err.includes(`${CYAN}· execute_command: echo hi\x1b[39m`), err);
   assert.ok(err.includes(`${GREEN}▶ sub-1 started`), err);
   assert.ok(err.includes(`${GREEN}✓ sub-1 finished`), err);
-  assert.ok(err.includes(`${DIM}    │ sub-1 \x1b[22m${MAGENTA}┌ thinking\x1b[39m`), err);
-  assert.ok(err.includes(`${DIM}    │ sub-1 \x1b[22m${CYAN}· read_file: missing.txt\x1b[39m`), err);
+  assert.ok(err.includes(`${DIM}    │ sub-1 \x1b[39m${MAGENTA}┌ thinking\x1b[39m`), err);
+  assert.ok(err.includes(`${DIM}    │ sub-1 \x1b[39m${CYAN}· read_file: missing.txt\x1b[39m`), err);
   assert.ok(err.includes(`${RED}  ✗ `), err);
   assert.ok(err.includes(`${DIM}────`), err);
   // Stripping the escape codes yields exactly the plain rendering.
   const stripTimes = (text) => text.replace(/\x1b\[[0-9;]*m/g, "").replace(/in \d+m?s/g, "in Ns");
   assert.equal(stripTimes(err), stripTimes(plain.stderr));
+
+  // FORCE_COLOR=2 (or a 256-color terminal) selects the soft pastel palette.
+  const pastel = await runCli(["--once", "go"], { cwd: dir, env: { FORCE_COLOR: "2", NO_COLOR: undefined } });
+  assert.ok(pastel.stderr.includes("\x1b[38;5;110m┌ thinking\x1b[39m"), pastel.stderr);
+  assert.ok(pastel.stderr.includes("\x1b[38;5;80m· execute_command: echo hi\x1b[39m"), pastel.stderr);
+  assert.ok(pastel.stderr.includes("\x1b[38;5;114m▶ sub-1 started"), pastel.stderr);
+  assert.ok(pastel.stderr.includes("\x1b[38;5;210m  ✗ "), pastel.stderr);
+  assert.ok(pastel.stderr.includes("\x1b[38;5;245m────"), pastel.stderr);
+  assert.ok(!pastel.stderr.includes("\x1b[35m") && !pastel.stderr.includes("\x1b[31m"), "no saturated 16-color codes");
+  assert.equal(stripTimes(pastel.stderr), stripTimes(plain.stderr));
 
   // NO_COLOR wins over FORCE_COLOR; --color=never and --no-color disable too; --color forces.
   const noColor = await runCli(["--once", "go"], { cwd: dir, env: { FORCE_COLOR: "1", NO_COLOR: "1" } });
@@ -806,7 +818,116 @@ test("CLI prints LLM errors in red when colors are on", async (t) => {
   await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: "http://127.0.0.1:1/v1/chat/completions", model: "m" } }), "utf8");
   const result = await runCli(["--once", "--color", "go"], { cwd: dir, env: { NO_COLOR: undefined } });
   assert.equal(result.code, 3);
-  assert.match(result.stderr, /\x1b\[31mLLM error: Could not reach LLM endpoint .*connection refused.*\x1b\[39m\n/);
+  assert.match(result.stderr, /\x1b\[(91|38;5;210)mLLM error: Could not reach LLM endpoint .*connection refused.*\x1b\[39m\n/);
+});
+
+test("CLI copilot login/status/models/logout and llm.provider copilot runs, never printing tokens", async (t) => {
+  const dir = await makeTempDir(t);
+  const credDir = path.join(dir, "user-config");
+  const gh = await startMockGithub({
+    pendingPolls: 1,
+    completions: (body, index) =>
+      index === 0
+        ? { status: 200, body: { choices: [{ index: 0, message: { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "execute_command", arguments: JSON.stringify({ command: "echo hi" }) } }] }, finish_reason: "tool_calls" }] } }
+        : { status: 200, body: { choices: [{ index: 0, message: { role: "assistant", content: `Done via Copilot (${body.model})` }, finish_reason: "stop" }] } },
+  });
+  t.after(() => gh.close());
+  const env = { ...gh.env(), TERMINAL_CODE_AGENT_CONFIG_DIR: credDir, COPILOT_GITHUB_TOKEN: undefined, HOME: dir };
+  const secrets = /gho_|tid=mock-session/;
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { provider: "copilot", stream: false } }), "utf8");
+
+  // Not signed in: the run fails fast with the login hint (exit 3), status says so.
+  const before = await runCli(["--once", "go"], { cwd: dir, env });
+  assert.equal(before.code, 3);
+  assert.match(before.stderr, /LLM error: Not signed in to GitHub Copilot\. Run `terminal-code-agent copilot login`/);
+  const statusBefore = await runCli(["copilot", "status"], { cwd: dir, env });
+  assert.equal(statusBefore.code, 3);
+  assert.match(statusBefore.stdout, /Signed in:  no \(no credentials at .*copilot\.json, COPILOT_GITHUB_TOKEN not set\)\n  Next:       run `terminal-code-agent copilot login`/);
+
+  // Login: shows the code + URL, waits, stores the token with restrictive permissions.
+  const login = await runCli(["copilot", "login"], { cwd: dir, env });
+  assert.equal(login.code, 0, login.stderr);
+  assert.match(login.stdout, new RegExp(`To sign in, open ${gh.url}/login/device in a browser and enter the code:\\n\\n    ABCD-1234\\n`));
+  assert.match(login.stderr, /Waiting for you to authorize GitHub Copilot… \(code valid for 15 min, Ctrl-C to cancel\)\n✓ Signed in as octocat\. Copilot access confirmed \(plan: copilot_for_individual\)\.\n  Credentials stored in ~\/user-config\/copilot\.json \(readable only by you\)\. Nothing was added to config\.json\./);
+  assert.ok(!secrets.test(login.stdout + login.stderr), "login output must not contain tokens");
+  const credFile = path.join(credDir, "copilot.json");
+  if (process.platform !== "win32") assert.equal((await fs.stat(credFile)).mode & 0o777, 0o600);
+  assert.equal(JSON.parse(await fs.readFile(credFile, "utf8")).github.oauthToken, "gho_mockGitHubToken1234567890");
+
+  // Status: account, Copilot access, configured model; no tokens.
+  const status = await runCli(["copilot", "status"], { cwd: dir, env });
+  assert.equal(status.code, 0, status.stderr);
+  assert.match(status.stdout, /^GitHub Copilot\n  Signed in:  yes, as octocat, since \d{4}-\d{2}-\d{2} — credentials in ~\/user-config\/copilot\.json\n  Copilot:    access OK — API http:\/\/127\.0\.0\.1:\d+, plan copilot_for_individual, session token valid for \d+ more min \(renewed automatically\)\n  Config:     llm\.provider "copilot", model gpt-4\.1 \(config\.json\)\n$/);
+  assert.ok(!secrets.test(status.stdout + status.stderr));
+
+  // Models: chat models only, current one flagged, tool-call capability noted.
+  const models = await runCli(["copilot", "models"], { cwd: dir, env });
+  assert.equal(models.code, 0, models.stderr);
+  assert.equal(models.stdout, "gpt-4.1  GPT-4.1 (OpenAI)  [current]\no-mini   Mini (OpenAI)  [no tool calls]\n");
+
+  // A real run goes through the Copilot API with the session token; verbose output stays secret-free.
+  const run = await runCli(["--once", "-v", "go"], { cwd: dir, env });
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(run.stdout, "Done via Copilot (gpt-4.1)\n");
+  assert.match(run.stderr, /\[tool\] execute_command/);
+  assert.ok(!secrets.test(run.stdout + run.stderr), "verbose run must not leak tokens");
+  const chat = gh.requests.filter((r) => r.path === "/chat/completions");
+  assert.equal(chat.length, 2);
+  assert.match(chat[0].headers.authorization, /^Bearer tid=mock-session-/);
+  assert.equal(chat[0].headers["x-initiator"], "user");
+  assert.equal(chat[1].headers["x-initiator"], "agent");
+  assert.equal(chat[0].body.model, "gpt-4.1");
+
+  // Logout removes the file; a run afterwards asks to log in again.
+  const logout = await runCli(["copilot", "logout"], { cwd: dir, env });
+  assert.equal(logout.code, 0, logout.stderr);
+  assert.match(logout.stderr, /^✓ Signed out: removed ~\/user-config\/copilot\.json\.\nThe GitHub-side authorization stays active until you revoke it at https:\/\/github\.com\/settings\/applications\.\n$/);
+  await assert.rejects(() => fs.stat(credFile));
+  const logoutAgain = await runCli(["copilot", "logout"], { cwd: dir, env });
+  assert.match(logoutAgain.stderr, /^Not signed in: no stored credentials at /);
+  const after = await runCli(["--once", "go"], { cwd: dir, env });
+  assert.equal(after.code, 3);
+  assert.match(after.stderr, /Not signed in to GitHub Copilot/);
+
+  // Bad usage and config conflicts are configuration errors (exit 2).
+  const bad = await runCli(["copilot", "frobnicate"], { cwd: dir, env });
+  assert.equal(bad.code, 2);
+  assert.match(bad.stderr, /Usage: terminal-code-agent copilot <login\|status\|logout\|models> \(unknown subcommand "frobnicate"\)/);
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { provider: "copilot", apiKey: "sk-no" } }), "utf8");
+  const conflict = await runCli(["--once", "go"], { cwd: dir, env });
+  assert.equal(conflict.code, 2);
+  assert.match(conflict.stderr, /llm\.apiKey\/llm\.apiKeyEnv cannot be used with llm\.provider "copilot"/);
+  // Login still works without a usable config and tells the user what to set.
+  const loginNoConfig = await runCli(["copilot", "login", "-c", "missing.json"], { cwd: dir, env });
+  assert.equal(loginNoConfig.code, 0, loginNoConfig.stderr);
+  assert.match(loginNoConfig.stderr, /Set "llm": \{ "provider": "copilot" \} in missing\.json to use it/);
+});
+
+test("CLI copilot: accounts without Copilot access and revoked tokens get actionable errors", async (t) => {
+  const dir = await makeTempDir(t);
+  const credDir = path.join(dir, "user-config");
+  const gh = await startMockGithub({ pendingPolls: 0, copilotStatus: 403 });
+  t.after(() => gh.close());
+  const env = { ...gh.env(), TERMINAL_CODE_AGENT_CONFIG_DIR: credDir, COPILOT_GITHUB_TOKEN: undefined, HOME: dir };
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { provider: "copilot" } }), "utf8");
+
+  const login = await runCli(["copilot", "login"], { cwd: dir, env });
+  assert.equal(login.code, 3);
+  assert.match(login.stderr, /LLM error: This GitHub account does not have access to GitHub Copilot \(HTTP 403\)\. GitHub said: "Copilot is not available for this account"\. Make sure a Copilot plan is active for the account at https:\/\/github\.com\/settings\/copilot/);
+  const status = await runCli(["copilot", "status"], { cwd: dir, env });
+  assert.equal(status.code, 3);
+  assert.match(status.stdout, /Signed in:  yes, as octocat.*\n  Copilot:    not available — This GitHub account does not have access to GitHub Copilot/);
+  const run = await runCli(["--once", "go"], { cwd: dir, env });
+  assert.equal(run.code, 3);
+  assert.match(run.stderr, /does not have access to GitHub Copilot/);
+
+  // Revoked GitHub token (e.g. via an env var) → 401 with a re-login hint; nothing leaks.
+  const revoked = await runCli(["copilot", "status"], { cwd: dir, env: { ...env, COPILOT_GITHUB_TOKEN: "gho_revokedTokenValue000" } });
+  assert.equal(revoked.code, 3);
+  assert.match(revoked.stdout, /Signed in:  yes — from COPILOT_GITHUB_TOKEN \(environment\)\n  Copilot:    not available — GitHub rejected the GitHub token \(HTTP 401\): it is invalid or was revoked\. GitHub said: "Bad credentials"\. Run `terminal-code-agent copilot login`/);
+  assert.ok(!revoked.stdout.includes("gho_revoked"));
+  const logout = await runCli(["copilot", "logout"], { cwd: dir, env: { ...env, COPILOT_GITHUB_TOKEN: "gho_revokedTokenValue000" } });
+  assert.match(logout.stderr, /✓ Signed out.*\nNote: COPILOT_GITHUB_TOKEN is still set in this environment/);
 });
 
 test("CLI --verbose includes subagent ids in bracketed events", async (t) => {

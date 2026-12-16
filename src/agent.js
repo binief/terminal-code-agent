@@ -1,5 +1,6 @@
 import { AgentError } from "./errors.js";
 import { chatCompletion, streamChatCompletion } from "./llm.js";
+import { createCopilotAuth } from "./copilot.js";
 import { estimateMessagesTokens, trimMessages } from "./context.js";
 import { createTools, runTool, toOpenAiTools } from "./tools/index.js";
 
@@ -148,9 +149,16 @@ export class Agent {
    * @param {boolean} [options.stream] Stream responses (defaults to config.llm.stream, which defaults to true).
    */
   constructor(options = {}) {
-    const { config, depth = 0, fetchImpl, onEvent, stream, subagentIds } = options ?? {};
+    let { config } = options ?? {};
+    const { depth = 0, fetchImpl, onEvent, stream, subagentIds } = options ?? {};
     if (!config || typeof config !== "object") {
       throw new AgentError("Agent requires a resolved config object. Use loadConfig() first.");
+    }
+    // Providers with short-lived credentials get an `llm.auth` hook (see
+    // src/llm.js). Built once for the root agent and inherited by subagents
+    // through buildSubagentConfig, so the whole tree shares one token cache.
+    if (config.llm?.provider === "copilot" && !config.llm.auth) {
+      config = { ...config, llm: { ...config.llm, auth: createCopilotAuth({ fetchImpl, env: options.env }) } };
     }
     this.config = config;
     this.depth = depth;

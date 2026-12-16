@@ -7,6 +7,14 @@ import { loadConfig } from "../src/config.js";
 import { createAgent } from "../src/agent.js";
 import { ConfigError, LlmError, AgentError } from "../src/errors.js";
 import { summarizeToolCall, summarizeToolError } from "../src/format.js";
+import {
+  createCopilotAuth,
+  createCredentialStore,
+  login as copilotLogin,
+  logout as copilotLogout,
+  redactSecrets,
+  COPILOT_GITHUB_TOKEN_ENV,
+} from "../src/copilot.js";
 
 const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
@@ -28,6 +36,7 @@ function printUsage(stream) {
       `terminal-code-agent ${VERSION}`,
       "",
       "Usage: terminal-code-agent [options] [task]",
+      "       terminal-code-agent copilot <login|status|logout|models>",
       "",
       "Options:",
       "  -c, --config <file>    Path to a JSON configuration file (default: config.json)",
@@ -53,6 +62,14 @@ function printUsage(stream) {
       "  • When stdin is not a TTY (piped/redirected), the task is read from stdin (or the",
       "    task argument), run once, and the process exits.",
       "  • Use --once in scripts/CI even when stdin is a terminal.",
+      "",
+      "GitHub Copilot:",
+      "  copilot login      Sign in to GitHub (device flow) and authorize Copilot; stores the token",
+      "                     in your user config directory, readable only by you",
+      "  copilot status     Show the signed-in account and whether Copilot access works",
+      "  copilot logout     Remove the stored credentials",
+      "  copilot models     List the chat models available to your Copilot account",
+      "  Then set \"llm\": { \"provider\": \"copilot\" } in config.json (model defaults to gpt-4.1).",
       "",
     ].join("\n"),
   );
@@ -128,9 +145,24 @@ function parseArgv(argv) {
   if (options.once && options.chat) {
     throw new ConfigError("Options --once and --chat cannot be combined.");
   }
+  if (positionals[0] === "copilot") {
+    const sub = positionals[1];
+    if (!COPILOT_SUBCOMMANDS.includes(sub)) {
+      throw new ConfigError(
+        `Usage: terminal-code-agent copilot <${COPILOT_SUBCOMMANDS.join("|")}>${sub ? ` (unknown subcommand "${sub}")` : ""}.`,
+      );
+    }
+    if (positionals.length > 2) {
+      throw new ConfigError(`Unexpected arguments after "copilot ${sub}": ${positionals.slice(2).join(" ")}`);
+    }
+    options.command = { name: "copilot", action: sub };
+    return options;
+  }
   if (positionals.length > 0) options.task = positionals.join(" ");
   return options;
 }
+
+const COPILOT_SUBCOMMANDS = ["login", "status", "logout", "models"];
 
 async function readAllStdin() {
   const chunks = [];
@@ -165,40 +197,74 @@ export function shouldUseColor(stream, { mode = "auto", env = process.env } = {}
 }
 
 /**
+ * How many colors to use on `stream` once color is enabled: 256 on modern
+ * terminals (soft pastel palette), otherwise the 16-color "bright" palette.
+ * `FORCE_COLOR=1` → 16, `FORCE_COLOR=2|3` → 256 (Node's convention).
+ */
+export function colorDepth(stream, { mode = "auto", env = process.env } = {}) {
+  if (!shouldUseColor(stream, { mode, env })) return 1;
+  if (typeof env.FORCE_COLOR === "string" && env.FORCE_COLOR !== "") {
+    if (env.FORCE_COLOR === "2" || env.FORCE_COLOR === "3") return 256;
+    if (env.FORCE_COLOR === "1" || env.FORCE_COLOR === "true") return 16;
+  }
+  if (stream?.isTTY && typeof stream.getColorDepth === "function") return stream.getColorDepth(env) >= 8 ? 256 : 16;
+  return /256color|truecolor/i.test(env.TERM ?? "") || env.COLORTERM ? 256 : 16;
+}
+
+/**
  * One role, one color — the same wherever that kind of output appears
  * (top-level, inside subagents, and in --verbose event lines):
  *
- *   thinking   magenta   ┌ │ └ reasoning blocks
- *   tool       cyan      · tool calls
- *   error      red       ✗ tool failures, LLM/agent errors, failed subagents
- *   subagent   green     ▶ ✓ subagent lifecycle lines
- *   rail       dim       │ sub-1 prefixes, separators, waiting indicator, hints
- *   answer     default   the model's chat text (stdout) and ▸ subagent answers
- *   prompt     bold      the chat prompt
+ *   thinking   soft steel blue   ┌ │ └ reasoning blocks
+ *   tool       soft aqua         · tool calls
+ *   error      soft coral        ✗ tool failures, LLM/agent errors, failed subagents
+ *   subagent   soft green        ▶ ✓ subagent lifecycle lines
+ *   rail       gray              │ sub-1 prefixes, separators, waiting indicator, hints
+ *   answer     default           the model's chat text (stdout) and ▸ subagent answers
+ *   prompt     bold soft green   the chat prompt
  *
- * Only the basic 16-color ANSI palette is used (no yellow or blue, which are
- * hard to read on light/dark backgrounds respectively), so every role stays
- * legible on both dark and light terminals. Without color support the glyph
- * prefixes alone keep the roles apart.
+ * The 256-color palette uses light, low-saturation tones that read well on
+ * both dark and light backgrounds; the 16-color fallback uses the "bright"
+ * ANSI variants, which are the lightest tones those terminals offer. Without
+ * color support the glyph prefixes alone keep the roles apart.
  */
-export function createPalette(enabled) {
+const PALETTE_256 = Object.freeze({
+  thinking: "38;5;110", // light steel blue
+  tool: "38;5;80", // soft aqua
+  error: "38;5;210", // light coral
+  subagent: "38;5;114", // soft green
+  rail: "38;5;245", // mid gray
+  prompt: "1;38;5;114",
+});
+const PALETTE_16 = Object.freeze({
+  thinking: "94", // bright blue
+  tool: "96", // bright cyan
+  error: "91", // bright red
+  subagent: "92", // bright green
+  rail: "90", // bright black (gray)
+  prompt: "1;92",
+});
+
+export function createPalette(enabled, depth = 256) {
+  const codes = depth >= 256 ? PALETTE_256 : PALETTE_16;
   const wrap = (open, close = "\x1b[39m") =>
     enabled ? (text) => (text === "" ? "" : `${open}${text}${close}`) : (text) => text;
   return Object.freeze({
     enabled,
-    thinking: wrap("\x1b[35m"),
-    tool: wrap("\x1b[36m"),
-    error: wrap("\x1b[31m"),
-    subagent: wrap("\x1b[32m"),
-    rail: wrap("\x1b[2m", "\x1b[22m"),
+    depth: enabled ? depth : 1,
+    thinking: wrap(`\x1b[${codes.thinking}m`),
+    tool: wrap(`\x1b[${codes.tool}m`),
+    error: wrap(`\x1b[${codes.error}m`),
+    subagent: wrap(`\x1b[${codes.subagent}m`),
+    rail: wrap(`\x1b[${codes.rail}m`),
     bold: wrap("\x1b[1m", "\x1b[22m"),
-    prompt: wrap("\x1b[1;32m", "\x1b[0m"),
+    prompt: wrap(`\x1b[${codes.prompt}m`, "\x1b[0m"),
   });
 }
 
 function createOutput({ color = "auto" } = {}) {
   let atLineStart = true;
-  const c = createPalette(shouldUseColor(process.stderr, { mode: color }));
+  const c = createPalette(shouldUseColor(process.stderr, { mode: color }), colorDepth(process.stderr, { mode: color }));
   const dim = c.rail;
   // Thinking blocks go to stderr (like all progress output) so stdout stays
   // the answer only; each reasoning line is prefixed with a rail.
@@ -599,10 +665,146 @@ function exitCodeForError(error) {
 }
 
 function describeError(error) {
-  if (error instanceof ConfigError) return `Configuration error: ${error.message}`;
-  if (error instanceof LlmError) return `LLM error: ${error.message}`;
-  if (error instanceof AgentError) return `Agent error: ${error.message}`;
-  return `Unexpected error: ${error?.stack ?? error}`;
+  // Never let a token reach the terminal, whatever produced the message.
+  if (error instanceof ConfigError) return redactSecrets(`Configuration error: ${error.message}`);
+  if (error instanceof LlmError) return redactSecrets(`LLM error: ${error.message}`);
+  if (error instanceof AgentError) return redactSecrets(`Agent error: ${error.message}`);
+  return redactSecrets(`Unexpected error: ${error?.stack ?? error}`);
+}
+
+function tildify(filePath) {
+  const home = process.env.HOME || process.env.USERPROFILE;
+  return home && filePath.startsWith(home) ? `~${filePath.slice(home.length)}` : filePath;
+}
+
+/**
+ * `terminal-code-agent copilot <login|status|logout|models>`.
+ *
+ * Config is optional here: `status`/`models` use it only to show the model
+ * name, so a missing or invalid config.json does not block signing in.
+ */
+async function runCopilotCommand(action, options, output) {
+  const c = output.c;
+  const env = process.env;
+  const store = createCredentialStore({ env });
+  let config = null;
+  let configNote = null;
+  try {
+    config = await loadConfig({ configFile: options.configFile, cwd: options.workspace, cwdBaseDir: process.cwd() });
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    configNote = error.message;
+  }
+  const configuredModel = config?.llm?.provider === "copilot" ? config.llm.model : null;
+  const providerHint =
+    config?.llm?.provider === "copilot"
+      ? null
+      : `Set "llm": { "provider": "copilot" } in ${options.configFile} to use it (model defaults to gpt-4.1; \`terminal-code-agent copilot models\` lists others).`;
+
+  switch (action) {
+    case "login": {
+      const controller = new AbortController();
+      const onSigint = () => controller.abort();
+      process.on("SIGINT", onSigint);
+      try {
+        const existing = await store.load();
+        if (existing?.source === "env") {
+          output.infoLine(`Note: ${COPILOT_GITHUB_TOKEN_ENV} is set and takes precedence over stored credentials.`);
+        }
+        let polls = 0;
+        const result = await copilotLogin({
+          env,
+          store,
+          signal: controller.signal,
+          onCode: (code) => {
+            output.writeText(
+              `\nTo sign in, open ${c.bold(code.verificationUri)} in a browser and enter the code:\n\n` +
+                `    ${c.bold(code.userCode)}\n\n`,
+            );
+            output.infoLine(
+              `Waiting for you to authorize GitHub Copilot… (code valid for ${Math.round(code.expiresIn / 60)} min, Ctrl-C to cancel)`,
+            );
+          },
+          onWaiting: () => {
+            polls += 1;
+            if (polls % 6 === 0) output.infoLine("Still waiting for authorization…");
+          },
+        });
+        output.statusLine(
+          c.subagent(`✓ Signed in${result.user ? ` as ${result.user}` : ""}. Copilot access confirmed${result.copilot.plan ? ` (plan: ${result.copilot.plan})` : ""}.`),
+        );
+        output.infoLine(`  Credentials stored in ${tildify(result.credentialsPath)} (readable only by you). Nothing was added to ${options.configFile}.`);
+        if (providerHint) output.infoLine(`  ${providerHint}`);
+        return 0;
+      } catch (error) {
+        if (controller.signal.aborted) {
+          output.endLine();
+          output.infoLine("(sign-in cancelled)");
+          return 130;
+        }
+        throw error;
+      } finally {
+        process.off("SIGINT", onSigint);
+      }
+    }
+    case "status": {
+      const auth = createCopilotAuth({ env, store });
+      const status = await auth.status();
+      output.writeText(`${c.bold("GitHub Copilot")}\n`);
+      if (!status.signedIn) {
+        output.writeText(`  Signed in:  no (no credentials at ${tildify(status.credentialsPath)}, ${COPILOT_GITHUB_TOKEN_ENV} not set)\n`);
+        output.writeText(`  Next:       run \`terminal-code-agent copilot login\`\n`);
+        return 3;
+      }
+      const where = status.source === "env" ? `from ${COPILOT_GITHUB_TOKEN_ENV} (environment)` : `credentials in ${tildify(status.credentialsPath)}`;
+      const since = status.createdAt ? `, since ${status.createdAt.slice(0, 10)}` : "";
+      output.writeText(`  Signed in:  yes${status.user ? `, as ${status.user}` : ""}${since} — ${where}\n`);
+      if (status.copilot.ok) {
+        const minutes = Math.max(0, Math.round((status.copilot.expiresAt - Date.now()) / 60_000));
+        output.writeText(
+          `  Copilot:    ${c.subagent("access OK")} — API ${status.copilot.apiBase}${status.copilot.plan ? `, plan ${status.copilot.plan}` : ""}, session token valid for ${minutes} more min (renewed automatically)\n`,
+        );
+      } else {
+        output.writeText(`  Copilot:    ${c.error("not available")} — ${redactSecrets(status.copilot.error)}\n`);
+      }
+      if (configuredModel) output.writeText(`  Config:     llm.provider "copilot", model ${configuredModel} (${options.configFile})\n`);
+      else if (configNote) output.writeText(`  Config:     not loaded — ${configNote}\n`);
+      else output.writeText(`  Config:     ${providerHint}\n`);
+      return status.copilot.ok ? 0 : 3;
+    }
+    case "logout": {
+      const result = await copilotLogout({ env, store });
+      if (result.removed) output.statusLine(c.subagent(`✓ Signed out: removed ${tildify(result.credentialsPath)}.`));
+      else output.infoLine(`Not signed in: no stored credentials at ${tildify(result.credentialsPath)}.`);
+      if (result.envTokenSet) {
+        output.infoLine(`Note: ${COPILOT_GITHUB_TOKEN_ENV} is still set in this environment and will keep being used until you unset it.`);
+      }
+      output.infoLine("The GitHub-side authorization stays active until you revoke it at https://github.com/settings/applications.");
+      return 0;
+    }
+    case "models": {
+      const auth = createCopilotAuth({ env, store });
+      const models = await auth.listModels();
+      if (models.length === 0) {
+        output.statusLine("No chat models were returned for this account.");
+        return 0;
+      }
+      const width = Math.max(...models.map((m) => m.id.length));
+      for (const m of models) {
+        const flags = [
+          m.id === configuredModel ? "current" : null,
+          m.toolCalls === false ? "no tool calls" : null,
+          m.enabled === false ? "disabled by policy" : null,
+          m.picker === false ? "not in model picker" : null,
+        ].filter(Boolean);
+        output.writeText(`${m.id.padEnd(width)}  ${m.name}${m.vendor ? ` (${m.vendor})` : ""}${flags.length > 0 ? `  [${flags.join(", ")}]` : ""}\n`);
+      }
+      output.infoLine(`Use one with "llm": { "provider": "copilot", "model": "<id>" }. Models without tool calls cannot drive the agent's tools.`);
+      return 0;
+    }
+    default:
+      throw new ConfigError(`Unknown copilot subcommand: ${action}`);
+  }
 }
 
 /**
@@ -768,7 +970,10 @@ function createLineQueue(rl) {
  */
 async function runChat({ agent, options, session, output, initialTask }) {
   const interactive = Boolean(process.stdin.isTTY);
-  const promptPalette = createPalette(shouldUseColor(process.stdout, { mode: options.color }));
+  const promptPalette = createPalette(
+    shouldUseColor(process.stdout, { mode: options.color }),
+    colorDepth(process.stdout, { mode: options.color }),
+  );
   const prompt = interactive ? promptPalette.prompt("> ") : "";
   const rl = interactive
     ? createInterface({ input: process.stdin, output: process.stdout, terminal: true })
@@ -844,6 +1049,18 @@ async function main() {
   }
   if (options.version) {
     process.stdout.write(`${VERSION}\n`);
+    return;
+  }
+
+  if (options.command?.name === "copilot") {
+    const output = createOutput({ color: options.color });
+    try {
+      process.exitCode = await runCopilotCommand(options.command.action, options, output);
+    } catch (error) {
+      output.endLine();
+      output.errorLine(describeError(error));
+      process.exitCode = exitCodeForError(error);
+    }
     return;
   }
 

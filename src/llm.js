@@ -79,10 +79,11 @@ function linkExternalSignal(externalSignal, controller) {
   return () => externalSignal.removeEventListener("abort", onAbort);
 }
 
-function buildHeaders(llm, accept = "application/json") {
+function buildHeaders(llm, accept = "application/json", authHeaders = {}) {
   const headers = {
     "content-type": "application/json",
     accept,
+    ...authHeaders,
     ...(llm.headers ?? {}),
   };
   if (llm.apiKey) {
@@ -91,6 +92,45 @@ function buildHeaders(llm, accept = "application/json") {
     }
   }
   return headers;
+}
+
+/**
+ * Work out the URL and headers for one request attempt.
+ *
+ * `llm.auth` is an optional provider hook (`{ resolve({ signal, messages }),
+ * invalidate() }`, see src/copilot.js) for endpoints whose credentials are
+ * short-lived and must never sit in the config: `resolve` returns `{ url?,
+ * headers? }` freshly for every attempt, so a retried request picks up a
+ * refreshed token. An explicit `llm.url` still wins over the provider's URL.
+ */
+async function resolveRequestTarget(llm, accept, { signal, messages, stream }) {
+  if (!llm.auth || typeof llm.auth.resolve !== "function") {
+    return { url: llm.url, headers: buildHeaders(llm, accept) };
+  }
+  let resolved;
+  try {
+    resolved = await llm.auth.resolve({ signal, messages, stream });
+  } catch (error) {
+    if (error instanceof LlmError) throw error;
+    throw new LlmError(`Could not prepare LLM credentials: ${error?.message ?? error}`, { cause: error });
+  }
+  const url = typeof llm.url === "string" && llm.url.length > 0 ? llm.url : resolved?.url;
+  if (typeof url !== "string" || url.length === 0) {
+    throw new LlmError("LLM configuration is missing a URL (neither llm.url nor the provider supplied one).");
+  }
+  return { url, headers: buildHeaders(llm, accept, resolved?.headers ?? {}) };
+}
+
+/**
+ * After an HTTP 401 with a provider hook, drop its cached credentials once
+ * and signal that the attempt should be repeated with fresh ones.
+ */
+function shouldRetryUnauthorized(llm, response, state) {
+  if (response.status !== 401 || state.authRetried) return false;
+  if (!llm.auth || typeof llm.auth.invalidate !== "function") return false;
+  state.authRetried = true;
+  llm.auth.invalidate();
+  return true;
 }
 
 /**
@@ -375,17 +415,17 @@ export async function chatCompletion(options) {
   if (typeof fetchImpl !== "function") {
     throw new LlmError("No fetch implementation available. Use Node.js 18+ or pass fetchImpl.");
   }
-  if (!llm || typeof llm.url !== "string") {
+  if (!llm || (typeof llm.url !== "string" && !llm.auth)) {
     throw new LlmError("LLM configuration is missing a URL.");
   }
 
-  const headers = buildHeaders(llm, "application/json");
   const body = JSON.stringify(
     buildRequestBody({ model: llm.model, messages, tools, temperature, stream: false, extraBody: llm.extraBody }),
   );
   const timeoutMs = llm.timeoutMs ?? 120_000;
   const connectTimeoutMs = llm.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const maxRetries = llm.maxRetries ?? 0;
+  const authState = { authRetried: false };
 
   let lastError;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -396,13 +436,24 @@ export async function chatCompletion(options) {
       controller.abort();
     }, timeoutMs);
     const unlink = linkExternalSignal(signal, controller);
+    let url = llm.url;
     try {
+      // Credentials/endpoint first (provider errors such as "not signed in"
+      // are final and never retried), then the request itself.
+      let target;
+      try {
+        target = await resolveRequestTarget(llm, "application/json", { signal: controller.signal, messages, stream: false });
+      } catch (error) {
+        if (signal?.aborted) throw new LlmError("LLM request was aborted.", { cause: error });
+        throw error;
+      }
+      url = target.url;
       let response;
       try {
-        await assertReachable(llm.url, connectTimeoutMs, controller.signal);
-        response = await fetchImpl(llm.url, {
+        await assertReachable(url, connectTimeoutMs, controller.signal);
+        response = await fetchImpl(url, {
           method: "POST",
-          headers,
+          headers: target.headers,
           body,
           signal: controller.signal,
         });
@@ -410,8 +461,8 @@ export async function chatCompletion(options) {
         if (signal?.aborted) {
           throw new LlmError("LLM request was aborted.", { cause: error });
         }
-        const reason = describeFetchFailure(error, { url: llm.url, timeoutMs, connectTimeoutMs, timedOut });
-        lastError = new LlmError(`Could not reach LLM endpoint ${llm.url}: ${reason}`, { cause: error });
+        const reason = describeFetchFailure(error, { url, timeoutMs, connectTimeoutMs, timedOut });
+        lastError = new LlmError(`Could not reach LLM endpoint ${url}: ${reason}`, { cause: error });
         if (attempt < maxRetries) {
           const delayMs = retryDelayMs(attempt);
           onRetry?.({ attempt: attempt + 1, delayMs, reason: lastError.message });
@@ -428,12 +479,16 @@ export async function chatCompletion(options) {
         if (signal?.aborted) throw new LlmError("LLM request was aborted.", { cause: error });
         const reason = timedOut
           ? `response body did not complete within ${timeoutMs}ms (llm.timeoutMs)`
-          : describeFetchFailure(error, { url: llm.url, timeoutMs, connectTimeoutMs });
-        throw new LlmError(`LLM endpoint ${llm.url} failed while sending its response: ${reason}`, { cause: error });
+          : describeFetchFailure(error, { url, timeoutMs, connectTimeoutMs });
+        throw new LlmError(`LLM endpoint ${url} failed while sending its response: ${reason}`, { cause: error });
       }
 
       if (!response.ok) {
-        lastError = httpErrorFromResponse(llm.url, response, responseText);
+        lastError = httpErrorFromResponse(url, response, responseText);
+        if (shouldRetryUnauthorized(llm, response, authState)) {
+          attempt -= 1; // does not consume a retry
+          continue;
+        }
         if (RETRYABLE_STATUS.has(response.status) && attempt < maxRetries) {
           const delayMs = retryDelayMs(attempt);
           onRetry?.({ attempt: attempt + 1, delayMs, reason: lastError.message });
@@ -449,7 +504,7 @@ export async function chatCompletion(options) {
       } catch (error) {
         const snippet = responseText.length > 300 ? `${responseText.slice(0, 300)}…` : responseText;
         throw new LlmError(
-          `LLM endpoint ${llm.url} returned invalid JSON: ${error.message}` +
+          `LLM endpoint ${url} returned invalid JSON: ${error.message}` +
             `${snippet.trim() ? ` (body starts with: ${snippet.trim()})` : ""}`,
           { cause: error },
         );
@@ -498,17 +553,17 @@ export async function streamChatCompletion(options) {
   if (typeof fetchImpl !== "function") {
     throw new LlmError("No fetch implementation available. Use Node.js 18+ or pass fetchImpl.");
   }
-  if (!llm || typeof llm.url !== "string") {
+  if (!llm || (typeof llm.url !== "string" && !llm.auth)) {
     throw new LlmError("LLM configuration is missing a URL.");
   }
 
-  const headers = buildHeaders(llm, "text/event-stream, application/json");
   const body = JSON.stringify(
     buildRequestBody({ model: llm.model, messages, tools, temperature, stream: true, extraBody: llm.extraBody }),
   );
   const timeoutMs = llm.timeoutMs ?? 120_000;
   const connectTimeoutMs = llm.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const maxRetries = llm.maxRetries ?? 0;
+  const authState = { authRetried: false };
 
   let lastError;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -516,6 +571,7 @@ export async function streamChatCompletion(options) {
     const unlink = linkExternalSignal(signal, controller);
     let timer = null;
     let timedOut = false;
+    let url = llm.url;
     const armTimer = () => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
@@ -553,12 +609,25 @@ export async function streamChatCompletion(options) {
     };
 
     try {
+      let target;
+      try {
+        target = await resolveRequestTarget(llm, "text/event-stream, application/json", {
+          signal: controller.signal,
+          messages,
+          stream: true,
+        });
+      } catch (error) {
+        if (timer) clearTimeout(timer);
+        if (signal?.aborted) throw new LlmError("LLM request was aborted.", { cause: error });
+        throw error;
+      }
+      url = target.url;
       let response;
       try {
-        await assertReachable(llm.url, connectTimeoutMs, controller.signal);
-        response = await fetchImpl(llm.url, {
+        await assertReachable(url, connectTimeoutMs, controller.signal);
+        response = await fetchImpl(url, {
           method: "POST",
-          headers,
+          headers: target.headers,
           body,
           signal: controller.signal,
         });
@@ -566,8 +635,8 @@ export async function streamChatCompletion(options) {
         if (signal?.aborted) {
           throw new LlmError("LLM request was aborted.", { cause: error });
         }
-        const reason = describeFetchFailure(error, { url: llm.url, timeoutMs, connectTimeoutMs, timedOut });
-        lastError = new LlmError(`Could not reach LLM endpoint ${llm.url}: ${reason}`, { cause: error });
+        const reason = describeFetchFailure(error, { url, timeoutMs, connectTimeoutMs, timedOut });
+        lastError = new LlmError(`Could not reach LLM endpoint ${url}: ${reason}`, { cause: error });
         if (await retryOrThrow(lastError)) continue;
         throw lastError;
       }
@@ -579,7 +648,12 @@ export async function streamChatCompletion(options) {
         } catch {
           // Body may be empty or already aborted; keep the status error.
         }
-        lastError = httpErrorFromResponse(llm.url, response, responseText);
+        lastError = httpErrorFromResponse(url, response, responseText);
+        if (shouldRetryUnauthorized(llm, response, authState)) {
+          if (timer) clearTimeout(timer);
+          attempt -= 1; // does not consume a retry
+          continue;
+        }
         if (RETRYABLE_STATUS.has(response.status) && (await retryOrThrow(lastError))) continue;
         throw lastError;
       }
@@ -618,7 +692,7 @@ export async function streamChatCompletion(options) {
         state.eventCount += 1;
         if (obj.error) {
           const message = typeof obj.error === "string" ? obj.error : obj.error?.message ?? JSON.stringify(obj.error);
-          throw new LlmError(`LLM stream error from ${llm.url}: ${message}`);
+          throw new LlmError(`LLM stream error from ${url}: ${message}`);
         }
         if (obj.usage) state.usage = obj.usage;
         const choice = Array.isArray(obj.choices) ? obj.choices[0] : undefined;
@@ -681,7 +755,7 @@ export async function streamChatCompletion(options) {
           obj = JSON.parse(payload);
         } catch (error) {
           throw new LlmError(
-            `LLM endpoint ${llm.url} sent invalid JSON in its SSE stream: ${error.message}` +
+            `LLM endpoint ${url} sent invalid JSON in its SSE stream: ${error.message}` +
               ` (chunk starts with: ${payload.slice(0, 120)})`,
             { cause: error },
           );
@@ -762,8 +836,8 @@ export async function streamChatCompletion(options) {
         if (error instanceof LlmError) throw error;
         const reason = timedOut
           ? `no data for ${timeoutMs}ms (llm.timeoutMs). The server stopped sending or is still loading the model; increase llm.timeoutMs if it is slow.`
-          : describeFetchFailure(error, { url: llm.url, timeoutMs, connectTimeoutMs });
-        lastError = new LlmError(`LLM stream from ${llm.url} failed: ${reason}`, { cause: error });
+          : describeFetchFailure(error, { url, timeoutMs, connectTimeoutMs });
+        lastError = new LlmError(`LLM stream from ${url} failed: ${reason}`, { cause: error });
         if (await retryOrThrow(lastError)) continue;
         throw lastError;
       }
@@ -782,7 +856,7 @@ export async function streamChatCompletion(options) {
 
       if (mode === "sse") {
         if (state.eventCount === 0) {
-          lastError = new LlmError(`LLM endpoint ${llm.url} returned an empty event stream.`);
+          lastError = new LlmError(`LLM endpoint ${url} returned an empty event stream.`);
           if (await retryOrThrow(lastError)) continue;
           throw lastError;
         }
@@ -814,7 +888,7 @@ export async function streamChatCompletion(options) {
       } catch (error) {
         const snippet = (fallbackText ?? "").slice(0, 300);
         throw new LlmError(
-          `LLM endpoint ${llm.url} returned invalid JSON: ${error.message}` +
+          `LLM endpoint ${url} returned invalid JSON: ${error.message}` +
             `${snippet.trim() ? ` (body starts with: ${snippet.trim()})` : ""}`,
           { cause: error },
         );
