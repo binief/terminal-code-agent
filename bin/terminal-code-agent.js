@@ -601,6 +601,8 @@ function formatEvent(event) {
       return `[tool]${tag} ${event.name} ${JSON.stringify(event.arguments)}`;
     case "tool_result":
       return `[tool]${tag} ${event.name} ${event.ok ? "ok" : "error"} (${event.output.length} chars)`;
+    case "loop_guard":
+      return `[tool]${tag} ${event.name} loop guard: ${event.notes.map((note) => clip(note.replace(/^\[|\]$/g, ""), 200)).join(" | ")}`;
     case "subagent_queued":
       return `[subagent] ${event.subagentId}${subagentProgress(event)} queued (depth ${event.depth}, max concurrency ${event.maxConcurrency}): ${event.task}`;
     case "subagent_start":
@@ -755,6 +757,15 @@ function handleEvent(event, { verbose, output, session }) {
     case "tool_result":
       if (!event.ok) {
         output.statusLine(`${c.rail(`${subIndent}${rail}`)}${c.error(`  ✗ ${summarizeToolError(event.output)}`)}`);
+      }
+      break;
+    case "loop_guard":
+      // Wasted work spotted (repeated identical call, file read via the
+      // shell): one short line so the user sees why the model is nudged.
+      for (const note of event.notes) {
+        const text = note.replace(/^\[(?:loop guard|hint): /, "").replace(/\]$/, "");
+        const warning = note.startsWith("[loop guard");
+        output.statusLine(`${c.rail(`${subIndent}${rail}`)}${(warning ? c.error : c.rail)(`  ${warning ? "↻" : "·"} ${clip(text, warning ? 140 : 90)}`)}`);
       }
       break;
     case "subagent_queued":

@@ -126,12 +126,23 @@ test("read_file returns whole files and truncates on line boundaries with a cont
 
   // A windowed read that fits returns exactly those lines.
   assert.equal(await read.execute({ path: "big.txt", offset: 3, limit: 2 }), "line 03 xxxxxxxx\nline 04 xxxxxxxx");
-  // A windowed read that does not fit truncates with a marker pointing at the next line.
+  // An explicit offset+limit range is exactly what was asked for: it is
+  // returned in full even when it exceeds maxToolOutputChars.
   const windowed = await read.execute({ path: "big.txt", offset: 10, limit: 40 });
-  const windowMarker = windowed.match(/showing lines 10-(\d+) of 50; call read_file with offset=(\d+) to continue/);
-  assert.ok(windowMarker, `expected a continuation marker, got: ${windowed}`);
-  assert.equal(Number(windowMarker[2]), Number(windowMarker[1]) + 1);
-  assert.ok(windowed.length <= 200);
+  assert.ok(windowed.length > 200);
+  assert.ok(!windowed.includes("truncated"));
+  assert.deepEqual(windowed.split("\n"), big.split("\n").slice(9, 49));
+  // A limit past the end simply stops at the last line (the overlap with the
+  // previous window is pointed out, not rejected).
+  const tail = await read.execute({ path: "big.txt", offset: 48, limit: 10 });
+  assert.deepEqual(tail.split("\n").slice(0, 3), big.split("\n").slice(47, 50));
+  assert.match(tail, /\[note: lines 48-49 were already returned/);
+  // Offset without limit (continuation to the end of file) stays capped.
+  const head = await read.execute({ path: "big.txt" }); // truncated whole-file read → continuation offset
+  const cont = Number(head.match(/offset=(\d+) to continue/)[1]);
+  const openEnded = await read.execute({ path: "big.txt", offset: cont });
+  assert.ok(openEnded.length <= 200);
+  assert.match(openEnded, new RegExp(`showing lines ${cont}-(\\d+) of 50; call read_file with offset=(\\d+) to continue`));
 });
 
 test("read_file rejects overlapping windowed reads and reports the exact continue offset", async (t) => {
@@ -144,16 +155,24 @@ test("read_file rejects overlapping windowed reads and reports the exact continu
   });
   const read = toolByName(tools, "read_file");
 
-  // Read a small window, then an overlapping window that starts inside it.
+  // Read a small window, then an overlapping explicit window: allowed (a
+  // deliberate re-read), but the overlap is pointed out.
   const firstWindow = await read.execute({ path: "big.txt", offset: 10, limit: 5 });
   assert.match(firstWindow, /^row 10 /);
+  assert.ok(!firstWindow.includes("[note:"));
+  const overlapping = await read.execute({ path: "big.txt", offset: 12, limit: 5 });
+  assert.match(overlapping, /^row 12 [y]+\nrow 13 /);
+  assert.match(overlapping, /\[note: lines 12-14 were already returned by the previous read_file call \(lines 10-14\)/);
+  // A disjoint window carries no note.
+  const nextWindow = await read.execute({ path: "big.txt", offset: 17, limit: 5 });
+  assert.match(nextWindow, /^row 17 /);
+  assert.ok(!nextWindow.includes("[note:"));
+  // An open-ended read (offset only) that overlaps the previous window is
+  // rejected with the exact offset to continue from.
   await assert.rejects(
-    () => read.execute({ path: "big.txt", offset: 12, limit: 5 }),
-    /Overlapping read of big\.txt: lines 12-16 overlap lines 10-14.*Continue with offset=15/,
+    () => read.execute({ path: "big.txt", offset: 19 }),
+    /Overlapping read of big\.txt: lines 19-60 overlap lines 17-21.*Continue with offset=22/,
   );
-  // The exact suggested offset works.
-  const nextWindow = await read.execute({ path: "big.txt", offset: 15, limit: 5 });
-  assert.match(nextWindow, /^row 15 /);
 
   // A truncated whole-file read leaves the exact offset to continue from;
   // guessing a nearby overlapping window is rejected with that offset.

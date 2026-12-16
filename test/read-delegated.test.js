@@ -53,7 +53,8 @@ test("top-level read_file goes through a reader subagent that returns only purpo
   const events = [];
   const agent = createAgent({ config, onEvent: (e) => events.push(e) });
   assert.equal(readTool(agent).delegated, true);
-  assert.deepEqual(readTool(agent).parameters.required, ["purpose"]);
+  assert.deepEqual(readTool(agent).parameters.required, []);
+  assert.deepEqual(Object.keys(readTool(agent).parameters.properties), ["path", "offset", "limit", "paths", "purpose"]);
 
   const answer = await agent.run("inspect db");
   assert.equal(answer, "answer: connect(url) is defined at line 3 and returns Driver(url) (line 4).");
@@ -273,4 +274,44 @@ test("chunkLines covers every line exactly once within the byte budget", () => {
   }
   assert.equal(covered, 50);
   assert.deepEqual(chunkLines([], 100), [{ first: 1, last: 0, lines: [] }]);
+});
+
+test("delegated read_file with offset/limit returns the exact lines directly, untruncated and without a subagent", async (t) => {
+  const dir = await makeTempDir(t);
+  const lines = Array.from({ length: 300 }, (_, i) => `line ${i + 1}: ${"x".repeat(60)}`);
+  await fs.writeFile(path.join(dir, "big.py"), lines.join("\n") + "\n", "utf8");
+  let readerCalls = 0;
+  const server = await startMockLlm((body) => {
+    if (isReaderRequest(body)) {
+      readerCalls += 1;
+      return textResponse("report");
+    }
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  // maxToolOutputChars is far smaller than the 120 requested lines (~8 KB).
+  const config = await makeConfig(t, server.url, { maxToolOutputChars: 1000 }, dir);
+  const agent = createAgent({ config });
+  const read = readTool(agent);
+
+  const exact = await read.execute({ path: "big.py", offset: 101, limit: 120 });
+  assert.equal(exact.split("\n")[0], "big.py: lines 101-220 of 300");
+  assert.deepEqual(exact.split("\n").slice(1), lines.slice(100, 220));
+  assert.ok(!exact.includes("truncated"));
+  assert.equal(readerCalls, 0, "an exact range must not spend a reader subagent");
+
+  // The same range again is fine (it is the caller's explicit request, not a duplicate purpose).
+  assert.equal(await read.execute({ path: "big.py", offset: 101, limit: 120 }), exact);
+  // No purpose is needed; offset alone reads to the end but is capped with a continue marker.
+  const open = await read.execute({ path: "big.py", offset: 290 });
+  assert.match(open, /^big\.py: lines 290-300 of 300\n/);
+  const capped = await read.execute({ path: "big.py", offset: 1 });
+  assert.match(capped, /\[read_file output truncated: showing lines 1-(\d+) of 300; call read_file with offset=\d+ to continue\]$/);
+  assert.ok(capped.length <= 1000 + "big.py: lines 1-300 of 300\n".length);
+
+  await assert.rejects(() => read.execute({ path: "big.py", offset: 301, limit: 5 }), /past the end of file: big\.py has 300 lines/);
+  await assert.rejects(() => read.execute({ path: "big.py", offset: 0, limit: 5 }), /positive integer/);
+  await assert.rejects(() => read.execute({ paths: ["big.py"], offset: 1, limit: 5 }), /pass `path`, not `paths`/);
+  await assert.rejects(() => read.execute({ path: "big.py" }), /Invalid purpose.*or pass offset and limit/);
+  await assert.rejects(() => read.execute({ path: "nope.py", offset: 1, limit: 5 }), /File not found/);
 });

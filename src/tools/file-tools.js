@@ -21,9 +21,9 @@ function isProbablyBinary(buffer) {
  * lines were shown and the exact `offset` to pass next, so reads can be
  * chained without gaps or overlap.
  */
-function formatReadOutput(contentLines, { firstLineNo, totalLines, maxChars }) {
+export function formatReadOutput(contentLines, { firstLineNo, totalLines, maxChars }) {
   const fullBody = contentLines.join("\n");
-  if (fullBody.length <= maxChars) {
+  if (!Number.isFinite(maxChars) || fullBody.length <= maxChars) {
     const lastShown = firstLineNo + contentLines.length - 1;
     const nextOffset = contentLines.length > 0 && lastShown < totalLines ? lastShown + 1 : null;
     return { text: fullBody, truncated: false, lines: contentLines.length, nextOffset };
@@ -132,9 +132,11 @@ export function createReadFileTool({ config }) {
     parallelSafe: true,
     description:
       "Read a text file inside the workspace. Omit offset and limit to read the whole file in one call; that is " +
-      "the normal way to inspect a file. Use offset/limit only to continue a file too large for one call: a " +
-      "truncated result ends with a marker stating which lines were shown and the exact `offset` to pass next. " +
-      "Always continue from that reported offset; never request overlapping ranges.",
+      "the normal way to inspect a file. Pass offset and limit to get exactly that line range, verbatim and never " +
+      "truncated (use this for the specific lines you need, e.g. before an edit). A read without limit that is too " +
+      "large for one call ends with a marker stating which lines were shown and the exact `offset` to pass next; " +
+      "always continue from that offset and never request overlapping ranges. Never read files through " +
+      "execute_command (cat, sed, type, python -c …): this tool is faster and tracks what you already read.",
     parameters: {
       type: "object",
       properties: {
@@ -148,7 +150,8 @@ export function createReadFileTool({ config }) {
         limit: {
           type: "integer",
           minimum: 1,
-          description: "Optional maximum number of lines to return. Omit to read through the end of the file.",
+          description:
+            "Optional maximum number of lines to return. With offset, the lines offset..offset+limit-1 are returned exactly, without truncation. Omit to read through the end of the file.",
         },
       },
       required: ["path"],
@@ -178,11 +181,19 @@ export function createReadFileTool({ config }) {
       }
 
       const state = stateFor(absolutePath, stats);
+      let overlapNote = "";
       if (hasWindow && state.last) {
         const reqFirst = start + 1;
         const reqLast = limitRaw !== undefined ? Math.min(start + limitRaw, totalLines) : totalLines;
-        const { first, last, next } = state.last;
-        if (reqFirst <= last && reqLast >= first) {
+        const { first, last, next, truncated } = state.last;
+        if (reqFirst <= last && reqLast >= first && limitRaw !== undefined && !truncated) {
+          // An explicit range overlapping an earlier *complete* window is a
+          // deliberate re-read (e.g. checking lines before an edit): allowed,
+          // with a reminder of what was already returned.
+          overlapNote = `\n\n[note: lines ${Math.max(reqFirst, first)}-${Math.min(reqLast, last)} were already returned by the previous read_file call (lines ${first}-${last}); avoid re-reading ranges you have seen.]`;
+        } else if (reqFirst <= last && reqLast >= first) {
+          // Guessing an offset inside a truncated read's range (or re-paging
+          // an open-ended read) duplicates lines: point at the exact offset.
           const continueHint =
             next === null
               ? `The file has ${totalLines} line${totalLines === 1 ? "" : "s"}; omit offset and limit to read the whole file again.`
@@ -212,10 +223,13 @@ export function createReadFileTool({ config }) {
         firstLineNo = start + 1;
       }
 
+      // An explicit line range is what the caller asked for: return it in
+      // full. Only open-ended reads (whole file, or offset to the end) are
+      // capped, with a marker giving the exact offset to continue from.
       const formatted = formatReadOutput(contentLines, {
         firstLineNo,
         totalLines,
-        maxChars: config.maxToolOutputChars,
+        maxChars: limitRaw !== undefined ? Infinity : config.maxToolOutputChars,
       });
       const shownLines = Math.max(0, formatted.lines);
       const shownFirst = firstLineNo;
@@ -226,15 +240,17 @@ export function createReadFileTool({ config }) {
         // not an overlap error (it may re-check a region). A truncated
         // whole-file read leaves a continuation point.
         state.last = formatted.truncated && formatted.nextOffset !== null
-          ? { first: shownFirst, last: shownLast, next: formatted.nextOffset }
+          ? { first: shownFirst, last: shownLast, next: formatted.nextOffset, truncated: true }
           : null;
       } else {
-        state.last = shownLines > 0 ? { first: shownFirst, last: shownLast, next: formatted.nextOffset } : null;
+        state.last = shownLines > 0
+          ? { first: shownFirst, last: shownLast, next: formatted.nextOffset, truncated: formatted.truncated }
+          : null;
       }
 
       // Preserve an exact trailing newline for untruncated whole-file reads.
       if (!formatted.truncated && !hasWindow) return text;
-      return formatted.text;
+      return formatted.text + overlapNote;
     },
   };
 }

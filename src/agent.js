@@ -3,6 +3,7 @@ import { chatCompletion, streamChatCompletion } from "./llm.js";
 import { createCopilotAuth } from "./copilot.js";
 import { estimateMessagesTokens, trimMessages } from "./context.js";
 import { createTools, runTool, toOpenAiTools } from "./tools/index.js";
+import { createCallLedger } from "./loop-guard.js";
 
 /**
  * Validate the `delegate` option of `run()`: `true` is not allowed (tasks are
@@ -187,6 +188,8 @@ export class Agent {
       readWithSubagent: (spec) => this.readWithSubagent(spec),
     });
     this.openAiTools = toOpenAiTools(this.tools);
+    // Per-run loop guard (identical repeated calls, files read via the shell).
+    this._ledger = null;
   }
 
   /**
@@ -272,6 +275,7 @@ export class Agent {
       this._initialized = true;
     }
     this.messages.push({ role: "user", content: task });
+    this._ledger = createCallLedger({ delegatedReads: this.tools.some((tool) => tool.name === "read_file" && tool.delegated === true) });
 
     try {
       return await this._runLoop({ stream, signal, delegate });
@@ -499,6 +503,13 @@ export class Agent {
 
       const runOne = async (call, index) => {
         const result = await runTool(this.tools, call.name, call.arguments, { signal });
+        // Loop guard notes ride along with the tool output so the model sees
+        // them exactly where the wasted call happened.
+        const notes = this._ledger?.record({ name: call.name, arguments: call.arguments, ok: result.ok, output: result.output }) ?? [];
+        if (notes.length > 0) {
+          result.output = `${result.output}\n\n${notes.join("\n")}`;
+          this.emit({ type: "loop_guard", step, id: call.id, name: call.name, notes });
+        }
         this.emit({
           type: "tool_result",
           step,

@@ -1276,3 +1276,51 @@ test("sequential tasks (parallel:false) emit start/end back-to-back with no queu
     .map((e) => `${e.type}:${e.subagentId}`);
   assert.deepEqual(lifecycle, ["subagent_start:sub-1", "subagent_end:sub-1", "subagent_start:sub-2", "subagent_end:sub-2"]);
 });
+
+test("agent appends loop-guard notes to tool results: shell file reads and identical repeated calls", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "app.py"), "def main():\n    return 1\n", "utf8");
+  const steps = [
+    toolCallsResponse([{ id: "c1", name: "execute_command", arguments: { command: "cat app.py" } }]),
+    toolCallsResponse([{ id: "c2", name: "execute_command", arguments: { command: "head -n 1 app.py" } }]),
+    toolCallsResponse([{ id: "c3", name: "execute_command", arguments: { command: "cat app.py" } }]),
+    toolCallsResponse([{ id: "c4", name: "search", arguments: { pattern: "nothing_here" } }]),
+    toolCallsResponse([{ id: "c5", name: "search", arguments: { pattern: "nothing_here" } }]),
+    toolCallsResponse([{ id: "c6", name: "search", arguments: { pattern: "nothing_here" } }]),
+  ];
+  let requests = [];
+  const server = await startMockLlm((body, index) => {
+    requests.push(body);
+    return index < steps.length ? steps[index] : textResponse("done");
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { subagent: { enabled: false } }, dir);
+  const events = [];
+  const agent = createAgent({ config, onEvent: (e) => events.push(e) });
+  assert.equal(await agent.run("look"), "done");
+
+  const toolMessages = agent.messages.filter((m) => m.role === "tool").map((m) => m.content);
+  // 1st and 2nd shell reads: the real output, then a hint.
+  assert.match(toolMessages[0], /^exit_code: 0\nstdout:\ndef main\(\):\n {4}return 1\n\n\[hint: reading files via cat wastes steps and loses line addressing\. read_file with `path`, `offset` and `limit` returns exactly those lines verbatim and untruncated\.\]$/);
+  assert.match(toolMessages[1], /\[hint: reading files via head/);
+  // 3rd read of the same file: explicit warning.
+  assert.match(toolMessages[2], /\[loop guard: app\.py has now been read 3 times through shell commands \(cat\)[^\]]*Stop paging through it this way/);
+  // Identical searches with identical results: the third one is flagged.
+  assert.ok(!toolMessages[3].includes("[loop guard"));
+  assert.ok(!toolMessages[4].includes("[loop guard"));
+  assert.match(toolMessages[5], /\[loop guard: this is call #3 of search with identical arguments in this run, and the result is identical to the previous 2/);
+  // The model sees the notes in its next request.
+  const lastRequest = requests.at(-1);
+  assert.ok(lastRequest.messages.some((m) => m.role === "tool" && /loop guard: this is call #3 of search/.test(m.content)));
+  // Events let the CLI show what happened.
+  const guard = events.filter((e) => e.type === "loop_guard");
+  assert.deepEqual(guard.map((e) => e.name), ["execute_command", "execute_command", "execute_command", "search"]);
+  assert.equal(guard.at(-1).step, 6);
+
+  // The ledger is per run: a new run starts counting afresh.
+  requests = [];
+  assert.equal(await agent.run("again"), "done");
+  const secondRun = agent.messages.filter((m) => m.role === "tool").map((m) => m.content).slice(6);
+  assert.ok(secondRun.every((content) => !content.includes("[loop guard")), secondRun.join("\n---\n"));
+});
