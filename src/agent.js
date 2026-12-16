@@ -4,6 +4,69 @@ import { createCopilotAuth } from "./copilot.js";
 import { estimateMessagesTokens, trimMessages } from "./context.js";
 import { createTools, runTool, toOpenAiTools } from "./tools/index.js";
 import { createCallLedger } from "./loop-guard.js";
+import { summarizeToolCall } from "./format.js";
+import { formatRanges, mergeRanges } from "./read-coverage.js";
+
+// Tokens set aside for the context note that replaces dropped messages.
+const CONTEXT_NOTE_RESERVE_TOKENS = 200;
+const CONTEXT_NOTE_MAX_CHARS = 400;
+
+/**
+ * One-line digest of the tool calls that context trimming removed, so the
+ * model still knows what it already did: files read (with line ranges),
+ * files edited, commands run.
+ *
+ * @param {Array<object>} droppedAssistantMessages assistant messages with tool_calls
+ * @returns {string} e.g. "read_file app.py (lines 108-153, 218-275), db.py (40-114); create_or_edit_file app.py ×2; execute_command ×3"
+ */
+export function summarizeDroppedWork(droppedAssistantMessages) {
+  const reads = new Map(); // path -> ranges or null (whole file / purpose)
+  const edits = new Map(); // path -> count
+  const others = new Map(); // tool name -> count
+  for (const message of droppedAssistantMessages) {
+    for (const call of message.tool_calls ?? []) {
+      const name = call.function?.name ?? call.name;
+      let args = {};
+      try {
+        args = JSON.parse(call.function?.arguments ?? "{}") ?? {};
+      } catch {
+        // Unparseable arguments: count the call by name only.
+      }
+      if (name === "read_file" && (typeof args.path === "string" || Array.isArray(args.paths))) {
+        for (const p of Array.isArray(args.paths) ? args.paths : [args.path]) {
+          const existing = reads.get(p) ?? [];
+          if (Number.isInteger(args.offset) || Number.isInteger(args.limit)) {
+            const first = Number.isInteger(args.offset) ? args.offset : 1;
+            const last = Number.isInteger(args.limit) ? first + args.limit - 1 : Infinity;
+            if (existing !== null) existing.push([first, last]);
+            reads.set(p, existing);
+          } else {
+            reads.set(p, null); // whole file or purpose read: ranges are moot
+          }
+        }
+      } else if (name === "create_or_edit_file" && typeof args.path === "string") {
+        edits.set(args.path, (edits.get(args.path) ?? 0) + 1);
+      } else {
+        others.set(name, (others.get(name) ?? 0) + 1);
+      }
+    }
+  }
+  const parts = [];
+  if (reads.size > 0) {
+    const items = [...reads].map(([p, ranges]) => {
+      if (ranges === null || ranges.length === 0) return p;
+      const merged = mergeRanges(ranges.map(([a, b]) => [a, b === Infinity ? a : b]));
+      return `${p} (lines ${formatRanges(merged)})`;
+    });
+    parts.push(`read_file ${items.join(", ")}`);
+  }
+  if (edits.size > 0) {
+    parts.push(`create_or_edit_file ${[...edits].map(([p, n]) => (n > 1 ? `${p} ×${n}` : p)).join(", ")}`);
+  }
+  for (const [name, n] of others) parts.push(n > 1 ? `${name} ×${n}` : name);
+  const text = parts.join("; ");
+  return text.length > CONTEXT_NOTE_MAX_CHARS ? `${text.slice(0, CONTEXT_NOTE_MAX_CHARS - 1)}…` : text;
+}
 
 /**
  * Validate the `delegate` option of `run()`: `true` is not allowed (tasks are
@@ -315,7 +378,15 @@ export class Agent {
         throw new AgentError("Agent run was aborted.");
       }
 
-      const trimmed = trimMessages(this.messages, { maxTokens: contextLimit });
+      let trimmed = trimMessages(this.messages, { maxTokens: contextLimit });
+      let contextNote = null;
+      if (trimmed.dropped > 0) {
+        // Make room for a note in place of the dropped messages, then tell
+        // the model what it can no longer see so it does not redo that work,
+        // and release the read coverage of results it can no longer see.
+        trimmed = trimMessages(this.messages, { maxTokens: Math.max(1, contextLimit - CONTEXT_NOTE_RESERVE_TOKENS) });
+        contextNote = this._contextNote(trimmed.messages);
+      }
       if (trimmed.dropped > 0 || trimmed.truncated) {
         this.emit({
           type: "context_trimmed",
@@ -325,10 +396,15 @@ export class Agent {
           contextLimit,
         });
       }
+      let baseMessages = trimmed.messages;
+      if (contextNote) {
+        baseMessages = [...trimmed.messages];
+        baseMessages.splice(contextNote.index, 0, contextNote.message);
+      }
 
       const requestMessages = this._pendingNudge
         ? [
-            ...trimmed.messages,
+            ...baseMessages,
             {
               role: "system",
               content:
@@ -337,7 +413,7 @@ export class Agent {
                 "and skip anything that already completed.",
             },
           ]
-        : trimmed.messages;
+        : baseMessages;
       this.emit({
         type: "llm_request",
         step: step + 1,
@@ -420,12 +496,75 @@ export class Agent {
       if (aborted) {
         throw new AgentError("Agent run was aborted.");
       }
+      this._assertProductive();
     }
 
     throw new AgentError(
       `Agent exceeded maxSteps (${maxSteps}) without producing a final answer. ` +
         `Increase ${this.depth === 0 ? "maxSteps" : "subagent.maxSteps"} or narrow the task.`,
     );
+  }
+
+  /**
+   * Stop the run when the last `loopGuard.maxUnproductiveCalls` tool calls
+   * all repeated work already done — the model is looping and the remaining
+   * step budget would only be burnt on more of the same. The history stays
+   * valid and the run can be continued with a more specific instruction.
+   */
+  _assertProductive() {
+    const max = this.config.loopGuard?.maxUnproductiveCalls ?? 0;
+    if (!(max > 0) || !this._ledger) return;
+    const { streak, last } = this._ledger.unproductive();
+    if (streak < max) return;
+    const lastText = last ? ` Last call: ${last.name} ${last.summary} (${last.reason}).` : "";
+    throw new AgentError(
+      `Stopped after ${streak} consecutive tool calls that only repeated work already done — the model is looping.${lastText} ` +
+        "Give it a narrower or more specific instruction to continue (loopGuard.maxUnproductiveCalls: " +
+        `${max}; 0 disables this stop).`,
+      { code: "ERR_AGENT_LOOP" },
+    );
+  }
+
+  /**
+   * After trimming dropped messages: release read coverage for tool results
+   * that are no longer in the request, and build a system note (and the
+   * index to insert it at: after the pinned system/task messages) that
+   * summarizes the dropped work.
+   *
+   * @param {Array<object>} keptMessages the trimmed request messages
+   * @returns {{ index: number, message: object } | null}
+   */
+  _contextNote(keptMessages) {
+    const keptToolCallIds = new Set(keptMessages.filter((m) => m.role === "tool").map((m) => m.tool_call_id));
+    this._ledger?.retainContext(keptToolCallIds);
+
+    // Dropped = every message of the history that is not in the request. The
+    // kept suffix is contiguous, so everything before its first message (apart
+    // from the pinned system/task messages) was dropped.
+    let systemCount = 0;
+    while (systemCount < this.messages.length && this.messages[systemCount]?.role === "system") systemCount += 1;
+    const firstTask = this.messages[systemCount]?.role === "user" ? this.messages[systemCount] : null;
+    const dropped = [];
+    for (let i = systemCount; i < this.messages.length; i++) {
+      const message = this.messages[i];
+      if (message === firstTask) continue;
+      if (message.role === "assistant" && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+        if (!message.tool_calls.every((call) => keptToolCallIds.has(call.id))) dropped.push(message);
+      }
+    }
+    const droppedCalls = dropped.reduce((n, m) => n + m.tool_calls.length, 0);
+    // Insert after the pinned prefix: leading system messages and the task.
+    let index = 0;
+    while (index < keptMessages.length && keptMessages[index]?.role === "system") index += 1;
+    if (firstTask && keptMessages[index]?.role === "user" && keptMessages[index].content === firstTask.content) index += 1;
+    const digest = summarizeDroppedWork(dropped);
+    const content =
+      `[context note: earlier messages were dropped from this request to fit the context limit` +
+      `${droppedCalls > 0 ? ` (${droppedCalls} tool call${droppedCalls === 1 ? "" : "s"} in ${dropped.length} step${dropped.length === 1 ? "" : "s"})` : ""}. ` +
+      "The task is the first user message above. The dropped work already happened: do not redo edits or commands, " +
+      `and re-read only the lines you still need${digest ? ` (already done: ${digest})` : ""}. ` +
+      "Continue from the most recent messages below.]";
+    return { index, message: { role: "system", content } };
   }
 
   /**
@@ -502,10 +641,15 @@ export class Agent {
       }
 
       const runOne = async (call, index) => {
-        const result = await runTool(this.tools, call.name, call.arguments, { signal });
+        const result = await runTool(this.tools, call.name, call.arguments, {
+          signal,
+          callId: call.id,
+          coverage: this._ledger?.coverage ?? null,
+        });
         // Loop guard notes ride along with the tool output so the model sees
         // them exactly where the wasted call happened.
-        const notes = this._ledger?.record({ name: call.name, arguments: call.arguments, ok: result.ok, output: result.output }) ?? [];
+        const notes =
+          this._ledger?.record({ name: call.name, arguments: call.arguments, ok: result.ok, output: result.output, code: result.code }) ?? [];
         if (notes.length > 0) {
           result.output = `${result.output}\n\n${notes.join("\n")}`;
           this.emit({ type: "loop_guard", step, id: call.id, name: call.name, notes });

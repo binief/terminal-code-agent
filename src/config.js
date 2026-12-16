@@ -16,6 +16,12 @@ export const DEFAULT_CONFIG = Object.freeze({
   color: "auto",
   markdown: true,
   commandPolicy: DEFAULT_COMMAND_POLICY,
+  loopGuard: Object.freeze({
+    // End a run after this many consecutive tool calls that only repeated
+    // work already done (identical call+result, or a read refused because
+    // its lines were already in context). 0 disables the stop.
+    maxUnproductiveCalls: 10,
+  }),
   subagent: Object.freeze({
     enabled: true,
     maxDepth: 2,
@@ -43,8 +49,10 @@ const TOP_LEVEL_KEYS = new Set([
   "color",
   "markdown",
   "commandPolicy",
+  "loopGuard",
   "subagent",
 ]);
+const LOOP_GUARD_KEYS = new Set(["maxUnproductiveCalls"]);
 
 /**
  * Supported `color` values: `auto` (colors on a terminal unless NO_COLOR is
@@ -488,6 +496,21 @@ export async function resolveConfig(raw, options = {}) {
   }
   commandPolicy = Object.freeze(commandPolicy);
 
+  let loopGuard = { ...DEFAULT_CONFIG.loopGuard };
+  if (raw.loopGuard !== undefined) {
+    if (!isPlainObject(raw.loopGuard)) {
+      throw new ConfigError(`Invalid configuration: loopGuard must be an object. Received ${JSON.stringify(raw.loopGuard)}.`);
+    }
+    assertKnownKeys(raw.loopGuard, LOOP_GUARD_KEYS, "loopGuard");
+    loopGuard.maxUnproductiveCalls = optionalInteger(
+      raw.loopGuard.maxUnproductiveCalls,
+      "loopGuard.maxUnproductiveCalls",
+      DEFAULT_CONFIG.loopGuard.maxUnproductiveCalls,
+      { min: 0, max: 10_000 },
+    );
+  }
+  loopGuard = Object.freeze(loopGuard);
+
   let markdown = DEFAULT_CONFIG.markdown;
   if (raw.markdown !== undefined) {
     if (typeof raw.markdown !== "boolean") {
@@ -610,6 +633,7 @@ export async function resolveConfig(raw, options = {}) {
     color,
     markdown,
     commandPolicy,
+    loopGuard,
     subagent,
     source,
   };

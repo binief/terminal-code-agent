@@ -212,6 +212,7 @@ Configuration is a JSON object, supplied as a file (`loadConfig({ configFile })`
 | `parallelToolCalls` | `boolean` | no | `true` | Run independent tool calls from the same assistant turn concurrently (see [Parallel execution](#parallel-execution)). Set to `false` to force every tool call to run one at a time. |
 | `color` | `"auto" \| "always" \| "never" \| "plain"` | no | `"auto"` | Terminal colors. `auto`: on when stderr is a terminal (unless `NO_COLOR` is set); `always`: also on pipes; `never` (alias `plain`): colorless output in the terminal's default color — no escape codes at all. `--color` / `--no-color` on the command line override it. See [Colors and separators](#colors-and-separators). |
 | `markdown` | `boolean` | no | `true` | Render Markdown in answers, thinking and subagent blocks when the output is a terminal (or colors are forced). `false` shows the model's text verbatim. `--markdown` / `--no-markdown` override it. See [Markdown rendering](#markdown-rendering). |
+| `loopGuard` | `object` | no | `{ "maxUnproductiveCalls": 10 }` | `maxUnproductiveCalls`: end a run (with a resumable error) after this many consecutive tool calls that only repeated work already done — identical call and result, or a read refused because its lines were already in context. `0` disables the stop. See [Loop guard](#loop-guard). |
 | `commandPolicy` | `object` | no | `{ "fileReads": "block", "fileWrites": "block", "search": "warn" }` | What `execute_command` may be used for. Each of `fileReads`, `fileWrites`, `search` is `"block"` (the command is refused with the right tool named), `"warn"` (it runs, with a `[policy note: …]` appended), or `"allow"`. See [Command policy](#command-policy). |
 | `lineEndings` | `"auto" \| "lf" \| "crlf"` | no | `"auto"` | Line-ending convention for files **created** by `create_or_edit_file` (`auto` = the operating system's, i.e. CRLF on Windows, LF elsewhere). Edits and overwrites always keep the existing file's convention. |
 | `subagent.enabled` | `boolean` | no | `true` | Enable subagents. When `false`, `delegate_to_subagent` is not registered at all (the agent exposes only the four file/search/command tools) and `runSubagent`/`runSubagents` reject. |
@@ -561,6 +562,32 @@ Small models sometimes fall into a reading loop: paging through a file in slight
 | The same file read that way 3+ times in one run | `[loop guard: app.py has now been read 3 times through shell commands (python), in overlapping or repeated slices. Stop paging through it this way: … Decide what to do with what you have already seen.]` |
 | The same tool called with identical arguments 3+ times **and** identical output each time | `[loop guard: this is call #3 of search with identical arguments in this run, and the result is identical to the previous 2 — nothing has changed. Do not repeat it; use the output you already have, or take a different action.]` |
 
+### Read coverage: no line is returned twice
+
+The most expensive loop a small model falls into is not detected by either rule above: `read_file app.py 108-125`, then `108-124`, then `108-123`… — each call has *different* arguments, each succeeds, and each hands the model lines it already has, so the context fills with repeats until the real task is trimmed away. The agent therefore keeps a per-run **read coverage** ledger (`src/read-coverage.js`): every `read_file` result records which lines of which file version (path + mtime + size) are now in the model's context, and both `read_file` variants consult it for exact-range reads (`offset` + `limit`):
+
+| Request | Result |
+| --- | --- |
+| Range fully inside lines already returned | **Refused without content**: `Error: lines 108-125 of app.py were already returned in full by earlier read_file calls in this run (lines 108-153, 218-275 are in your context). Nothing new to read: use the lines you already have, or proceed with an edit or your answer.` From the third refusal of a file: `This is refused read #3 of app.py; stop re-reading it.` |
+| Range partly overlapping | Only the new lines are returned; the seen part is marked in place: `[lines 150-153 omitted: already returned earlier in this run]` followed by `app.py: lines 154-159 of 390` and those lines. |
+| Any windowed read | Ends with the coverage picture when more of the file is in context: `[already in your context from earlier reads of this file: lines 108-159, 218-275]`. |
+
+A whole-file read covers the whole file; `purpose` reads (reader subagents) never enter the main context and do not count; editing the file starts fresh coverage for the new version. Coverage is tied to the tool call that produced it: when context trimming drops that result from the request, its lines are released, so re-reading something the model genuinely cannot see any more is allowed again.
+
+### Stopping a run that only loops
+
+Refusals and loop-guard notes stop the *cost* of a loop but not the loop itself: a model that is pattern-completing will issue the next variant anyway. The ledger therefore counts the streak of consecutive **unproductive** tool calls — a refused re-read (coverage or `Duplicate read of …`), or an identical call with an identical result — and after `loopGuard.maxUnproductiveCalls` of them (default 10; `0` disables) the run ends with an `AgentError` (`code: "ERR_AGENT_LOOP"`):
+
+```
+Agent error: Stopped after 10 consecutive tool calls that only repeated work already done — the model is looping. Last call: read_file app.py (lines 218-271) (refused: already in context). Give it a narrower or more specific instruction to continue (loopGuard.maxUnproductiveCalls: 10; 0 disables this stop).
+```
+
+Any real work (an edit, a command, a search with new results, a read of new lines) resets the streak. The history stays valid and `canContinue` is true, so in chat mode the next message — ideally a more specific one — resumes from where it stopped instead of starting over. With the trace that motivated this, the run ends after 16 LLM calls instead of `maxSteps`.
+
+### Context note when trimming drops steps
+
+When [context trimming](#context-limit) has to drop earlier steps, the model loses the memory of what it already did, which is another way loops start. The request then carries a short system note right after the pinned task, e.g. `[context note: earlier messages were dropped from this request to fit the context limit (6 tool calls in 6 steps). The task is the first user message above. The dropped work already happened: do not redo edits or commands, and re-read only the lines you still need (already done: read_file app.py (lines 120-137, 200-259), db.py (lines 1-20); create_or_edit_file db.py; execute_command). Continue from the most recent messages below.]`. The digest is capped at a few hundred characters and the budget (`contextLimit`) still holds — the trim reserves room for the note. Requests that needed no trimming carry no note.
+
 Commands that do real work are never flagged: `npm test`, `python manage.py test`, `cat x | grep y`, `cat package.json | jq .name`, `sed -i …`, a `python -c` that opens a file for writing or computes something, and so on. Re-running `npm test` after each edit is fine too — the identical-call rule needs the *output* to be identical as well. Counters are per run (per `run()` call) and per agent, so subagents have their own.
 
 The CLI shows each note as a short line under the tool call (`· reading files via cat …` in gray, `↻ app.py has now been read 3 times …` in the error color); `--verbose` prints the full `[tool] execute_command loop guard: …` event. Programmatically it is a `loop_guard` event `{ step, id, name, notes }`. The tool descriptions carry the matching guidance (`read_file`: read each range once, use `offset`/`limit` for the lines you need; `execute_command`: follow `[policy note]`/`[loop guard]`/`[hint]` notes), and the shipped `instructions/base.md` adds only the general rule: when a result carries a note, change what you do next.
@@ -596,7 +623,7 @@ Configuration problems throw `ConfigError` (CLI exit code 2) with a specific mes
 - missing instruction file, instruction path is a directory, permission denied;
 - `llm.apiKeyEnv` referencing an unset/empty variable; both `apiKey` and `apiKeyEnv` set; `llm.provider` not `"openai"`/`"copilot"`; `apiKey`/`apiKeyEnv` together with `provider: "copilot"`;
 - `llm.stream` not a boolean; `parallelToolCalls` not a boolean;
-- `lineEndings` not `"auto"`/`"lf"`/`"crlf"`; `color` not `"auto"`/`"always"`/`"never"`/`"plain"`; `markdown` not a boolean; `commandPolicy` not an object, with an unknown key, or with a value other than `"block"`/`"warn"`/`"allow"`; `llm.extraBody` not an object or setting a reserved field; `subagent.enabled` / `subagent.delegateReads` not a boolean; `subagent.readPrompt` empty or missing `{purpose}`; `subagent.maxConcurrency` out of range; `subagent.contextLimit` / `subagent.maxReportChars` invalid; `subagent.showLines` not a positive integer or `"all"`; subagent instruction files missing or larger than `subagent.contextLimit`;
+- `lineEndings` not `"auto"`/`"lf"`/`"crlf"`; `color` not `"auto"`/`"always"`/`"never"`/`"plain"`; `markdown` not a boolean; `commandPolicy` not an object, with an unknown key, or with a value other than `"block"`/`"warn"`/`"allow"`; `llm.extraBody` not an object or setting a reserved field; `subagent.enabled` / `subagent.delegateReads` not a boolean; `subagent.readPrompt` empty or missing `{purpose}`; `subagent.maxConcurrency` out of range; `loopGuard` not an object, with an unknown key, or `loopGuard.maxUnproductiveCalls` not an integer 0–10000; `subagent.contextLimit` / `subagent.maxReportChars` invalid; `subagent.showLines` not a positive integer or `"all"`; subagent instruction files missing or larger than `subagent.contextLimit`;
 - `workspace` not existing or not a directory;
 - instructions larger than `contextLimit`.
 

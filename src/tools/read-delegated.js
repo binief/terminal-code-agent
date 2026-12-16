@@ -1,6 +1,7 @@
 import { ToolError } from "../errors.js";
 import { estimateTokens, CHARS_PER_TOKEN } from "../context.js";
-import { formatReadOutput, loadTextFile } from "./file-tools.js";
+import { coverageNote, formatReadOutput, loadTextFile } from "./file-tools.js";
+import { coveredReadMessage, fileVersionKey, formatRanges } from "../read-coverage.js";
 import { relativeToWorkspace, resolveWorkspacePath, truncateOutput } from "./paths.js";
 
 const MAX_PATHS = 8;
@@ -220,7 +221,7 @@ export function createDelegatedReadFileTool({ config, readWithSubagent }) {
    * which lines it needs, so it gets them verbatim and untruncated. Only an
    * open-ended range (offset without limit) is capped with a continue marker.
    */
-  async function readRange(rawPath, offsetRaw, limitRaw) {
+  async function readRange(rawPath, offsetRaw, limitRaw, { coverage = null, callId } = {}) {
     if (offsetRaw !== undefined && (!Number.isInteger(offsetRaw) || offsetRaw < 1)) {
       throw new ToolError("Invalid offset: expected a positive integer (1-based line number).");
     }
@@ -239,6 +240,34 @@ export function createDelegatedReadFileTool({ config, readWithSubagent }) {
       );
     }
     const end = limitRaw !== undefined ? Math.min(start + limitRaw, file.totalLines) : file.totalLines;
+    const fileKey = fileVersionKey(absolutePath, file);
+    const header = (a, b) => `${relPath}: lines ${a}-${b} of ${file.totalLines}`;
+
+    if (coverage && limitRaw !== undefined) {
+      // Exact range: refuse what the model already has, omit the seen part
+      // of a partial overlap, and show the coverage picture.
+      const plan = coverage.plan(fileKey, start + 1, end);
+      if (plan.fresh.length === 0) {
+        const refusals = coverage.refused(fileKey);
+        throw new ToolError(coveredReadMessage({ relPath, first: start + 1, last: end, shown: plan.shown, refusals }), {
+          code: "repeat",
+        });
+      }
+      const pieces = [];
+      const all = [...plan.fresh.map((r) => ({ r, fresh: true })), ...plan.seen.map((r) => ({ r, fresh: false }))].sort(
+        (a, b) => a.r[0] - b.r[0],
+      );
+      for (const { r, fresh } of all) {
+        if (fresh) {
+          pieces.push(`${header(r[0], r[1])}\n${file.lines.slice(r[0] - 1, r[1]).join("\n")}`);
+          coverage.record({ fileKey, first: r[0], last: r[1], callId });
+        } else {
+          pieces.push(`[lines ${formatRanges([r])} omitted: already returned earlier in this run]`);
+        }
+      }
+      return pieces.join("\n") + coverageNote(coverage.ranges(fileKey), start + 1, end);
+    }
+
     const lines = file.lines.slice(start, end);
     const formatted = formatReadOutput(lines, {
       firstLineNo: start + 1,
@@ -246,7 +275,12 @@ export function createDelegatedReadFileTool({ config, readWithSubagent }) {
       maxChars: limitRaw !== undefined ? Infinity : config.maxToolOutputChars,
     });
     const last = start + formatted.lines;
-    return `${relPath}: lines ${start + 1}-${last} of ${file.totalLines}\n${formatted.text}`;
+    let note = "";
+    if (coverage && formatted.lines > 0) {
+      coverage.record({ fileKey, first: start + 1, last, callId });
+      note = coverageNote(coverage.ranges(fileKey), start + 1, last);
+    }
+    return `${header(start + 1, last)}\n${formatted.text}${note}`;
   }
 
   return {
@@ -262,7 +296,8 @@ export function createDelegatedReadFileTool({ config, readWithSubagent }) {
       "line numbers, so the file does not enter your context. State the purpose precisely: a question to answer, the symbols " +
       "or sections to extract, or \"the exact text of X verbatim\" when you intend to edit it, so old_text matches. " +
       "Pass `paths` to read several files for the same purpose in parallel. Each file is read once per purpose: never ask " +
-      "for the same file with the same purpose twice — reuse the earlier result — and do not re-read line ranges you have seen.",
+      "for the same file with the same purpose twice — reuse the earlier result — and do not re-read line ranges you have seen: " +
+      "a range already returned in this run is refused (it is still in your context), and a partly overlapping range returns only the new lines.",
     parameters: {
       type: "object",
       properties: {
@@ -299,7 +334,7 @@ export function createDelegatedReadFileTool({ config, readWithSubagent }) {
       if (hasRange) {
         if (args?.paths !== undefined) throw new ToolError("offset/limit read one file: pass `path`, not `paths`.");
         const { paths } = normalizePaths(args);
-        return readRange(paths[0], args.offset, args.limit);
+        return readRange(paths[0], args.offset, args.limit, { coverage: options.coverage ?? null, callId: options.callId });
       }
       if (purpose.length === 0) {
         throw new ToolError(

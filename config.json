@@ -25,6 +25,9 @@
     "fileWrites": "block",
     "search": "warn"
   },
+  "loopGuard": {
+    "maxUnproductiveCalls": 10
+  },
   "subagent": {
     "enabled": true,
     "maxDepth": 2,

@@ -1,8 +1,9 @@
 export { loadConfig, resolveConfig, combineInstructions, DEFAULT_CONFIG, LLM_PROVIDERS, COLOR_MODES } from "./config.js";
 export { classifyCommand, applyCommandPolicy, DEFAULT_COMMAND_POLICY, COMMAND_POLICY_ACTIONS } from "./command-policy.js";
 export { createCallLedger, detectShellFileRead } from "./loop-guard.js";
+export { createReadCoverage, mergeRanges, subtractRanges, formatRanges, fileVersionKey } from "./read-coverage.js";
 export { createMarkdownStream, renderMarkdown } from "./markdown.js";
-export { Agent, createAgent, groupToolCalls, buildSubagentConfig } from "./agent.js";
+export { Agent, createAgent, groupToolCalls, buildSubagentConfig, summarizeDroppedWork } from "./agent.js";
 export {
   estimateTokens,
   estimateMessageTokens,

@@ -83,7 +83,9 @@ export function toOpenAiTools(tools) {
  * @param {string} name
  * @param {object} args
  * @param {{ signal?: AbortSignal }} [options]
- * @returns {Promise<{ ok: boolean, output: string }>}
+ * @returns {Promise<{ ok: boolean, output: string, code?: string }>} `code` is the
+ *   ToolError code of a failed call (e.g. "repeat" for a read refused because
+ *   the lines are already in context).
  */
 export async function runTool(tools, name, args, options = {}) {
   const tool = tools.find((candidate) => candidate.name === name);
@@ -101,7 +103,7 @@ export async function runTool(tools, name, args, options = {}) {
     return { ok: true, output: typeof output === "string" ? output : JSON.stringify(output) };
   } catch (error) {
     if (error instanceof ToolError) {
-      return { ok: false, output: `Error: ${error.message}` };
+      return { ok: false, output: `Error: ${error.message}`, code: error.code };
     }
     return { ok: false, output: `Error: ${error?.message ?? String(error)}` };
   }

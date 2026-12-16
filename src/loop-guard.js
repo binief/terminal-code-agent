@@ -11,7 +11,15 @@
  *      `read_file`. Such reads bypass read_file's line addressing, overlap
  *      tracking and dedup, which is how an agent ends up re-reading the same
  *      region of a file over and over in slightly different slices.
+ *
+ * The ledger also owns the run's read coverage (src/read-coverage.js), which
+ * the read_file tools use to refuse ranges already in context, and it counts
+ * the streak of consecutive *unproductive* calls — repeats and refused
+ * re-reads — so the agent can stop a run that is only looping
+ * (`loopGuard.maxUnproductiveCalls`).
  */
+import { createReadCoverage } from "./read-coverage.js";
+import { summarizeToolCall } from "./format.js";
 
 // Repeats of an identical call *and* identical output needed before a note
 // is attached (the third identical call gets the first note).
@@ -129,6 +137,9 @@ function canonicalArguments(args) {
 export function createCallLedger({ delegatedReads = false } = {}) {
   const calls = new Map(); // name + canonical args -> { count, lastOutput, sameOutput }
   const shellReads = new Map(); // normalized path -> count
+  const coverage = createReadCoverage();
+  let unproductiveStreak = 0;
+  let lastUnproductive = null; // { name, summary, reason }
 
   const readFileHint = delegatedReads
     ? "read_file with `path`, `offset` and `limit` returns exactly those lines verbatim and untruncated (no `purpose` needed), " +
@@ -140,7 +151,7 @@ export function createCallLedger({ delegatedReads = false } = {}) {
      * @param {{ name: string, arguments: object, ok: boolean, output: string }} call
      * @returns {string[]} notes (each a bracketed one-liner)
      */
-    record({ name, arguments: args, ok, output }) {
+    record({ name, arguments: args, ok, output, code }) {
       const notes = [];
 
       const key = `${name}\u0000${canonicalArguments(args)}`;
@@ -150,6 +161,24 @@ export function createCallLedger({ delegatedReads = false } = {}) {
       else entry.sameOutput = 0;
       entry.lastOutput = output;
       calls.set(key, entry);
+
+      // Unproductive = a repeat of work already done: an identical call with
+      // an identical result, or a read refused because its lines (or its
+      // purpose) were already served in this run.
+      const repeatedCall = entry.sameOutput >= 1;
+      const refusedRepeat = !ok && (code === "repeat" || /^Error: Duplicate read of /.test(output ?? ""));
+      if (repeatedCall || refusedRepeat) {
+        unproductiveStreak += 1;
+        lastUnproductive = {
+          name,
+          summary: summarizeToolCall(name, args),
+          reason: refusedRepeat ? "refused: already in context" : "identical call and result",
+        };
+      } else {
+        unproductiveStreak = 0;
+        lastUnproductive = null;
+      }
+
       if (entry.sameOutput >= IDENTICAL_CALL_THRESHOLD) {
         notes.push(
           `[loop guard: this is call #${entry.count} of ${name} with identical arguments in this run, and the result is identical to the previous ${entry.sameOutput} — ` +
@@ -179,11 +208,28 @@ export function createCallLedger({ delegatedReads = false } = {}) {
       }
       return notes;
     },
+    /** Run-wide read coverage, handed to the read_file tools. */
+    coverage,
+    /**
+     * Forget read coverage of tool results that are no longer in the request
+     * (context trimming dropped them): the model cannot see those lines any
+     * more, so reading them again is legitimate.
+     * @param {Set<string>} keptToolCallIds
+     */
+    retainContext(keptToolCallIds) {
+      coverage.retain(keptToolCallIds);
+    },
+    /** Consecutive unproductive calls so far and what the last one was. */
+    unproductive() {
+      return { streak: unproductiveStreak, last: lastUnproductive };
+    },
     /** Counters, for tests and diagnostics. */
     stats() {
       return {
         distinctCalls: calls.size,
         shellReads: Object.fromEntries(shellReads),
+        unproductiveStreak,
+        coverage: coverage.stats(),
       };
     },
   };
