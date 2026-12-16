@@ -1185,7 +1185,7 @@ test("CLI shows loop-guard notes (shell file reads, repeated identical calls) as
     return done < steps.length ? steps[done] : textResponse("done");
   });
   t.after(() => server.close());
-  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { enabled: false } }), "utf8");
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { enabled: false }, commandPolicy: { fileReads: "allow" } }), "utf8");
 
   const result = await runCli(["--once", "go"], { cwd: dir, env: { NO_COLOR: "1", FORCE_COLOR: undefined } });
   assert.equal(result.code, 0, result.stderr);
@@ -1197,4 +1197,30 @@ test("CLI shows loop-guard notes (shell file reads, repeated identical calls) as
   const verbose = await runCli(["--once", "-v", "go"], { cwd: dir, env: { NO_COLOR: "1", FORCE_COLOR: undefined } });
   assert.match(verbose.stderr, /\[tool\] execute_command loop guard: hint: reading files via cat/);
   assert.match(verbose.stderr, /\[tool\] execute_command loop guard: loop guard: app\.py has now been read 3 times/);
+});
+
+test("CLI: the command policy refuses shell file reads/writes with the right tool named, and the model recovers", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "app.py"), "x = 1\n", "utf8");
+  const server = await startMockLlm((body) => {
+    const tools = body.messages.filter((m) => m.role === "tool");
+    if (tools.length === 0) return toolCallsResponse([{ id: "c1", name: "execute_command", arguments: { command: `Get-Content app.py` } }]);
+    if (tools.length === 1) {
+      // The refusal names read_file; a well-behaved model switches to it.
+      return /Use read_file instead/.test(tools[0].content)
+        ? toolCallsResponse([{ id: "c2", name: "read_file", arguments: { path: "app.py", offset: 1, limit: 1 } }])
+        : textResponse("did not get the hint");
+    }
+    if (tools.length === 2) return toolCallsResponse([{ id: "c3", name: "execute_command", arguments: { command: `echo "y = 2" >> app.py` } }]);
+    return textResponse(`done: ${tools[1].content.split("\n")[0]}`);
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { enabled: false } }), "utf8");
+
+  const result = await runCli(["--once", "go"], { cwd: dir, env: { NO_COLOR: "1", FORCE_COLOR: undefined } });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, "done: x = 1\n");
+  assert.match(result.stderr, /· execute_command: Get-Content app\.py\n  ✗ execute_command is not for reading files \(app\.py\)\. Use read_file instead: read_file \{ path \} for the whole file, or read_file \{ path, offset, limit \} for exactly those lines, verbatim and untruncated…\n· read_file: app\.py \(lines 1-1\)/);
+  assert.match(result.stderr, /· execute_command: echo "y = 2" >> app\.py\n  ✗ execute_command is not for writing or editing files \(app\.py\)\. Use create_or_edit_file instead/);
+  assert.equal(await fs.readFile(path.join(dir, "app.py"), "utf8"), "x = 1\n");
 });

@@ -1,0 +1,156 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { applyCommandPolicy, classifyCommand, DEFAULT_COMMAND_POLICY } from "../src/command-policy.js";
+import { resolveConfig } from "../src/config.js";
+import { ConfigError } from "../src/errors.js";
+import { createTools } from "../src/tools/index.js";
+
+test("classifyCommand sorts shell commands into file reads, file writes, searches, and real work", () => {
+  const expect = (command, kind, paths) => {
+    const result = classifyCommand(command);
+    if (kind === null) assert.equal(result, null, command);
+    else {
+      assert.ok(result, `expected ${kind} for: ${command}`);
+      assert.equal(result.kind, kind, command);
+      if (paths) assert.deepEqual(result.paths, paths, command);
+    }
+  };
+  // writes / edits
+  expect(`echo "hello" > notes.txt`, "fileWrites", ["notes.txt"]);
+  expect(`printf 'a\\nb' >> log.md`, "fileWrites", ["log.md"]);
+  expect("cat <<'EOF' > app.py\nprint(1)\nEOF", "fileWrites", ["app.py"]);
+  expect(`sed -i 's/a/b/' app.py`, "fileWrites", ["app.py"]);
+  expect(`sed -i.bak -e 's/x/y/' src/a.js`, "fileWrites", ["src/a.js"]);
+  expect(`perl -pi -e 's/a/b/' f.txt`, "fileWrites");
+  expect(`Set-Content -Path app.py -Value "x"`, "fileWrites", ["app.py"]);
+  expect(`"x" | Out-File app.py`, "fileWrites", ["app.py"]);
+  expect(`Add-Content app.py "line"`, "fileWrites", ["app.py"]);
+  expect(`New-Item -ItemType File -Path a.txt`, "fileWrites");
+  expect(`python -c "open('x.py','w').write('hi')"`, "fileWrites", ["x.py"]);
+  expect(`python -c "from pathlib import Path; Path('a.txt').write_text('x')"`, "fileWrites", ["a.txt"]);
+  expect(`node -e "require('fs').writeFileSync('a.json', '{}')"`, "fileWrites", ["a.json"]);
+  expect(`echo hi | tee out.txt`, "fileWrites", ["out.txt"]);
+  // searches
+  expect(`grep -rn "def connect" .`, "search");
+  expect(`rg "TODO" src`, "search");
+  expect(`cat app.py | grep def`, "search");
+  expect(`findstr /s /i "connect" *.py`, "search");
+  expect(`Select-String -Path *.py -Pattern "import"`, "search");
+  expect(`git grep -n foo`, "search");
+  expect(`find . -name "*.py"`, "search");
+  // reads
+  expect("cat app.py", "fileReads", ["app.py"]);
+  expect("type app.py", "fileReads", ["app.py"]);
+  expect("Get-Content app.py", "fileReads", ["app.py"]);
+  expect(`python -c "print(open('app.py',encoding='utf-8').read()[5000:12000])"`, "fileReads", ["app.py"]);
+  expect("sed -n '1,40p' app.py", "fileReads", ["app.py"]);
+  // real work: untouched
+  for (const command of [
+    "npm test",
+    "npm test 2>&1",
+    "npm test > out.log 2>&1",
+    "pytest -q > /dev/null 2>&1",
+    "dir > NUL",
+    "npm run build 2>&1 | tail -20",
+    `python -c "print(1+1)"`,
+    `python -c "import json; d=json.load(open('package.json')); print(d['name'])"`,
+    `node -e "console.log(require('./package.json').version)"`,
+    "git status",
+    "git diff HEAD~1 -- app.py",
+    "ls -la",
+    "python manage.py migrate",
+    "pip install -r requirements.txt",
+    "echo $PATH",
+    "mkdir -p build && cp -r assets build/",
+  ]) {
+    expect(command, null);
+  }
+});
+
+test("applyCommandPolicy blocks, warns, or allows per kind and names the right tool", () => {
+  assert.deepEqual(DEFAULT_COMMAND_POLICY, { fileReads: "block", fileWrites: "block", search: "warn" });
+  assert.deepEqual(applyCommandPolicy("npm test", DEFAULT_COMMAND_POLICY), { action: "allow" });
+
+  const read = applyCommandPolicy("cat app.py", DEFAULT_COMMAND_POLICY, { delegatedReads: true });
+  assert.equal(read.action, "block");
+  assert.equal(read.tool, "read_file");
+  assert.match(read.message, /^execute_command is not for reading files \(app\.py\)\. Use read_file instead: read_file \{ path, offset, limit \} returns exactly those lines verbatim and untruncated, and read_file \{ path, purpose \} returns a focused report of the whole file\. \(Blocked by commandPolicy\.fileReads: "block"\.\)$/);
+  const directRead = applyCommandPolicy("cat app.py", DEFAULT_COMMAND_POLICY, { delegatedReads: false });
+  assert.match(directRead.message, /read_file \{ path \} for the whole file, or read_file \{ path, offset, limit \}/);
+
+  const write = applyCommandPolicy(`echo "x" > a.txt`, DEFAULT_COMMAND_POLICY);
+  assert.equal(write.action, "block");
+  assert.equal(write.tool, "create_or_edit_file");
+  assert.match(write.message, /not for writing or editing files \(a\.txt\)\. Use create_or_edit_file instead: \{ path, content \}.*\{ path, old_text, new_text \}/);
+
+  const search = applyCommandPolicy(`grep -rn "connect" src`, DEFAULT_COMMAND_POLICY);
+  assert.equal(search.action, "warn");
+  assert.equal(search.tool, "search");
+  assert.match(search.message, /^\[policy note: execute_command is not for searching files \("connect"\)\. Use search instead: search \{ pattern, path\?, glob\? \}.*commandPolicy\.search is "warn"\.\]$/);
+
+  assert.deepEqual(applyCommandPolicy("cat app.py", { fileReads: "allow" }), { action: "allow" });
+  assert.equal(applyCommandPolicy("cat app.py", { fileReads: "warn" }).action, "warn");
+  assert.equal(applyCommandPolicy(`grep x y`, { search: "block" }).action, "block");
+  // Missing keys fall back to the defaults.
+  assert.equal(applyCommandPolicy("cat app.py", {}).action, "block");
+  assert.equal(applyCommandPolicy("cat app.py", undefined).action, "block");
+});
+
+test("execute_command enforces the command policy and describes its exclusions", async (t) => {
+  const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "tca-policy-"));
+  t.after(() => fs.rm(workspace, { recursive: true, force: true }));
+  await fs.writeFile(path.join(workspace, "app.py"), "x = 1\n", "utf8");
+  const base = { llm: { url: "http://127.0.0.1:1/v1", model: "m" }, workspace, subagent: { enabled: false } };
+  const toolsFor = async (commandPolicy) => {
+    const config = await resolveConfig(commandPolicy ? { ...base, commandPolicy } : base, { baseDir: workspace });
+    return createTools({ config, runSubagent: async () => "" }).find((tool) => tool.name === "execute_command");
+  };
+
+  // Defaults: reads and writes are refused with the right tool named; searches run with a note.
+  const strict = await toolsFor();
+  assert.match(strict.description, /NOT for: reading files \(cat, type, head.*— use read_file; writing or editing files .*— use create_or_edit_file; searching file contents or names .*— use search\. Such commands are refused/);
+  await assert.rejects(() => strict.execute({ command: "cat app.py" }), /not for reading files \(app\.py\)\. Use read_file instead.*Blocked by commandPolicy\.fileReads/);
+  await assert.rejects(() => strict.execute({ command: `echo "y = 2" >> app.py` }), /not for writing or editing files \(app\.py\)\. Use create_or_edit_file/);
+  assert.equal(await fs.readFile(path.join(workspace, "app.py"), "utf8"), "x = 1\n", "a blocked write must not touch the file");
+  const searched = await strict.execute({ command: "grep -n x app.py" });
+  assert.match(searched, /^exit_code: 0\nstdout:\n1:x = 1\n\n\[policy note: execute_command is not for searching files\. Use search instead/);
+  const ran = await strict.execute({ command: "echo hello" });
+  assert.match(ran, /^exit_code: 0\nstdout:\nhello$/);
+
+  // warn: runs, note appended. allow: silent, description drops the exclusion.
+  const lenient = await toolsFor({ fileReads: "warn", fileWrites: "allow", search: "allow" });
+  assert.match(lenient.description, /NOT for: reading files/);
+  assert.ok(!/create_or_edit_file|use search/.test(lenient.description));
+  assert.ok(!/refused/.test(lenient.description));
+  const warned = await lenient.execute({ command: "cat app.py" });
+  assert.match(warned, /^exit_code: 0\nstdout:\nx = 1\n\n\[policy note: execute_command is not for reading files \(app\.py\)\..*commandPolicy\.fileReads is "warn"\.\]$/);
+  const open = await toolsFor({ fileReads: "allow", fileWrites: "allow", search: "allow" });
+  assert.ok(!/NOT for/.test(open.description));
+  assert.match(await open.execute({ command: "cat app.py" }), /^exit_code: 0\nstdout:\nx = 1$/);
+});
+
+test("commandPolicy config is validated", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tca-policy-cfg-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const base = { llm: { url: "http://127.0.0.1:1/v1", model: "m" }, workspace: dir };
+  const resolved = await resolveConfig(base, { baseDir: dir });
+  assert.deepEqual(resolved.commandPolicy, { fileReads: "block", fileWrites: "block", search: "warn" });
+  const partial = await resolveConfig({ ...base, commandPolicy: { search: "block" } }, { baseDir: dir });
+  assert.deepEqual(partial.commandPolicy, { fileReads: "block", fileWrites: "block", search: "block" });
+  await assert.rejects(
+    () => resolveConfig({ ...base, commandPolicy: "strict" }, { baseDir: dir }),
+    (e) => e instanceof ConfigError && /commandPolicy must be an object/.test(e.message),
+  );
+  await assert.rejects(
+    () => resolveConfig({ ...base, commandPolicy: { reads: "block" } }, { baseDir: dir }),
+    (e) => e instanceof ConfigError && /unknown key "commandPolicy\.reads"\. Allowed keys: fileReads, fileWrites, search/.test(e.message),
+  );
+  await assert.rejects(
+    () => resolveConfig({ ...base, commandPolicy: { fileReads: "deny" } }, { baseDir: dir }),
+    (e) => e instanceof ConfigError && /commandPolicy\.fileReads must be "block", "warn", or "allow"\. Received "deny"/.test(e.message),
+  );
+});

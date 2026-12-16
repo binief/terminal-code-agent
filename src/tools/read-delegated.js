@@ -254,13 +254,15 @@ export function createDelegatedReadFileTool({ config, readWithSubagent }) {
     parallelSafe: true,
     delegated: true,
     description:
-      "Read text files inside the workspace. Two modes. (1) With `offset` and `limit`: returns exactly those lines of one file, " +
-      "verbatim and never truncated — use this for the specific lines you need (e.g. a function before editing it; line numbers " +
-      "come from search results or earlier reports). (2) With a `purpose`: a reader subagent reads the whole file (however large) " +
-      "and returns ONLY the details relevant to that purpose, with line numbers, so the file does not enter your context; when you " +
-      "intend to edit, ask for the exact current text verbatim (e.g. \"return the exact text of function foo\") so old_text matches. " +
-      "Pass `paths` to read several files for the same purpose in parallel. Each file is read once per purpose: do not repeat an " +
-      "identical read of an unchanged file. Never read files through execute_command (cat, sed, type, python -c …).",
+      "Read text files inside the workspace. This is the ONLY way to read files (never cat, type, head, tail, sed -n, " +
+      "Get-Content, or python -c print(open(...).read()) through execute_command). Two modes. (1) With `offset` and `limit`: " +
+      "returns exactly those lines of one file, verbatim and never truncated — use this for the specific lines you need " +
+      "(e.g. a function before editing it; line numbers come from search results or earlier reports). (2) With a `purpose`: " +
+      "a reader subagent reads the whole file (however large) and returns ONLY the details relevant to that purpose, with " +
+      "line numbers, so the file does not enter your context. State the purpose precisely: a question to answer, the symbols " +
+      "or sections to extract, or \"the exact text of X verbatim\" when you intend to edit it, so old_text matches. " +
+      "Pass `paths` to read several files for the same purpose in parallel. Each file is read once per purpose: never ask " +
+      "for the same file with the same purpose twice — reuse the earlier result — and do not re-read line ranges you have seen.",
     parameters: {
       type: "object",
       properties: {

@@ -3,6 +3,7 @@ import path from "node:path";
 
 import { ConfigError } from "./errors.js";
 import { estimateMessagesTokens } from "./context.js";
+import { COMMAND_POLICY_ACTIONS, COMMAND_POLICY_KINDS, DEFAULT_COMMAND_POLICY } from "./command-policy.js";
 
 export const DEFAULT_CONFIG = Object.freeze({
   contextLimit: 128_000,
@@ -14,6 +15,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   lineEndings: "auto",
   color: "auto",
   markdown: true,
+  commandPolicy: DEFAULT_COMMAND_POLICY,
   subagent: Object.freeze({
     enabled: true,
     maxDepth: 2,
@@ -39,6 +41,7 @@ const TOP_LEVEL_KEYS = new Set([
   "lineEndings",
   "color",
   "markdown",
+  "commandPolicy",
   "subagent",
 ]);
 
@@ -446,6 +449,28 @@ export async function resolveConfig(raw, options = {}) {
     color = raw.color === "plain" ? "never" : raw.color;
   }
 
+  let commandPolicy = { ...DEFAULT_COMMAND_POLICY };
+  if (raw.commandPolicy !== undefined) {
+    if (!isPlainObject(raw.commandPolicy)) {
+      throw new ConfigError(`Invalid configuration: commandPolicy must be an object. Received ${JSON.stringify(raw.commandPolicy)}.`);
+    }
+    for (const key of Object.keys(raw.commandPolicy)) {
+      if (!COMMAND_POLICY_KINDS.includes(key)) {
+        throw new ConfigError(
+          `Invalid configuration: unknown key "commandPolicy.${key}". Allowed keys: ${COMMAND_POLICY_KINDS.join(", ")}.`,
+        );
+      }
+      const value = raw.commandPolicy[key];
+      if (!COMMAND_POLICY_ACTIONS.includes(value)) {
+        throw new ConfigError(
+          `Invalid configuration: commandPolicy.${key} must be "block", "warn", or "allow". Received ${JSON.stringify(value)}.`,
+        );
+      }
+      commandPolicy[key] = value;
+    }
+  }
+  commandPolicy = Object.freeze(commandPolicy);
+
   let markdown = DEFAULT_CONFIG.markdown;
   if (raw.markdown !== undefined) {
     if (typeof raw.markdown !== "boolean") {
@@ -565,6 +590,7 @@ export async function resolveConfig(raw, options = {}) {
     lineEndings,
     color,
     markdown,
+    commandPolicy,
     subagent,
     source,
   };

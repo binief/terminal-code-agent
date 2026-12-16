@@ -20,6 +20,11 @@
   "lineEndings": "auto",
   "color": "auto",
   "markdown": true,
+  "commandPolicy": {
+    "fileReads": "block",
+    "fileWrites": "block",
+    "search": "warn"
+  },
   "subagent": {
     "enabled": true,
     "maxDepth": 2,

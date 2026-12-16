@@ -172,7 +172,7 @@ export function createCallLedger({ delegatedReads = false } = {}) {
               `[loop guard: ${worst.path} has now been read ${worst.n} times through shell commands (${read.via}), in overlapping or repeated slices. ` +
                 `Stop paging through it this way: ${readFileHint} Decide what to do with what you have already seen.]`,
             );
-          } else {
+          } else if (!/\[policy note: /.test(output)) {
             notes.push(`[hint: reading files via ${read.via} wastes steps and loses line addressing. ${readFileHint}]`);
           }
         }

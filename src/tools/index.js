@@ -52,7 +52,7 @@ export function createTools({ config, depth = 0, runSubagent, runSubagents, read
     delegateReads ? createDelegatedReadFileTool({ config, readWithSubagent }) : createReadFileTool({ config }),
     createCreateOrEditFileTool({ config }),
     createSearchTool({ config }),
-    createExecuteCommandTool({ config }),
+    createExecuteCommandTool({ config, delegatedReads: delegateReads }),
   ];
   if (subagentsEnabled) {
     tools.push(createDelegateTool({ config, depth, runSubagent, runSubagents }));
