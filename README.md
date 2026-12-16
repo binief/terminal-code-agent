@@ -359,7 +359,7 @@ connect(url: str, *, timeout: float = 5.0) -> Driver
 
 The text a model says *alongside* its tool calls ("Let me check the file first.") is part of the answer and is printed on stdout as well — streamed as it arrives, or as a block per step with `--no-stream` (previously it was dropped in non-streaming mode). Because thinking goes to stderr, `terminal-code-agent "…" > answer.txt` still captures only the answer.
 
-**Subagents** (task subagents and reader subagents) show their thinking and their answers too, as complete per-step blocks on stderr with the same rail prefix as their tool lines, so parallel subagents stay readable:
+**Subagents** (task subagents and reader subagents) show their thinking and their answers too, **live while they stream**, on stderr with the same rail prefix as their tool lines. Because several subagents run at once, their output is line-buffered: each line is printed as soon as it is complete (a long line without a newline is flushed early at a word boundary after ~100 characters), so lines from different subagents never interleave mid-sentence. With `--no-stream` the same blocks appear whole at the end of each step.
 
 ```text
 ▶ sub-1 started (1 running): SUB one
@@ -372,7 +372,7 @@ The text a model says *alongside* its tool calls ("Let me check the file first."
 ✓ sub-1 finished in 1.2s: SUB one
 ```
 
-`▸` lines are what the subagent said in that step (text alongside its tool calls) and its final report; a reader subagent's `▸` line is the report it returned to the main agent. In normal mode a block longer than 20 lines is cut with `… (N more lines; --verbose shows all)`. `--no-thinking` (or `/thinking off` in chat) hides thinking blocks everywhere (answers stay); `--verbose` additionally logs `[llm] [sub-2] thinking (N chars): …`, `[llm] [sub-2] says …`, and `[llm] [sub-2] report …` summary lines.
+`▸` lines are what the subagent said in that step (text alongside its tool calls) and its final report; a reader subagent's `▸` line is the report it returned to the main agent. In normal mode a block longer than 20 lines is cut with `… (N more lines; --verbose shows all)` (while streaming, lines beyond the cap are counted and the note is printed when the block closes). `--no-thinking` (or `/thinking off` in chat) hides thinking blocks everywhere (answers stay); `--verbose` additionally logs `[llm] [sub-2] thinking (N chars): …`, `[llm] [sub-2] says …`, and `[llm] [sub-2] report …` summary lines.
 
 **Programmatic.** `llm_thinking_delta` (`{ step, text }`) fires as reasoning streams; `llm_thinking` (`{ step, content, streamed }`) fires once per step with the complete reasoning, after `llm_response` and before that step's `tool_call` events. `streamChatCompletion` accepts `onReasoning(text)` next to `onDelta(text)`, and both `chatCompletion` and `streamChatCompletion` return `reasoning` next to `content`. `createThinkTagSplitter()` / `splitThinkTags()` are exported.
 

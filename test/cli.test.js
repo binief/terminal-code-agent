@@ -930,6 +930,88 @@ test("CLI copilot: accounts without Copilot access and revoked tokens get action
   assert.match(logout.stderr, /✓ Signed out.*\nNote: COPILOT_GITHUB_TOKEN is still set in this environment/);
 });
 
+test("CLI streams subagent thinking and answers live, line by line, for task and reader subagents", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "db.py"), "def connect(url):\n    return Driver(url)\n", "utf8");
+  const ev = (delta, finish = null) => ({ choices: [{ index: 0, delta, finish_reason: finish }] });
+  const toolCall = (id, name, args) => ev({ tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) } }] });
+  const longThought = Array.from({ length: 30 }, (_, i) => `word${i + 1}`).join(" "); // > 100 chars, no newline
+  // With --no-stream the same script is answered as one JSON completion.
+  const reply = (body, sse) => {
+    if (body.stream !== false) return { sse };
+    const message = { role: "assistant", content: "", reasoning: "", tool_calls: [] };
+    let finish = "stop";
+    for (const event of sse) {
+      const delta = event.choices[0].delta;
+      if (delta.content) message.content += delta.content;
+      if (delta.reasoning) message.reasoning += delta.reasoning;
+      if (delta.tool_calls) message.tool_calls.push(...delta.tool_calls.map(({ index, ...call }) => call));
+      if (event.choices[0].finish_reason) finish = event.choices[0].finish_reason;
+    }
+    if (message.tool_calls.length === 0) delete message.tool_calls;
+    return { status: 200, body: { choices: [{ index: 0, message, finish_reason: finish }] } };
+  };
+  const server = await startMockLlm((body) => {
+    const user = body.messages.find((m) => m.role === "user")?.content ?? "";
+    const toolMessages = body.messages.filter((m) => m.role === "tool");
+    if (!body.tools || body.tools.length === 0) {
+      // Reader subagent: streamed too.
+      return reply(body, [ev({ reasoning: "Scan for connect.\n" }), ev({ content: "connect returns Driver(url)." }), ev({}, "stop")]);
+    }
+    if (user.startsWith("SUB")) {
+      if (toolMessages.length === 0) {
+        return reply(body, [
+            ev({ reasoning: "Sub: first " }),
+            ev({ reasoning: `thought.\nSub: ${longThought}` }), // long partial line: flushed early at a word boundary
+            ev({ reasoning: " tail.\n" }),
+            ev({ reasoning: Array.from({ length: 25 }, (_, i) => `line ${i + 1}`).join("\n") }),
+            ev({ content: "Checking." }),
+            toolCall("s1", "execute_command", { command: "echo hi" }),
+            ev({}, "tool_calls"),
+        ]);
+      }
+      return reply(body, [ev({ reasoning: "Sub: done.\n" }), ev({ content: "Report: " }), ev({ content: "Driver.\n" }), ev({}, "stop")]);
+    }
+    if (toolMessages.length === 0) {
+      return reply(body, [
+        ev({ reasoning: "Main.\n" }),
+        toolCall("d1", "delegate_to_subagent", { task: "SUB one" }),
+        { choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: "r1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "db.py", purpose: "what connect returns" }) } }] }, finish_reason: null }] },
+        ev({}, "tool_calls"),
+      ]);
+    }
+    return reply(body, [ev({ content: "All done." }), ev({}, "stop")]);
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m" }, subagent: { maxSteps: 3 } }), "utf8");
+
+  const result = await runCli(["--once", "go"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, "All done.\n");
+  const err = result.stderr;
+  // The task subagent's thinking: complete lines as they arrive, a long line
+  // flushed early at a word boundary, the 20-line cap, then the answer line
+  // and its tool call — and no duplicate block afterwards.
+  assert.match(err, /    │ sub-1 ┌ thinking\n    │ sub-1 │ Sub: first thought\.\n    │ sub-1 │ Sub: word1 word2 .* word\d+\n    │ sub-1 │ word\d+ .* tail\.\n    │ sub-1 │ line 1\n/);
+  assert.match(err, /    │ sub-1 │ line 17\n    │ sub-1 │ … \(8 more lines; --verbose shows all\)\n    │ sub-1 └\n    │ sub-1 ▸ Checking\.\n    │ sub-1 · execute_command: echo hi\n/);
+  assert.equal(err.match(/│ sub-1 ┌ thinking/g).length, 2, "one thinking block per step, never re-printed from the complete event");
+  assert.equal(err.match(/Sub: first thought\./g).length, 1);
+  // Reader subagent (sub-2) streams as well.
+  assert.match(err, /    │ sub-2 ┌ thinking\n    │ sub-2 │ Scan for connect\.\n    │ sub-2 └\n    │ sub-2 ▸ connect returns Driver\(url\)\.\n✓ sub-2 finished/);
+  // Final step of the task subagent, then its report.
+  assert.match(err, /    │ sub-1 ┌ thinking\n    │ sub-1 │ Sub: done\.\n    │ sub-1 └\n    │ sub-1 ▸ Report: Driver\.\n✓ sub-1 finished/);
+
+  // --verbose lifts the cap; --no-thinking hides thinking but keeps the live answers.
+  const verbose = await runCli(["--once", "-v", "go"], { cwd: dir });
+  assert.match(verbose.stderr, /    │ sub-1 │ line 25\n/);
+  const quiet = await runCli(["--once", "--no-thinking", "go"], { cwd: dir });
+  assert.ok(!quiet.stderr.includes("thinking"), quiet.stderr);
+  assert.match(quiet.stderr, /    │ sub-1 ▸ Checking\./);
+  // --no-stream falls back to complete blocks per step with identical text.
+  const plain = await runCli(["--once", "--no-stream", "go"], { cwd: dir });
+  assert.match(plain.stderr, /    │ sub-2 ┌ thinking\n    │ sub-2 │ Scan for connect\.\n    │ sub-2 └\n    │ sub-2 ▸ connect returns Driver\(url\)\./);
+});
+
 test("CLI --verbose includes subagent ids in bracketed events", async (t) => {
   const dir = await makeTempDir(t);
   const server = await startMockLlm((body) => {

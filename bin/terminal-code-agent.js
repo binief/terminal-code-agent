@@ -501,6 +501,18 @@ function handleEvent(event, { verbose, output, session }) {
   ) {
     output.waitingStop();
   }
+  if (!topLevel && (event.type === "llm_delta" || event.type === "llm_thinking_delta")) {
+    // Subagent streaming: shown live, one complete line at a time, so the
+    // output of concurrently running subagents never interleaves mid-line.
+    if (event.type === "llm_thinking_delta" && !session.thinking) return;
+    if (event.type === "llm_delta") {
+      // Answer text starting means the reasoning is over: close its block first.
+      const thinking = session.subStreams.get(subagentStreamKey(event, "thinking"));
+      if (thinking && !thinking.done) thinking.finish();
+    }
+    subagentStream(event, { verbose, output, session }).push(event.text);
+    return;
+  }
   if (event.type === "llm_delta") {
     // Only the top-level agent's streamed text is written to stdout; subagent
     // text is internal and surfaces through the delegated report.
@@ -544,16 +556,27 @@ function handleEvent(event, { verbose, output, session }) {
     // as complete per-step blocks (not streamed), each line tagged with the
     // subagent id, like their tool lines.
     // Same prefix as the subagent's tool lines: indent + rail + id.
-    const depth = event.agentDepth ?? 1;
-    const prefix = output.c.rail(`${"  ".repeat(Math.max(0, depth - 1))}    │ ${event.subagentId ? `${event.subagentId} ` : ""}`);
+    const prefix = subagentPrefix(event, output);
     const cap = verbose ? Infinity : SUBAGENT_BLOCK_LINES;
-    if (event.type === "llm_thinking") {
+    const kind = event.type === "llm_thinking" ? "thinking" : "answer";
+    const live = session.subStreams.get(subagentStreamKey(event, kind));
+    if (live) {
+      // Already shown line by line while it streamed: just close the block.
+      if (!live.done) live.finish();
+      session.subStreams.delete(subagentStreamKey(event, kind));
+    } else if (event.type === "llm_thinking") {
       if (session.thinking) printSubagentBlock(output, prefix, event.content, { kind: "thinking", cap });
     } else {
       const text = (event.content ?? "").trim();
       if (text.length > 0) printSubagentBlock(output, prefix, text, { kind: "answer", cap });
     }
     if (!verbose) return;
+  }
+  if (!topLevel && event.type === "llm_response") {
+    // A streamed subagent step is over: close any block still open for it
+    // (e.g. thinking that ended without a complete reasoning event).
+    const live = session.subStreams.get(subagentStreamKey(event, "thinking"));
+    if (live && !live.done) live.finish();
   }
   if (event.type === "llm_thinking" && topLevel) {
     // Complete reasoning for a step. Already shown when it was streamed.
@@ -631,6 +654,91 @@ function clip(text, max = 80) {
 // Lines of a subagent's thinking/answer block shown in normal mode (the rest
 // is summarized); --verbose shows every line.
 const SUBAGENT_BLOCK_LINES = 20;
+// A streamed subagent line longer than this is flushed early (at a word
+// boundary) so a long paragraph still appears progressively.
+const SUBAGENT_LINE_FLUSH_CHARS = 100;
+
+function subagentPrefix(event, output) {
+  const depth = event.agentDepth ?? 1;
+  return output.c.rail(`${"  ".repeat(Math.max(0, depth - 1))}    │ ${event.subagentId ? `${event.subagentId} ` : ""}`);
+}
+
+function subagentStreamKey(event, kind) {
+  return `${event.subagentId ?? "?"}:${event.step ?? 0}:${kind}`;
+}
+
+/**
+ * Live, line-buffered rendering of one subagent's streamed thinking or
+ * answer text for one step. Lines are printed as soon as they are complete
+ * (or grow past SUBAGENT_LINE_FLUSH_CHARS), with the same prefixes as the
+ * non-streamed blocks, so concurrent subagents stay readable. `finish()`
+ * flushes the partial line and prints the closing `└` / the hidden-lines note.
+ */
+function subagentStream(event, { verbose, output, session }) {
+  const kind = event.type === "llm_thinking_delta" ? "thinking" : "answer";
+  const key = subagentStreamKey(event, kind);
+  let state = session.subStreams.get(key);
+  if (state) return state;
+  const c = output.c;
+  const prefix = subagentPrefix(event, output);
+  const cap = verbose ? Infinity : SUBAGENT_BLOCK_LINES;
+  let buffer = "";
+  let started = false;
+  let shown = 0;
+  let hidden = 0;
+  const start = () => {
+    if (started) return;
+    started = true;
+    if (kind === "thinking") output.statusLine(`${prefix}${c.thinking("┌ thinking")}`);
+  };
+  const emitLine = (line) => {
+    start();
+    if (shown >= cap) {
+      hidden += 1;
+      return;
+    }
+    shown += 1;
+    if (kind === "thinking") output.statusLine(`${prefix}${c.thinking(`│ ${line}`)}`);
+    else output.statusLine(`${prefix}${shown === 1 ? c.bold("▸ ") : "  "}${line}`);
+  };
+  state = {
+    push(text) {
+      if (typeof text !== "string" || text.length === 0) return;
+      buffer += text.replace(/\r\n?/g, "\n");
+      // Leading blank lines (common before an answer) are not worth a line.
+      if (!started) buffer = buffer.replace(/^\n+/, "");
+      let nl;
+      while ((nl = buffer.indexOf("\n")) !== -1) {
+        emitLine(buffer.slice(0, nl));
+        buffer = buffer.slice(nl + 1);
+      }
+      if (buffer.length > SUBAGENT_LINE_FLUSH_CHARS) {
+        const cut = buffer.lastIndexOf(" ", SUBAGENT_LINE_FLUSH_CHARS);
+        if (cut > 0) {
+          emitLine(buffer.slice(0, cut));
+          buffer = buffer.slice(cut + 1);
+        }
+      }
+    },
+    done: false,
+    finish() {
+      if (state.done) return;
+      state.done = true;
+      if (buffer.trim().length > 0) emitLine(buffer.trimEnd());
+      buffer = "";
+      if (!started) return;
+      const more = `… (${hidden} more line${hidden === 1 ? "" : "s"}; --verbose shows all)`;
+      if (kind === "thinking") {
+        if (hidden > 0) output.statusLine(`${prefix}${c.thinking(`│ ${more}`)}`);
+        output.statusLine(`${prefix}${c.thinking("└")}`);
+      } else if (hidden > 0) {
+        output.statusLine(`${prefix}  ${c.rail(more)}`);
+      }
+    },
+  };
+  session.subStreams.set(key, state);
+  return state;
+}
 
 /**
  * Print a subagent's thinking or answer as rail-prefixed lines on stderr:
@@ -817,6 +925,7 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
   session.deltaStep = null;
   session.thinkingShownStep = null;
   session.trimAnswerStart = false;
+  session.subStreams.clear();
   const controller = new AbortController();
   session.activeAbort = controller;
   output.turnStart();
@@ -1118,6 +1227,7 @@ async function main() {
     deltaStep: null,
     thinkingShownStep: null,
     trimAnswerStart: false,
+    subStreams: new Map(),
   };
   const agent = createAgent({
     config,
