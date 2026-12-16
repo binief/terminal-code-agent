@@ -61,7 +61,7 @@ test("direct read_file with run coverage refuses ranges already in context and o
   assert.equal(again.code, "repeat");
   assert.equal(
     again.output,
-    "Error: lines 12-16 of app.py were already returned in full by earlier read_file calls in this run (lines 10-19 are in your context). " +
+    "Error: lines 12-16 of app.py were already returned in full by earlier read_file calls in this conversation (lines 10-19 are in your context). " +
       "Nothing new to read: use the lines you already have, or proceed with an edit or your answer.",
   );
   // Partial overlap: only the new lines come back, the seen part is marked in place.
@@ -69,7 +69,7 @@ test("direct read_file with run coverage refuses ranges already in context and o
   assert.equal(partial.ok, true);
   assert.equal(
     partial.output,
-    "[lines 15-19 omitted: already returned earlier in this run]\n" +
+    "[lines 15-19 omitted: already returned earlier in this conversation]\n" +
       numbered(60).split("\n").slice(19, 24).join("\n") +
       "\n\n[already in your context from earlier reads of this file: lines 10-24]",
   );
@@ -117,11 +117,11 @@ test("delegated read_file range mode applies the same coverage rules with per-se
   const refused = await read({ path: "app.py", offset: 108, limit: 18 }, "c3");
   assert.equal(refused.ok, false);
   assert.equal(refused.code, "repeat");
-  assert.match(refused.output, /^Error: lines 108-125 of app\.py were already returned in full by earlier read_file calls in this run \(lines 108-153, 218-275 are in your context\)/);
+  assert.match(refused.output, /^Error: lines 108-125 of app\.py were already returned in full by earlier read_file calls in this conversation \(lines 108-153, 218-275 are in your context\)/);
   const partial = await read({ path: "app.py", offset: 150, limit: 10 }, "c4");
   assert.equal(
     partial.output,
-    "[lines 150-153 omitted: already returned earlier in this run]\napp.py: lines 154-159 of 390\n" +
+    "[lines 150-153 omitted: already returned earlier in this conversation]\napp.py: lines 154-159 of 390\n" +
       numbered(390).split("\n").slice(153, 159).join("\n") +
       "\n\n[already in your context from earlier reads of this file: lines 108-159, 218-275]",
   );
@@ -168,7 +168,7 @@ test("agent stops a looping run after loopGuard.maxUnproductiveCalls refused re-
     return textResponse("done");
   });
   t.after(() => server.close());
-  const config = await resolveConfig({ llm: { url: server.url, model: "m", stream: false }, workspace: dir, maxSteps: 100 }, { baseDir: dir });
+  const config = await resolveConfig({ llm: { url: server.url, model: "m", stream: false }, workspace: dir, maxSteps: 100, projectMap: { enabled: false }, cache: { enabled: false } }, { baseDir: dir });
   assert.equal(config.loopGuard.maxUnproductiveCalls, 10);
   const results = [];
   const agent = createAgent({ config, onEvent: (e) => e.type === "tool_result" && results.push(e) });
@@ -182,7 +182,7 @@ test("agent stops a looping run after loopGuard.maxUnproductiveCalls refused re-
   // 16 LLM calls instead of running to maxSteps: calls 5 and 7-16 were refused, 3 and 4 trimmed to new lines only.
   assert.equal(server.requests.length, 16);
   assert.equal(results.filter((r) => !r.ok).length, 11);
-  assert.match(results[2].output, /^\[lines 128 omitted: already returned earlier in this run\]\napp\.py: lines 129-137 of 390\n/);
+  assert.match(results[2].output, /^\[lines 128 omitted: already returned earlier in this conversation\]\napp\.py: lines 129-137 of 390\n/);
   assert.match(results[4].output, /^Error: lines 108-153 of app\.py were already returned in full/);
   // Every tool call has its result; the run can be continued.
   const calls = agent.messages.filter((m) => m.role === "assistant").flatMap((m) => m.tool_calls ?? []).map((c) => c.id);
@@ -193,7 +193,7 @@ test("agent stops a looping run after loopGuard.maxUnproductiveCalls refused re-
 
   // loopGuard.maxUnproductiveCalls: 0 disables the stop (the refusals still happen).
   const lenient = await resolveConfig(
-    { llm: { url: server.url, model: "m", stream: false }, workspace: dir, maxSteps: 100, loopGuard: { maxUnproductiveCalls: 0 } },
+    { llm: { url: server.url, model: "m", stream: false }, workspace: dir, maxSteps: 100, loopGuard: { maxUnproductiveCalls: 0 }, projectMap: { enabled: false }, cache: { enabled: false } },
     { baseDir: dir },
   );
   server.requests.length = 0;
@@ -220,7 +220,7 @@ test("context trimming inserts a note digesting the dropped work and releases co
   const server = await startMockLlm((body, i) => (i < steps.length ? toolCallsResponse(steps[i]) : textResponse("done")));
   t.after(() => server.close());
   const config = await resolveConfig(
-    { llm: { url: server.url, model: "m", stream: false }, workspace: dir, maxSteps: 50, contextLimit: 1800, instructions: [] },
+    { llm: { url: server.url, model: "m", stream: false }, workspace: dir, maxSteps: 50, contextLimit: 1800, instructions: [], projectMap: { enabled: false }, cache: { enabled: false } },
     { baseDir: dir },
   );
   const results = [];

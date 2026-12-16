@@ -131,13 +131,15 @@ function canonicalArguments(args) {
  * Per-run ledger of tool calls. `record()` returns the notes to append to
  * the tool's output (empty when the call looks fine).
  *
- * @param {{ delegatedReads?: boolean }} [options] whether `read_file` is the
- *   delegated (purpose-based) variant — only changes the wording of the hint.
+ * @param {{ delegatedReads?: boolean, coverage?: object }} [options]
+ *   `delegatedReads`: whether `read_file` is the delegated (purpose-based)
+ *   variant — only changes the wording of the hint. `coverage`: an existing
+ *   read-coverage ledger to continue (the agent keeps one per session so
+ *   repeats across prompts are caught too); a fresh one by default.
  */
-export function createCallLedger({ delegatedReads = false } = {}) {
+export function createCallLedger({ delegatedReads = false, coverage = createReadCoverage() } = {}) {
   const calls = new Map(); // name + canonical args -> { count, lastOutput, sameOutput }
   const shellReads = new Map(); // normalized path -> count
-  const coverage = createReadCoverage();
   let unproductiveStreak = 0;
   let lastUnproductive = null; // { name, summary, reason }
 
@@ -164,7 +166,7 @@ export function createCallLedger({ delegatedReads = false } = {}) {
 
       // Unproductive = a repeat of work already done: an identical call with
       // an identical result, or a read refused because its lines (or its
-      // purpose) were already served in this run.
+      // purpose) were already served in this conversation.
       const repeatedCall = entry.sameOutput >= 1;
       const refusedRepeat = !ok && (code === "repeat" || /^Error: Duplicate read of /.test(output ?? ""));
       if (repeatedCall || refusedRepeat) {

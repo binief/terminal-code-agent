@@ -140,7 +140,7 @@ export function createReadFileTool({ config }) {
       "conversation; do not page through a file in slices or re-read ranges you have seen. A read without limit that is " +
       "too large for one call ends with a marker stating which lines were shown and the exact `offset` to pass next; " +
       "always continue from that offset, never from a guessed one, and never request overlapping ranges. A range whose lines " +
-      "were already returned in this run is refused (they are still in your context); a partly overlapping range returns only the new lines.",
+      "were already returned in this conversation is refused (they are still in your context); a partly overlapping range returns only the new lines.",
     parameters: {
       type: "object",
       properties: {
@@ -284,7 +284,7 @@ export function createReadFileTool({ config }) {
               pieces.push(allLines.slice(r[0] - 1, r[1]).join("\n"));
               coverage.record({ fileKey, first: r[0], last: r[1], callId: options?.callId });
             } else {
-              pieces.push(`[lines ${formatRanges([r])} omitted: already returned earlier in this run]`);
+              pieces.push(`[lines ${formatRanges([r])} omitted: already returned earlier in this conversation]`);
             }
           }
           return pieces.join("\n") + coverageNote(coverage.ranges(fileKey), all[0].r[0], all.at(-1).r[1]);

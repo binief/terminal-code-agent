@@ -5,7 +5,10 @@ import { estimateMessagesTokens, trimMessages } from "./context.js";
 import { createTools, runTool, toOpenAiTools } from "./tools/index.js";
 import { createCallLedger } from "./loop-guard.js";
 import { summarizeToolCall } from "./format.js";
-import { formatRanges, mergeRanges } from "./read-coverage.js";
+import { createReadCoverage, formatRanges, mergeRanges } from "./read-coverage.js";
+import { buildProjectMap } from "./project-map.js";
+import { createReportCache, hashText } from "./report-cache.js";
+import { DEFAULT_READ_PROMPT } from "./tools/read-delegated.js";
 
 // Tokens set aside for the context note that replaces dropped messages.
 const CONTEXT_NOTE_RESERVE_TOKENS = 200;
@@ -219,7 +222,7 @@ export class Agent {
    */
   constructor(options = {}) {
     let { config } = options ?? {};
-    const { depth = 0, fetchImpl, onEvent, stream, subagentIds, approve } = options ?? {};
+    const { depth = 0, fetchImpl, onEvent, stream, subagentIds, approve, reportCache } = options ?? {};
     if (!config || typeof config !== "object") {
       throw new AgentError("Agent requires a resolved config object. Use loadConfig() first.");
     }
@@ -249,12 +252,29 @@ export class Agent {
       Number.isInteger(config.subagent?.maxConcurrency) ? config.subagent.maxConcurrency : 1,
     );
     this._subagentLimiter = createLimiter(this.maxSubagentConcurrency);
+    // Persistent cache of reader reports (root agent creates it; nested
+    // agents reuse the parent's instance). `reportCache: null` disables it.
+    this.reportCache =
+      reportCache !== undefined
+        ? reportCache
+        : depth === 0 && config.cache?.enabled !== false && typeof config.cache?.dir === "string" && typeof config.workspace === "string"
+          ? createReportCache({
+              dir: config.cache.dir,
+              workspace: config.workspace,
+              model: config.llm?.model ?? "",
+              promptHash: hashText(config.subagent?.readPrompt ?? DEFAULT_READ_PROMPT).slice(0, 16),
+              maxBytes: config.cache.maxBytes,
+              maxAgeDays: config.cache.maxAgeDays,
+              onEvent: (event) => this.emit(event),
+            })
+          : null;
     this.tools = createTools({
       config,
       depth,
       runSubagent: (task, nextDepth) => this.runSubagent(task, nextDepth),
       runSubagents: (tasks, nextDepth) => this.runSubagents(tasks, nextDepth),
       readWithSubagent: (spec) => this.readWithSubagent(spec),
+      reportCache: this.reportCache,
     });
     this.openAiTools = toOpenAiTools(this.tools);
     // Tools whose every call the user must approve (`approval.<tool>: "ask"`).
@@ -266,6 +286,69 @@ export class Agent {
     this._schedulingTools = this.tools.map((tool) => (this._approvalTools.has(tool.name) ? { ...tool, parallelSafe: false } : tool));
     // Per-run loop guard (identical repeated calls, files read via the shell).
     this._ledger = null;
+    // Read coverage lives for the whole session: lines returned in an
+    // earlier prompt are still in the history (until trimming drops them),
+    // so re-reading them in a later prompt is just as wasted.
+    this._coverage = createReadCoverage();
+    // Tool calls in history order with the session-unique key their read
+    // coverage is recorded under (tool_call ids from the model may repeat
+    // across runs).
+    this._toolCallKeys = [];
+    this._callSeq = 0;
+    // The pinned project-map system message (top-level agent only).
+    this._projectMapMessage = null;
+    this.projectMap = null;
+  }
+
+  /** Add the instructions system message once per conversation. */
+  _ensureInitialized() {
+    if (this._initialized) return;
+    const instructionsText =
+      this.depth === 0 ? this.config.instructionsText : this.config.subagent.instructionsText ?? this.config.instructionsText;
+    if (instructionsText.length > 0) {
+      this.messages.push({ role: "system", content: instructionsText });
+    }
+    this._initialized = true;
+  }
+
+  /**
+   * Build (or rebuild) the project map and pin it as the system message
+   * after the instructions. Returns without a map when disabled, for nested
+   * agents, or when the workspace cannot be read. `run()` calls this at the
+   * start of every prompt; the CLI's /map calls it to show the map early.
+   */
+  async refreshProjectMap() {
+    const settings = this.config.projectMap ?? {};
+    if (this.depth !== 0 || settings.enabled === false || typeof this.config.workspace !== "string") return null;
+    this._ensureInitialized();
+    const contextLimit = Number.isFinite(this.config.contextLimit) ? this.config.contextLimit : Infinity;
+    const maxTokens = Math.max(100, Math.min(settings.maxTokens ?? 3000, Math.floor(contextLimit / 4)));
+    let map;
+    try {
+      map = await buildProjectMap({
+        workspace: this.config.workspace,
+        maxTokens,
+        depth: settings.depth ?? 3,
+        instructions: Array.isArray(this.config.instructions)
+          ? this.config.instructions.map((entry) => (typeof entry === "string" ? entry : entry?.resolvedPath ?? entry?.path)).filter((p) => typeof p === "string")
+          : [],
+      });
+    } catch (error) {
+      this.emit({ type: "project_map", ok: false, error: error?.message ?? String(error) });
+      return null;
+    }
+    const changed = this.projectMap?.text !== map.text;
+    this.projectMap = map;
+    if (this._projectMapMessage) {
+      this._projectMapMessage.content = map.text;
+    } else {
+      let index = 0;
+      while (index < this.messages.length && this.messages[index]?.role === "system") index += 1;
+      this._projectMapMessage = { role: "system", content: map.text };
+      this.messages.splice(index, 0, this._projectMapMessage);
+    }
+    this.emit({ type: "project_map", ok: true, tokens: map.tokens, depth: map.depth, files: map.files, dirs: map.dirs, truncated: map.truncated, changed });
+    return map;
   }
 
   /** Whether calls of `name` are shown to the user for approval first. */
@@ -315,6 +398,10 @@ export class Agent {
     this.messages = [];
     this._initialized = false;
     this._pendingNudge = false;
+    this._coverage = createReadCoverage();
+    this._toolCallKeys = [];
+    this._projectMapMessage = null;
+    this.projectMap = null;
   }
 
   /**
@@ -381,16 +468,15 @@ export class Agent {
 
     const startIndex = this.messages.length;
     const wasInitialized = this._initialized;
-    if (!this._initialized) {
-      const instructionsText =
-        this.depth === 0 ? this.config.instructionsText : this.config.subagent.instructionsText ?? this.config.instructionsText;
-      if (instructionsText.length > 0) {
-        this.messages.push({ role: "system", content: instructionsText });
-      }
-      this._initialized = true;
-    }
+    this._ensureInitialized();
+    // The map is rebuilt from disk on every prompt (milliseconds), so files
+    // created or removed by earlier prompts are reflected.
+    await this.refreshProjectMap();
     this.messages.push({ role: "user", content: task });
-    this._ledger = createCallLedger({ delegatedReads: this.tools.some((tool) => tool.name === "read_file" && tool.delegated === true) });
+    this._ledger = createCallLedger({
+      delegatedReads: this.tools.some((tool) => tool.name === "read_file" && tool.delegated === true),
+      coverage: this._coverage,
+    });
 
     try {
       return await this._runLoop({ stream, signal, delegate });
@@ -399,7 +485,12 @@ export class Agent {
       // the unanswered user message so history stays valid for follow-ups.
       if (this.messages.length > startIndex && this.messages[this.messages.length - 1]?.role === "user") {
         this.messages.splice(startIndex);
-        if (!wasInitialized) this._initialized = false;
+        if (!wasInitialized) {
+          this._initialized = false;
+          // The pinned map went with the system messages; rebuild it next run.
+          this._projectMapMessage = null;
+          this.projectMap = null;
+        }
       }
       // Keep failed/interrupted runs resumable: remember that the next run()
       // should continue from the history that was recorded instead of redoing
@@ -588,7 +679,7 @@ export class Agent {
    */
   _contextNote(keptMessages) {
     const keptToolCallIds = new Set(keptMessages.filter((m) => m.role === "tool").map((m) => m.tool_call_id));
-    this._ledger?.retainContext(keptToolCallIds);
+    this._ledger?.retainContext(this._coverageKeysFor(keptMessages));
 
     // Dropped = every message of the history that is not in the request. The
     // kept suffix is contiguous, so everything before its first message (apart
@@ -617,6 +708,28 @@ export class Agent {
       `and re-read only the lines you still need${digest ? ` (already done: ${digest})` : ""}. ` +
       "Continue from the most recent messages below.]";
     return { index, message: { role: "system", content } };
+  }
+
+  /**
+   * Map the tool results kept in a trimmed request to the session-unique
+   * coverage keys they were recorded under. The kept suffix is contiguous,
+   * so for each tool_call id the kept occurrences are the most recent ones.
+   */
+  _coverageKeysFor(keptMessages) {
+    const remaining = new Map();
+    for (const message of keptMessages) {
+      if (message.role === "tool") remaining.set(message.tool_call_id, (remaining.get(message.tool_call_id) ?? 0) + 1);
+    }
+    const keys = new Set();
+    for (let i = this._toolCallKeys.length - 1; i >= 0; i--) {
+      const { id, key } = this._toolCallKeys[i];
+      const left = remaining.get(id) ?? 0;
+      if (left > 0) {
+        keys.add(key);
+        remaining.set(id, left - 1);
+      }
+    }
+    return keys;
   }
 
   /**
@@ -693,6 +806,8 @@ export class Agent {
       }
 
       const runOne = async (call, index) => {
+        const coverageKey = `${++this._callSeq}:${call.id}`;
+        this._toolCallKeys.push({ id: call.id, key: coverageKey });
         // Tools under `approval: "ask"` wait for the user's answer first; a
         // declined call becomes an error result and nothing runs.
         const refusal = this.requiresApproval(call.name) && !signal?.aborted ? await this._requestApproval(call, { step, signal }) : null;
@@ -702,7 +817,7 @@ export class Agent {
             ? { ok: false, output: "Error: Command aborted by the user.", code: "aborted" }
             : await runTool(this.tools, call.name, call.arguments, {
                 signal,
-                callId: call.id,
+                callId: coverageKey,
                 coverage: this._ledger?.coverage ?? null,
               });
         // Loop guard notes ride along with the tool output so the model sees
@@ -777,6 +892,7 @@ export class Agent {
       // Approval prompts from nested agents reach the same handler, tagged
       // with the subagent that asked.
       approve: this.approve ? (request) => this.approve({ ...request, subagentId: request.subagentId ?? id }) : undefined,
+      reportCache: this.reportCache,
       onEvent: (event) =>
         this.emit({
           ...event,

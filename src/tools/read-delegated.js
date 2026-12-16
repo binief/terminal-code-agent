@@ -109,8 +109,8 @@ function normalizePaths(args) {
  *   }) => Promise<string>,
  * }} options
  */
-export function createDelegatedReadFileTool({ config, readWithSubagent }) {
-  const files = new Map(); // absolutePath -> { mtimeMs, size, totalLines, lines }
+export function createDelegatedReadFileTool({ config, readWithSubagent, reportCache = null }) {
+  const files = new Map(); // absolutePath -> { mtimeMs, size, totalLines, lines, text }
   const reports = new Map(); // absolutePath -> Map(purpose -> { mtimeMs, size, report })
   const inflight = new Map(); // `${absolutePath}\0${purpose}` -> Promise (dedups concurrent identical reads)
   const template = config.subagent?.readPrompt ?? DEFAULT_READ_PROMPT;
@@ -126,6 +126,7 @@ export function createDelegatedReadFileTool({ config, readWithSubagent }) {
       size: loaded.stats.size,
       totalLines: loaded.totalLines,
       lines: loaded.allLines.slice(0, loaded.totalLines),
+      text: loaded.text,
     };
     files.set(absolutePath, entry);
     return entry;
@@ -179,6 +180,27 @@ export function createDelegatedReadFileTool({ config, readWithSubagent }) {
       return { relPath, totalLines: 0, report: `${relPath} is empty (0 lines).` };
     }
 
+    // A report from an earlier session for this exact file content and
+    // purpose is served without a reader subagent.
+    const version = { relPath, purpose, size: file.size, mtimeMs: file.mtimeMs, text: file.text };
+    const cached = reportCache ? await reportCache.get(version) : null;
+    if (cached) {
+      if (!reports.has(absolutePath)) reports.set(absolutePath, new Map());
+      reports.get(absolutePath).set(purpose, { mtimeMs: file.mtimeMs, size: file.size, report: cached.report });
+      const when = new Date(cached.createdAt).toISOString().slice(0, 10);
+      return {
+        relPath,
+        totalLines: file.totalLines,
+        report: `[cached report from ${when}: ${relPath} is unchanged since it was read for this purpose in an earlier session]\n${cached.report}`,
+        cached: true,
+      };
+    }
+    // Purposes other sessions already answered for this exact content (ones
+    // from this session are in the model's context already).
+    const otherPurposes = reportCache
+      ? (await reportCache.purposesFor(version)).filter((p) => !reports.get(absolutePath)?.has(p))
+      : [];
+
     const chunks = chunkLines(file.lines, chunkBudgetBytes(relPath, purpose));
     const total = chunks.length;
     const parts = await Promise.all(
@@ -213,6 +235,11 @@ export function createDelegatedReadFileTool({ config, readWithSubagent }) {
 
     if (!reports.has(absolutePath)) reports.set(absolutePath, new Map());
     reports.get(absolutePath).set(purpose, { mtimeMs: file.mtimeMs, size: file.size, report });
+    if (reportCache) await reportCache.set({ ...version, report });
+    if (otherPurposes.length > 0) {
+      const shown = otherPurposes.slice(0, 3).map((p) => JSON.stringify(p));
+      report = `(this unchanged file also has cached reports from earlier sessions for: ${shown.join(", ")}${otherPurposes.length > 3 ? `, +${otherPurposes.length - 3} more` : ""} — ask with one of those purposes verbatim to get it instantly)\n${report}`;
+    }
     return { relPath, totalLines: file.totalLines, report };
   }
 
@@ -262,7 +289,7 @@ export function createDelegatedReadFileTool({ config, readWithSubagent }) {
           pieces.push(`${header(r[0], r[1])}\n${file.lines.slice(r[0] - 1, r[1]).join("\n")}`);
           coverage.record({ fileKey, first: r[0], last: r[1], callId });
         } else {
-          pieces.push(`[lines ${formatRanges([r])} omitted: already returned earlier in this run]`);
+          pieces.push(`[lines ${formatRanges([r])} omitted: already returned earlier in this conversation]`);
         }
       }
       return pieces.join("\n") + coverageNote(coverage.ranges(fileKey), start + 1, end);
@@ -297,7 +324,7 @@ export function createDelegatedReadFileTool({ config, readWithSubagent }) {
       "or sections to extract, or \"the exact text of X verbatim\" when you intend to edit it, so old_text matches. " +
       "Pass `paths` to read several files for the same purpose in parallel. Each file is read once per purpose: never ask " +
       "for the same file with the same purpose twice — reuse the earlier result — and do not re-read line ranges you have seen: " +
-      "a range already returned in this run is refused (it is still in your context), and a partly overlapping range returns only the new lines.",
+      "a range already returned in this conversation is refused (it is still in your context), and a partly overlapping range returns only the new lines.",
     parameters: {
       type: "object",
       properties: {

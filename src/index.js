@@ -2,6 +2,8 @@ export { loadConfig, resolveConfig, combineInstructions, DEFAULT_CONFIG, DEFAULT
 export { classifyCommand, applyCommandPolicy, detectShellDelete, DEFAULT_COMMAND_POLICY, COMMAND_POLICY_ACTIONS } from "./command-policy.js";
 export { createCallLedger, detectShellFileRead } from "./loop-guard.js";
 export { createReadCoverage, mergeRanges, subtractRanges, formatRanges, fileVersionKey } from "./read-coverage.js";
+export { buildProjectMap, describeManifests } from "./project-map.js";
+export { createReportCache, inspectCacheDir, clearCacheDir, normalizePurpose, hashText, CACHE_FORMAT } from "./report-cache.js";
 export { createMarkdownStream, renderMarkdown } from "./markdown.js";
 export { Agent, createAgent, groupToolCalls, buildSubagentConfig, summarizeDroppedWork } from "./agent.js";
 export {

@@ -81,7 +81,7 @@ async function countBelow(dir, skip, budget) {
  * name. Returns when `maxEntries` lines have been produced; the caller adds
  * the "more" note.
  */
-async function renderTree({ root, dir, depth, maxDepth, skip, glob, maxEntries, lines, totals, includeSizes }) {
+export async function renderTree({ root, dir, depth, maxDepth, skip, glob, maxEntries, lines, totals, includeSizes }) {
   let entries;
   try {
     entries = await fs.readdir(dir, { withFileTypes: true });

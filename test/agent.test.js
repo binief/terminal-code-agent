@@ -20,6 +20,10 @@ async function makeConfig(t, llmUrl, extra = {}, workspace) {
   const config = {
     llm: { url: llmUrl, model: "mock-model", timeoutMs: 5_000 },
     workspace: workspace ?? dir,
+    // Tests assert exact message layouts and fresh reads: no pinned project
+    // map and no persistent report cache unless a test asks for them.
+    projectMap: { enabled: false },
+    cache: { enabled: false },
     ...extra,
   };
   // Relative paths in `extra.instructions` resolve against `baseDir`; pass the
@@ -38,6 +42,8 @@ test("agent uses configured instruction files verbatim as the system message, in
   const config = await resolveConfig(
     {
       instructions: ["first.md", "second.md"],
+      projectMap: { enabled: false },
+      cache: { enabled: false },
       llm: { url: server.url, model: "mock-model" },
       workspace: dir,
     },
@@ -625,6 +631,8 @@ test("agent keeps conversation history across run() calls for continuous chats",
   const config = await resolveConfig(
     {
       instructions: ["prefs.md"],
+      projectMap: { enabled: false },
+      cache: { enabled: false },
       llm: { url: server.url, model: "m", stream: false },
       workspace: dir,
     },
@@ -1042,6 +1050,8 @@ test("subagent context management: separate contextLimit and instructions, repor
   const config = await resolveConfig(
     {
       instructions: ["main.md"],
+      projectMap: { enabled: false },
+      cache: { enabled: false },
       llm: { url: server.url, model: "m", stream: false },
       workspace: dir,
       contextLimit: 10_000,
@@ -1136,6 +1146,8 @@ test("subagents inherit top-level instructions and contextLimit when not overrid
   const config = await resolveConfig(
     {
       instructions: ["main.md"],
+      projectMap: { enabled: false },
+      cache: { enabled: false },
       llm: { url: server.url, model: "m", stream: false },
       workspace: dir,
       contextLimit: 4321,
@@ -1435,4 +1447,111 @@ test("approval requests from subagents reach the root handler tagged with the su
   assert.equal(asked[0].subagentId, "sub-1");
   assert.equal(asked[0].agentDepth, 1);
   await assert.rejects(() => fs.access(path.join(dir, "tmp.log")));
+});
+
+test("project map: pinned after the instructions, rebuilt from disk on every run, dropped by reset() and failed first runs", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.mkdir(path.join(dir, "src"));
+  await fs.writeFile(path.join(dir, "src/a.js"), "export {};\n", "utf8");
+  await fs.writeFile(path.join(dir, "rules.md"), "RULES", "utf8");
+  let fail = false;
+  const server = await startMockLlm((body) => {
+    if (fail) return { status: 500, body: { error: { message: "boom" } } };
+    const user = body.messages.filter((m) => m.role === "user").at(-1).content;
+    if (user === "create") {
+      const tools = body.messages.filter((m) => m.role === "tool");
+      if (tools.length === 0) return toolCallsResponse([{ id: "w1", name: "create_or_edit_file", arguments: { path: "src/b.js", content: "export {};\n" } }]);
+    }
+    return textResponse(`ok: ${user}`);
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { instructions: ["rules.md"], projectMap: { enabled: true, maxTokens: 500 } }, dir);
+  const events = [];
+  const agent = createAgent({ config, onEvent: (e) => events.push(e) });
+  assert.equal(agent.projectMap, null);
+
+  assert.equal(await agent.run("first"), "ok: first");
+  const first = server.requests[0].body.messages;
+  assert.equal(first[0].role, "system");
+  assert.equal(first[0].content, "RULES");
+  assert.equal(first[1].role, "system");
+  assert.match(first[1].content, /^\[project map — a snapshot of the workspace/);
+  assert.match(first[1].content, /Instruction files in effect: rules\.md/);
+  assert.match(first[1].content, /src\/\n  a\.js/);
+  assert.doesNotMatch(first[1].content, /b\.js/);
+  assert.equal(first[2].role, "user");
+  assert.equal(first[2].content, "first");
+  assert.ok(agent.projectMap.tokens <= 500);
+  let mapEvents = events.filter((e) => e.type === "project_map");
+  assert.equal(mapEvents.length, 1);
+  assert.equal(mapEvents[0].ok, true);
+  assert.equal(mapEvents[0].changed, true);
+  assert.equal(mapEvents[0].files, 2);
+
+  // Second run: the file created by the model shows up; the pinned message is
+  // replaced in place (still exactly one map, right after the instructions).
+  assert.equal(await agent.run("create"), "ok: create");
+  assert.equal(await agent.run("third"), "ok: third");
+  const third = server.requests.at(-1).body.messages;
+  assert.equal(third.filter((m) => m.role === "system" && m.content.startsWith("[project map")).length, 1);
+  assert.match(third[1].content, /src\/\n  a\.js\n  b\.js/);
+  assert.equal(third.filter((m) => m.role === "user").length, 3, "history is kept across runs");
+  mapEvents = events.filter((e) => e.type === "project_map");
+  assert.deepEqual(mapEvents.map((e) => e.changed), [true, false, true]);
+
+  // reset() drops the map; a failed first run rolls it back too.
+  agent.reset();
+  assert.equal(agent.projectMap, null);
+  fail = true;
+  await assert.rejects(() => agent.run("fails"), LlmError);
+  assert.deepEqual(agent.messages, []);
+  assert.equal(agent.projectMap, null);
+  fail = false;
+  assert.equal(await agent.run("again"), "ok: again");
+  const again = server.requests.at(-1).body.messages;
+  assert.equal(again[1].role, "system");
+  assert.match(again[1].content, /^\[project map/);
+  assert.equal(again.filter((m) => m.role === "user").length, 1);
+
+  // Disabled: no system message, no event. Nested agents never pin a map.
+  const offConfig = await makeConfig(t, server.url, {}, dir);
+  const offEvents = [];
+  const off = createAgent({ config: offConfig, onEvent: (e) => offEvents.push(e) });
+  await off.run("plain");
+  assert.ok(server.requests.at(-1).body.messages.every((m) => !String(m.content).startsWith("[project map")));
+  assert.equal(offEvents.filter((e) => e.type === "project_map").length, 0);
+  const nested = createAgent({ config, depth: 1, onEvent: (e) => offEvents.push(e) });
+  await nested.run("sub");
+  assert.ok(server.requests.at(-1).body.messages.every((m) => !String(m.content).startsWith("[project map")));
+});
+
+test("read coverage is session-scoped: refusals carry across runs, reset() clears them, a changed file is readable again", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "notes.txt"), "line one\nline two\n", "utf8");
+  const server = await startMockLlm((body) => {
+    const lastUser = body.messages.findLastIndex((m) => m.role === "user");
+    const user = body.messages[lastUser].content;
+    const tools = body.messages.slice(lastUser).filter((m) => m.role === "tool");
+    if (tools.length === 0) return toolCallsResponse([{ id: `c-${user}`, name: "read_file", arguments: { path: "notes.txt", offset: 1, limit: 50 } }]);
+    return textResponse(tools[0].content);
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { subagent: { delegateReads: false } }, dir);
+  const agent = createAgent({ config });
+  assert.equal(await agent.run("one"), "line one\nline two");
+  // Second prompt, same conversation: the full result is still in the history, so the re-read is refused.
+  const second = await agent.run("two");
+  assert.match(second, /^Error: lines 1-2 of notes\.txt were already returned in full by earlier read_file calls in this conversation/);
+
+  // After a change the file is new again.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await fs.writeFile(path.join(dir, "notes.txt"), "line one\nline two\nline three\n", "utf8");
+  assert.equal(await agent.run("three"), "line one\nline two\nline three");
+  assert.match(await agent.run("three-again"), /^Error: lines 1-3 of notes\.txt were already returned/);
+
+  // /new (reset) starts over.
+  agent.reset();
+  assert.equal(await agent.run("four"), "line one\nline two\nline three");
 });

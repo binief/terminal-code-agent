@@ -15,6 +15,7 @@ const CLI = path.join(__dirname, "..", "bin", "terminal-code-agent.js");
 async function makeTempDir(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tca-cli-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(`${dir}-cfg`, { recursive: true, force: true }));
   return dir;
 }
 
@@ -22,7 +23,9 @@ function runCli(args, { cwd, input, env } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [CLI, ...args], {
       cwd,
-      env: { ...process.env, ...env },
+      // Keep the user config directory (credentials, report cache) per test
+      // and outside the workspace, unless a test sets its own.
+      env: { ...process.env, TERMINAL_CODE_AGENT_CONFIG_DIR: `${cwd}-cfg`, ...env },
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
@@ -213,7 +216,7 @@ test("CLI --chat keeps the session open for continuous multi-turn chats", async 
   t.after(() => server.close());
   await fs.writeFile(
     path.join(dir, "config.json"),
-    JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }),
+    JSON.stringify({ projectMap: { enabled: false }, llm: { url: server.url, model: "m", stream: false } }),
     "utf8",
   );
 
@@ -247,7 +250,7 @@ test("CLI chat mode supports /new, /help, unknown commands, and continues after 
   t.after(() => server.close());
   await fs.writeFile(
     path.join(dir, "config.json"),
-    JSON.stringify({ llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } }),
+    JSON.stringify({ projectMap: { enabled: false }, llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } }),
     "utf8",
   );
 
@@ -277,7 +280,7 @@ test("CLI chat mode resumes an interrupted or failed task with /continue", async
   t.after(() => server.close());
   await fs.writeFile(
     path.join(dir, "config.json"),
-    JSON.stringify({ llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } }),
+    JSON.stringify({ projectMap: { enabled: false }, llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } }),
     "utf8",
   );
 
@@ -306,7 +309,7 @@ test("CLI chat mode with a task argument runs the task then reads follow-ups", a
   t.after(() => server.close());
   await fs.writeFile(
     path.join(dir, "config.json"),
-    JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }),
+    JSON.stringify({ projectMap: { enabled: false }, llm: { url: server.url, model: "m", stream: false } }),
     "utf8",
   );
   const result = await runCli(["--chat", "--no-stream", "initial task"], { cwd: dir, input: "follow up\n/exit\n" });
@@ -504,7 +507,7 @@ test("CLI /delegate, --delegate and /tools make subagent use explicit and visibl
   t.after(() => server.close());
   await fs.writeFile(
     path.join(dir, "config.json"),
-    JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { maxSteps: 3, maxConcurrency: 4 } }),
+    JSON.stringify({ projectMap: { enabled: false }, llm: { url: server.url, model: "m", stream: false }, subagent: { maxSteps: 3, maxConcurrency: 4 } }),
     "utf8",
   );
 
@@ -704,7 +707,7 @@ test("CLI shows subagent thinking and answer blocks tagged with the subagent id,
     return msg({ content: "All done.", reasoning: "Wrap up." }, "stop");
   });
   t.after(() => server.close());
-  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { maxSteps: 3 } }), "utf8");
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ cache: { enabled: false }, llm: { url: server.url, model: "m", stream: false }, subagent: { maxSteps: 3 } }), "utf8");
 
   const result = await runCli(["--once", "go"], { cwd: dir });
   assert.equal(result.code, 0, result.stderr);
@@ -1004,7 +1007,7 @@ test("CLI streams subagent thinking and answers live, line by line, for task and
     return reply(body, [ev({ content: "All done." }), ev({}, "stop")]);
   });
   t.after(() => server.close());
-  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m" }, subagent: { maxSteps: 3 } }), "utf8");
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ cache: { enabled: false }, llm: { url: server.url, model: "m" }, subagent: { maxSteps: 3 } }), "utf8");
 
   const result = await runCli(["--once", "go"], { cwd: dir });
   assert.equal(result.code, 0, result.stderr);
@@ -1328,4 +1331,90 @@ test("CLI single-run mode without a terminal declines approval-gated calls unles
   assert.equal(silent.code, 0, silent.stderr);
   assert.ok(!/needs approval|approve\?|approved \(/.test(silent.stderr), silent.stderr);
   assert.match(silent.stdout, /final: Deleted file old\.txt \(3 B\)\./);
+});
+
+test("CLI: project map is shown by /map, the banner reports map and cache, and `cache status|clear` manage the report cache outside the workspace", async (t) => {
+  const dir = await makeTempDir(t);
+  const cacheDir = `${dir}-reports`;
+  t.after(() => fs.rm(cacheDir, { recursive: true, force: true }));
+  await fs.mkdir(path.join(dir, "src"));
+  await fs.writeFile(path.join(dir, "src/db.py"), "def connect(url):\n    return Driver(url)\n", "utf8");
+  await fs.writeFile(path.join(dir, "package.json"), JSON.stringify({ name: "demo", version: "0.1.0", scripts: { test: "pytest -q" } }), "utf8");
+  let readerCalls = 0;
+  const server = await startMockLlm((body) => {
+    if (!body.tools || body.tools.length === 0) {
+      readerCalls += 1;
+      return textResponse(`connect returns Driver(url) [reader #${readerCalls}]`);
+    }
+    const lastUser = body.messages.findLastIndex((m) => m.role === "user");
+    const tools = body.messages.slice(lastUser).filter((m) => m.role === "tool");
+    if (tools.length === 0) return toolCallsResponse([{ id: `r${lastUser}`, name: "read_file", arguments: { path: "src/db.py", purpose: "What does connect return?" } }]);
+    return textResponse(`answer: ${tools[0].content}`);
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, cache: { dir: cacheDir } }), "utf8");
+
+  // Empty cache to start with.
+  const statusBefore = await runCli(["cache", "status"], { cwd: dir });
+  assert.equal(statusBefore.code, 0, statusBefore.stderr);
+  assert.match(statusBefore.stdout, new RegExp(`^Report cache: ${cacheDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(cache\\.enabled: true, maxBytes 50\\.0 MB, maxAgeDays 30\\)\\n  \\(empty\\)\\n$`));
+
+  // Chat: /map before any prompt builds the map; the read goes to a reader and is stored.
+  const chat = await runCli(["--chat", "--no-stream", "--no-color", "-v"], { cwd: dir, input: "/map\nwhat does connect return\n/exit\n" });
+  assert.equal(chat.code, 0, chat.stderr);
+  assert.match(chat.stdout, /\[project map — a snapshot of the workspace taken at the start of this session\./);
+  assert.match(chat.stdout, /package\.json: demo 0\.1\.0\n  scripts: test="pytest -q"\n/);
+  assert.match(chat.stdout, /src\/\n  db\.py\n/);
+  assert.match(chat.stderr, /~\d+ tokens, depth 3; rebuilt at the start of every prompt \(projectMap\.maxTokens: 3000\)\./);
+  assert.match(chat.stderr, /\[map\] project map pinned: ~\d+ tokens, depth 3, 3 files, 1 directories\n/);
+  assert.match(chat.stderr, /\[map\] project map pinned: ~\d+ tokens, depth 3, 3 files, 1 directories \(unchanged\)\n/, "rebuilt when the prompt is sent");
+  assert.match(chat.stderr, /\[cache\] store src\/db\.py \(What does connect return\?\)/);
+  assert.match(chat.stdout, /answer: connect returns Driver\(url\) \[reader #1\]/);
+  assert.equal(readerCalls, 1);
+  // The first request carries the pinned map right after the (empty → absent) instructions.
+  const firstMain = server.requests.find((r) => r.body.tools?.length > 0).body.messages;
+  assert.equal(firstMain[0].role, "system");
+  assert.match(firstMain[0].content, /^\[project map/);
+  assert.equal(firstMain[1].role, "user");
+  assert.ok(!(await fs.readdir(dir)).some((name) => /cache|reports/i.test(name)), "nothing cache-related is written into the workspace");
+
+  // A new process (new session) gets the cached report without a reader call.
+  const second = await runCli(["--once", "--no-color", "-v", "what does connect return"], { cwd: dir });
+  assert.equal(second.code, 0, second.stderr);
+  assert.match(second.stderr, /\[cache\] hit src\/db\.py \(What does connect return\?\)/);
+  assert.match(second.stdout, /answer: \[cached report from \d{4}-\d{2}-\d{2}: src\/db\.py is unchanged since it was read for this purpose in an earlier session\]\nconnect returns Driver\(url\) \[reader #1\]/);
+  assert.equal(readerCalls, 1);
+
+  // --no-cache: neither hit nor store for this run.
+  const noCache = await runCli(["--once", "--no-color", "-v", "--no-cache", "what does connect return"], { cwd: dir });
+  assert.equal(noCache.code, 0, noCache.stderr);
+  assert.doesNotMatch(noCache.stderr, /\[cache\] (hit|store)/);
+  assert.match(noCache.stdout, /answer: connect returns Driver\(url\) \[reader #2\]/);
+  assert.equal(readerCalls, 2);
+
+  // --no-map: no pinned map.
+  const noMap = await runCli(["--once", "--no-color", "-v", "--no-map", "what does connect return"], { cwd: dir });
+  assert.equal(noMap.code, 0, noMap.stderr);
+  assert.doesNotMatch(noMap.stderr, /\[map\]/);
+  assert.ok(server.requests.at(-1).body.messages.every((m) => !String(m.content).startsWith("[project map")));
+
+  // status now lists the workspace; clear empties it; the next run reads afresh.
+  const status = await runCli(["cache", "status"], { cwd: dir });
+  assert.equal(status.code, 0, status.stderr);
+  assert.match(status.stdout, /  1 report, \d+ B, 1 workspace:\n  .*: 1 report, \d+ B, last used \d{4}-\d{2}-\d{2}\n/);
+  const clear = await runCli(["cache", "clear"], { cwd: dir });
+  assert.equal(clear.code, 0, clear.stderr);
+  assert.match(clear.stdout, /^Cleared 1 cached report \(\d+ B\) for 1 workspace from .*-reports\.\n$/);
+  assert.match((await runCli(["cache", "status"], { cwd: dir })).stdout, /\(empty\)/);
+  const third = await runCli(["--once", "--no-color", "what does connect return"], { cwd: dir });
+  assert.match(third.stdout, /answer: connect returns Driver\(url\) \[reader #3\]/);
+
+  // Usage errors and help.
+  const bad = await runCli(["cache", "nuke"], { cwd: dir });
+  assert.equal(bad.code, 2);
+  assert.match(bad.stderr, /Usage: terminal-code-agent cache <status\|clear> \(unknown subcommand "nuke"\)/);
+  const help = await runCli(["--help"], { cwd: dir });
+  assert.match(help.stdout, /terminal-code-agent cache <status\|clear>/);
+  assert.match(help.stdout, /--no-cache/);
+  assert.match(help.stdout, /--no-map/);
 });

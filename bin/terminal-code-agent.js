@@ -9,6 +9,7 @@ import { createAgent } from "../src/agent.js";
 import { ConfigError, LlmError, AgentError } from "../src/errors.js";
 import { summarizeToolCall, summarizeToolError } from "../src/format.js";
 import { createMarkdownStream, renderMarkdown } from "../src/markdown.js";
+import { clearCacheDir, inspectCacheDir } from "../src/report-cache.js";
 import {
   createCopilotAuth,
   createCredentialStore,
@@ -27,6 +28,7 @@ const CHAT_HELP = `Commands:
   /delegate <task> Run the task through subagents explicitly; separate parallel tasks with " | "
   /tools           List the tools offered to the model (shows whether subagents are enabled)
   /approve [tool]  Show which tools need your approval, or stop asking for one tool this session
+  /map             Show the project map pinned for the model (workspace snapshot, rebuilt every prompt)
   /stream [on|off] Show or set streaming mode
   /thinking [on|off] Show or hide the model's thinking (reasoning) blocks
   /exit            Leave the chat (also /quit; Ctrl-D also exits)
@@ -41,6 +43,7 @@ function printUsage(stream) {
       "",
       "Usage: terminal-code-agent [options] [task]",
       "       terminal-code-agent copilot <login|status|logout|models>",
+      "       terminal-code-agent cache <status|clear>",
       "",
       "Options:",
       "  -c, --config <file>    Path to a JSON configuration file (default: config.local.json if present, else config.json;",
@@ -61,6 +64,8 @@ function printUsage(stream) {
       "      --chat             Stay in chat mode after the task even when stdin is not a TTY",
       "      --delegate         Run the task through subagents explicitly (split parallel tasks with \" | \")",
       "  -y, --yes              Approve every tool call that would otherwise ask for confirmation (\"approval\" in config)",
+      "      --no-cache         Do not read or write the persistent reader-report cache for this run (\"cache\" in config)",
+      "      --no-map           Do not pin the project map (workspace snapshot) for this run (\"projectMap\" in config)",
       "  -h, --help             Show this help",
       "  -V, --version          Show the version",
       "",
@@ -81,6 +86,10 @@ function printUsage(stream) {
       "  copilot logout     Remove the stored credentials",
       "  copilot models     List the chat models available to your Copilot account",
       "  Then set \"llm\": { \"provider\": \"copilot\" } in config.json (model defaults to gpt-4.1).",
+      "",
+      "Report cache:",
+      "  cache status       Show where reader reports are cached (\"cache.dir\" in config) and how much is stored",
+      "  cache clear        Delete every cached report (they are rebuilt on demand; nothing in the workspace is touched)",
       "",
     ].join("\n"),
   );
@@ -135,6 +144,8 @@ function parseArgv(argv) {
     else if (arg === "--chat") options.chat = true;
     else if (arg === "--delegate") options.delegate = true;
     else if (arg === "--yes" || arg === "-y") options.yes = true;
+    else if (arg === "--no-cache") options.noCache = true;
+    else if (arg === "--no-map") options.noMap = true;
     else if (arg === "--timeout") options.timeoutMs = Math.max(1, parseMs(arg, argv[++i]));
     else if (arg.startsWith("--timeout=")) options.timeoutMs = Math.max(1, parseMs("--timeout", arg.slice("--timeout=".length)));
     else if (arg === "--connect-timeout") options.connectTimeoutMs = parseMs(arg, argv[++i]);
@@ -186,11 +197,23 @@ function parseArgv(argv) {
     options.command = { name: "copilot", action: sub };
     return options;
   }
+  if (positionals[0] === "cache") {
+    const sub = positionals[1];
+    if (!CACHE_SUBCOMMANDS.includes(sub)) {
+      throw new ConfigError(`Usage: terminal-code-agent cache <${CACHE_SUBCOMMANDS.join("|")}>${sub ? ` (unknown subcommand "${sub}")` : ""}.`);
+    }
+    if (positionals.length > 2) {
+      throw new ConfigError(`Unexpected arguments after "cache ${sub}": ${positionals.slice(2).join(" ")}`);
+    }
+    options.command = { name: "cache", action: sub };
+    return options;
+  }
   if (positionals.length > 0) options.task = positionals.join(" ");
   return options;
 }
 
 const COPILOT_SUBCOMMANDS = ["login", "status", "logout", "models"];
+const CACHE_SUBCOMMANDS = ["status", "clear"];
 
 /**
  * Default config file: `config.local.json` when it exists (git-ignored, so
@@ -628,6 +651,14 @@ function formatEvent(event) {
       return `[tool]${tag} ${event.name} ${JSON.stringify(event.arguments)}`;
     case "tool_result":
       return `[tool]${tag} ${event.name} ${event.ok ? "ok" : "error"} (${event.output.length} chars)`;
+    case "project_map":
+      return event.ok
+        ? `[map] project map pinned: ~${event.tokens} tokens, depth ${event.depth}, ${event.files} files, ${event.dirs} directories${event.truncated ? " (truncated)" : ""}${event.changed ? "" : " (unchanged)"}`
+        : `[map] project map skipped: ${event.error}`;
+    case "report_cache":
+      return event.action === "disabled"
+        ? `[cache] disabled: ${event.reason}`
+        : `[cache]${tag} ${event.action} ${event.path} (${clip(event.purpose, 60)})${event.action === "hit" && event.revalidated ? " — content unchanged, mtime refreshed" : ""}`;
     case "approval_request":
       return `[approval]${tag} ${event.name} ${event.summary ? `${event.summary} ` : ""}— waiting for the user`;
     case "approval_result":
@@ -978,6 +1009,33 @@ function tildify(filePath) {
 }
 
 /**
+ * `terminal-code-agent cache <status|clear>`: inspect or empty the
+ * persistent reader-report cache (`cache.dir`, outside the workspace).
+ */
+async function runCacheCommand(action, options, output) {
+  const config = await loadConfig({ configFile: options.configFile, cwd: options.workspace, cwdBaseDir: process.cwd() });
+  const dir = config.cache.dir;
+  const size = (bytes) => (bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`);
+  if (action === "clear") {
+    const removed = await clearCacheDir(dir);
+    output.writeText(`Cleared ${removed.entries} cached report${removed.entries === 1 ? "" : "s"} (${size(removed.bytes)}) for ${removed.workspaces.length} workspace${removed.workspaces.length === 1 ? "" : "s"} from ${tildify(dir)}.\n`);
+    return 0;
+  }
+  const info = await inspectCacheDir(dir);
+  output.writeText(`Report cache: ${tildify(dir)} (cache.enabled: ${config.cache.enabled}, maxBytes ${size(config.cache.maxBytes)}, maxAgeDays ${config.cache.maxAgeDays})\n`);
+  if (info.workspaces.length === 0) {
+    output.writeText("  (empty)\n");
+    return 0;
+  }
+  output.writeText(`  ${info.entries} report${info.entries === 1 ? "" : "s"}, ${size(info.bytes)}, ${info.workspaces.length} workspace${info.workspaces.length === 1 ? "" : "s"}:\n`);
+  for (const ws of info.workspaces.sort((a, b) => b.lastHitAt - a.lastHitAt)) {
+    const when = ws.lastHitAt ? new Date(ws.lastHitAt).toISOString().slice(0, 10) : "never";
+    output.writeText(`  ${ws.workspace ? tildify(ws.workspace) : ws.name}${ws.unreadable ? " (unreadable index)" : ""}: ${ws.entries} report${ws.entries === 1 ? "" : "s"}, ${size(ws.bytes)}, last used ${when}\n`);
+  }
+  return 0;
+}
+
+/**
  * `terminal-code-agent copilot <login|status|logout|models>`.
  *
  * Config is optional here: `status`/`models` use it only to show the model
@@ -1174,7 +1232,7 @@ function describeTools(agent) {
   return `Tools: ${names.join(", ")} — ${delegation}.`;
 }
 
-function handleCommand(input, { agent, session, output }) {
+async function handleCommand(input, { agent, session, output }) {
   const [rawCmd, ...args] = input.slice(1).split(/\s+/);
   const cmd = (rawCmd ?? "").toLowerCase();
   switch (cmd) {
@@ -1193,6 +1251,19 @@ function handleCommand(input, { agent, session, output }) {
       return "resume";
     case "tools":
       output.statusLine(describeTools(agent));
+      return "continue";
+    case "map":
+      if (!agent.projectMap) await agent.refreshProjectMap();
+      if (agent.projectMap) {
+        output.writeText(`${agent.projectMap.text}\n`);
+        output.statusLine(`~${agent.projectMap.tokens} tokens, depth ${agent.projectMap.depth}; rebuilt at the start of every prompt (projectMap.maxTokens: ${agent.config.projectMap?.maxTokens ?? 3000}).`);
+      } else {
+        output.statusLine(
+          agent.config.projectMap?.enabled === false
+            ? "No project map: projectMap.enabled is false."
+            : "No project map yet: it is built when the first message is sent.",
+        );
+      }
       return "continue";
     case "approve": {
       const name = args[0];
@@ -1352,6 +1423,16 @@ function createApprover({ output, session, readLine, yes = false }) {
   };
 }
 
+function describeContextSetup(agent) {
+  const map = agent.config.projectMap?.enabled === false ? "project map off" : `project map on (≤ ${agent.config.projectMap?.maxTokens ?? 3000} tokens, /map shows it)`;
+  const cache = agent.reportCache
+    ? agent.reportCache.enabled
+      ? `report cache ${tildify(agent.reportCache.dir)}`
+      : `report cache off (${agent.reportCache.disabledReason})`
+    : "report cache off";
+  return `Context: ${map}; ${cache}.`;
+}
+
 function describeApproval(agent, session) {
   const asked = agent.tools.map((tool) => tool.name).filter((name) => agent.requiresApproval(name));
   if (asked.length === 0) return "No tool needs approval (approval in config is \"never\" for every tool).";
@@ -1392,6 +1473,7 @@ async function runChat({ agent, options, session, output, initialTask }) {
     );
     output.infoLine(describeTools(agent));
     if (!options.yes && agent.tools.some((tool) => agent.requiresApproval(tool.name))) output.infoLine(describeApproval(agent, session));
+    output.infoLine(describeContextSetup(agent));
   }
 
   if (initialTask) {
@@ -1412,7 +1494,7 @@ async function runChat({ agent, options, session, output, initialTask }) {
     if (text.length === 0) continue;
     output.turnStart();
     if (text.startsWith("/")) {
-      const action = handleCommand(text, { agent, session, output });
+      const action = await handleCommand(text, { agent, session, output });
       if (action === "exit") {
         rl.close();
         break;
@@ -1452,6 +1534,18 @@ async function main() {
   }
   if (options.version) {
     process.stdout.write(`${VERSION}\n`);
+    return;
+  }
+
+  if (options.command?.name === "cache") {
+    const output = createOutput({ color: options.color ?? "auto", markdown: false });
+    try {
+      process.exitCode = await runCacheCommand(options.command.action, options, output);
+    } catch (error) {
+      output.endLine();
+      output.errorLine(describeError(error));
+      process.exitCode = exitCodeForError(error);
+    }
     return;
   }
 
@@ -1508,6 +1602,8 @@ async function main() {
       },
     };
   }
+  if (options.noCache) config = { ...config, cache: { ...config.cache, enabled: false } };
+  if (options.noMap) config = { ...config, projectMap: { ...config.projectMap, enabled: false } };
 
   const color = options.color ?? config.color ?? "auto";
   const output = createOutput({ color, markdown: options.markdown, markdownDefault: config.markdown !== false });

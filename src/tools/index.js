@@ -51,9 +51,11 @@ export const TOOL_NAMES = Object.freeze([
  *   runSubagent: (task: string, depth: number) => Promise<string>,
  *   runSubagents?: (tasks: string[], depth: number) => Promise<Array<object>>,
  *   readWithSubagent?: (spec: object) => Promise<string>,
- * }} options
+ *   reportCache?: object | null,
+ * }} options  `reportCache`: persistent cache of reader reports (see
+ *   src/report-cache.js), used by the delegated read_file only.
  */
-export function createTools({ config, depth = 0, runSubagent, runSubagents, readWithSubagent }) {
+export function createTools({ config, depth = 0, runSubagent, runSubagents, readWithSubagent, reportCache = null }) {
   const subagentsEnabled = config.subagent?.enabled !== false;
   const delegateReads =
     subagentsEnabled &&
@@ -62,7 +64,7 @@ export function createTools({ config, depth = 0, runSubagent, runSubagents, read
     (config.subagent?.maxDepth ?? 0) >= 1 &&
     typeof readWithSubagent === "function";
   const tools = [
-    delegateReads ? createDelegatedReadFileTool({ config, readWithSubagent }) : createReadFileTool({ config }),
+    delegateReads ? createDelegatedReadFileTool({ config, readWithSubagent, reportCache }) : createReadFileTool({ config }),
     createCreateOrEditFileTool({ config }),
     createDeletePathTool({ config }),
     createSearchTool({ config }),

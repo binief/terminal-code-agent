@@ -33,6 +33,17 @@
   "loopGuard": {
     "maxUnproductiveCalls": 10
   },
+  "projectMap": {
+    "enabled": true,
+    "maxTokens": 3000,
+    "depth": 3
+  },
+  "cache": {
+    "enabled": true,
+    "dir": null,
+    "maxBytes": 52428800,
+    "maxAgeDays": 30
+  },
   "subagent": {
     "enabled": true,
     "maxDepth": 2,

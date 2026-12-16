@@ -1,10 +1,12 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import os from "node:os";
 
 import { ConfigError } from "./errors.js";
 import { estimateMessagesTokens } from "./context.js";
 import { COMMAND_POLICY_ACTIONS, COMMAND_POLICY_KINDS, DEFAULT_COMMAND_POLICY } from "./command-policy.js";
 import { TOOL_NAMES } from "./tools/index.js";
+import { userConfigDir } from "./copilot.js";
 
 /**
  * `approval` modes per tool: `ask` — every call is shown to the user, who
@@ -27,6 +29,14 @@ export const DEFAULT_CONFIG = Object.freeze({
   markdown: true,
   commandPolicy: DEFAULT_COMMAND_POLICY,
   approval: DEFAULT_APPROVAL,
+  // Compact workspace snapshot pinned as a system message at session start
+  // (top-level agent only). `maxTokens` is a hard budget; `depth` the
+  // starting tree depth, reduced until the map fits.
+  projectMap: Object.freeze({ enabled: true, maxTokens: 3000, depth: 3 }),
+  // Persistent cache of reader-subagent reports, outside the workspace.
+  // `dir: null` = <user config dir>/cache. Entries are keyed by file
+  // content (size + mtime, verified by SHA-256) so a changed file is a miss.
+  cache: Object.freeze({ enabled: true, dir: null, maxBytes: 50 * 1024 * 1024, maxAgeDays: 30 }),
   loopGuard: Object.freeze({
     // End a run after this many consecutive tool calls that only repeated
     // work already done (identical call+result, or a read refused because
@@ -61,10 +71,14 @@ const TOP_LEVEL_KEYS = new Set([
   "markdown",
   "commandPolicy",
   "approval",
+  "projectMap",
+  "cache",
   "loopGuard",
   "subagent",
 ]);
 const LOOP_GUARD_KEYS = new Set(["maxUnproductiveCalls"]);
+const PROJECT_MAP_KEYS = new Set(["enabled", "maxTokens", "depth"]);
+const CACHE_KEYS = new Set(["enabled", "dir", "maxBytes", "maxAgeDays"]);
 
 /**
  * Supported `color` values: `auto` (colors on a terminal unless NO_COLOR is
@@ -529,6 +543,50 @@ export async function resolveConfig(raw, options = {}) {
     }
   }
 
+  const projectMap = { ...DEFAULT_CONFIG.projectMap };
+  if (raw.projectMap !== undefined) {
+    if (!isPlainObject(raw.projectMap)) {
+      throw new ConfigError(`Invalid configuration: projectMap must be an object. Received ${JSON.stringify(raw.projectMap)}.`);
+    }
+    assertKnownKeys(raw.projectMap, PROJECT_MAP_KEYS, "projectMap");
+    if (raw.projectMap.enabled !== undefined) {
+      if (typeof raw.projectMap.enabled !== "boolean") {
+        throw new ConfigError(`Invalid configuration: projectMap.enabled must be a boolean. Received ${JSON.stringify(raw.projectMap.enabled)}.`);
+      }
+      projectMap.enabled = raw.projectMap.enabled;
+    }
+    projectMap.maxTokens = optionalInteger(raw.projectMap.maxTokens, "projectMap.maxTokens", DEFAULT_CONFIG.projectMap.maxTokens, { min: 100, max: 100_000 });
+    projectMap.depth = optionalInteger(raw.projectMap.depth, "projectMap.depth", DEFAULT_CONFIG.projectMap.depth, { min: 1, max: 32 });
+  }
+
+  const cache = { ...DEFAULT_CONFIG.cache };
+  if (raw.cache !== undefined) {
+    if (!isPlainObject(raw.cache)) {
+      throw new ConfigError(`Invalid configuration: cache must be an object. Received ${JSON.stringify(raw.cache)}.`);
+    }
+    assertKnownKeys(raw.cache, CACHE_KEYS, "cache");
+    if (raw.cache.enabled !== undefined) {
+      if (typeof raw.cache.enabled !== "boolean") {
+        throw new ConfigError(`Invalid configuration: cache.enabled must be a boolean. Received ${JSON.stringify(raw.cache.enabled)}.`);
+      }
+      cache.enabled = raw.cache.enabled;
+    }
+    if (raw.cache.dir !== undefined && raw.cache.dir !== null) {
+      if (typeof raw.cache.dir !== "string" || raw.cache.dir.trim().length === 0) {
+        throw new ConfigError(`Invalid configuration: cache.dir must be a non-empty string path or null. Received ${JSON.stringify(raw.cache.dir)}.`);
+      }
+      cache.dir = raw.cache.dir;
+    }
+    cache.maxBytes = optionalInteger(raw.cache.maxBytes, "cache.maxBytes", DEFAULT_CONFIG.cache.maxBytes, { min: 1024, max: Number.MAX_SAFE_INTEGER });
+    cache.maxAgeDays = optionalInteger(raw.cache.maxAgeDays, "cache.maxAgeDays", DEFAULT_CONFIG.cache.maxAgeDays, { min: 1, max: 36_500 });
+  }
+  // Relative `cache.dir` is resolved against the config file's directory;
+  // `~/` against the home directory; null against the user config directory.
+  cache.dir =
+    cache.dir === null
+      ? path.join(userConfigDir(), "cache")
+      : path.resolve(baseDir, cache.dir.replace(/^~(?=$|[\\/])/, os.homedir()));
+
   let loopGuard = { ...DEFAULT_CONFIG.loopGuard };
   if (raw.loopGuard !== undefined) {
     if (!isPlainObject(raw.loopGuard)) {
@@ -667,6 +725,8 @@ export async function resolveConfig(raw, options = {}) {
     markdown,
     commandPolicy,
     approval: Object.freeze(approval),
+    projectMap: Object.freeze(projectMap),
+    cache: Object.freeze(cache),
     loopGuard,
     subagent,
     source,

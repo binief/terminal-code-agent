@@ -130,7 +130,7 @@ export function createReadCoverage() {
 export function coveredReadMessage({ relPath, first, last, shown, refusals }) {
   const range = first === last ? `line ${first}` : `lines ${first}-${last}`;
   let message =
-    `${range} of ${relPath} ${first === last ? "was" : "were"} already returned in full by earlier read_file calls in this run ` +
+    `${range} of ${relPath} ${first === last ? "was" : "were"} already returned in full by earlier read_file calls in this conversation ` +
     `(lines ${formatRanges(shown)} are in your context). Nothing new to read: use the lines you already have, ` +
     "or proceed with an edit or your answer.";
   if (refusals >= 3) {
