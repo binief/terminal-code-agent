@@ -274,6 +274,122 @@ function reasoningField(message) {
 }
 
 /**
+ * Parse the `arguments` string of a tool call. Well-formed JSON objects are
+ * used as-is. Common mistakes of small models are repaired instead of
+ * failing the step, and each repair is named so the agent can report it:
+ *   - "double-encoded": the arguments are a JSON string containing the object
+ *     (`"{\"path\": \"a.js\"}"`);
+ *   - "extra-text": text, code fences or `<tool_call>` tags around the object
+ *     (```json {…} ``` or `{…} I will now read the file`);
+ *   - "trailing-commas": `{"a": 1,}` / `[1, 2,]`.
+ * Anything else is left to the model with the usual parse error result.
+ *
+ * @param {string} rawArguments
+ * @returns {{ args: object, repairs: string[] }}
+ */
+export function parseToolArguments(rawArguments) {
+  const repairs = [];
+  const text = typeof rawArguments === "string" ? rawArguments : "";
+  if (text.trim() === "") return { args: {}, repairs };
+
+  let value = tryParseJson(text);
+  if (value === undefined) {
+    const extracted = extractJsonObject(text);
+    if (extracted !== null) {
+      value = tryParseJson(extracted);
+      if (value === undefined) {
+        value = tryParseJson(stripTrailingCommas(extracted));
+        if (value !== undefined) repairs.push("trailing-commas");
+      }
+      if (value !== undefined && extracted.trim() !== text.trim()) repairs.push("extra-text");
+    }
+    if (value === undefined) {
+      const relaxed = tryParseJson(stripTrailingCommas(text));
+      if (relaxed !== undefined) {
+        value = relaxed;
+        repairs.push("trailing-commas");
+      }
+    }
+  }
+  // Arguments serialized twice: a JSON string that itself holds the object.
+  for (let depth = 0; typeof value === "string" && depth < 2; depth++) {
+    const inner = tryParseJson(value.trim());
+    if (inner === undefined) break;
+    value = inner;
+    if (!repairs.includes("double-encoded")) repairs.push("double-encoded");
+  }
+
+  if (value === undefined) {
+    return { args: { __parseError: `Invalid JSON in tool arguments: ${text.slice(0, 200)}` }, repairs: [] };
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return { args: { __parseError: "Tool arguments must be a JSON object." }, repairs: [] };
+  }
+  return { args: value, repairs };
+}
+
+function tryParseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Return the first balanced `{ … }` block of `text` (string-aware), or null.
+ * Used to recover an arguments object surrounded by prose or code fences.
+ */
+function extractJsonObject(text) {
+  const start = text.indexOf("{");
+  if (start === -1) return null;
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === "\\") i += 1;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return text.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
+/** Remove `,` before `}` / `]` outside of strings. */
+function stripTrailingCommas(text) {
+  let out = "";
+  let inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      out += ch;
+      if (ch === "\\" && i + 1 < text.length) out += text[++i];
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+    } else if (ch === ",") {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j])) j += 1;
+      if (text[j] === "}" || text[j] === "]") continue;
+      out += ch;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+/**
  * Normalize a chat-completions assistant message into the internal shape:
  *   { role: "assistant", content: string|null, tool_calls?: [{id, name, arguments}] }
  *
@@ -282,7 +398,8 @@ function reasoningField(message) {
  * `<think>…</think>` blocks, which are removed from `content`.
  *
  * @param {any} message
- * @returns {{ content: string|null, reasoning: string, toolCalls: Array<{id: string, name: string, arguments: object, rawArguments: string}> }}
+ * @returns {{ content: string|null, reasoning: string, toolCalls: Array<{id: string, name: string, arguments: object, rawArguments: string, repairs?: string[]}> }}
+ *   `repairs` lists the fixes parseToolArguments applied to malformed arguments.
  */
 export function normalizeAssistantMessage(message) {
   if (!message || typeof message !== "object") {
@@ -321,20 +438,13 @@ export function normalizeAssistantMessage(message) {
         throw new LlmError(`LLM response contains a tool call without a function name at index ${i}.`);
       }
       const rawArguments = typeof fn.arguments === "string" ? fn.arguments : JSON.stringify(fn.arguments ?? {});
-      let args;
-      try {
-        args = rawArguments.trim() === "" ? {} : JSON.parse(rawArguments);
-      } catch {
-        args = { __parseError: `Invalid JSON in tool arguments: ${rawArguments.slice(0, 200)}` };
-      }
-      if (args === null || typeof args !== "object" || Array.isArray(args)) {
-        args = { __parseError: "Tool arguments must be a JSON object." };
-      }
+      const { args, repairs } = parseToolArguments(rawArguments);
       toolCalls.push({
         id: typeof call?.id === "string" && call.id.length > 0 ? call.id : `call_${i + 1}`,
         name,
         arguments: args,
         rawArguments,
+        ...(repairs.length > 0 ? { repairs } : {}),
       });
     }
   } else if (rawToolCalls && typeof rawToolCalls === "object" && typeof rawToolCalls.name === "string") {

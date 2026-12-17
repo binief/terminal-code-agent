@@ -1229,6 +1229,43 @@ test("CLI shows loop-guard notes (shell file reads, repeated identical calls) as
   assert.match(verbose.stderr, /\[tool\] execute_command loop guard: loop guard: app\.py has now been read 3 times/);
 });
 
+test("CLI shows repaired tool calls and the tool-call reminder as short status lines", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "a.txt"), "hello\n", "utf8");
+  const server = await startMockLlm((body) => {
+    const messages = body.messages ?? [];
+    if (!messages.some((m) => m.role === "assistant")) return textResponse("I'll start by reading a.txt.");
+    if (!messages.some((m) => m.role === "tool")) {
+      return {
+        body: {
+          choices: [
+            {
+              message: { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "Read-File", arguments: '```json\n{"path": "a.txt",}\n```' } }] },
+              finish_reason: "tool_calls",
+            },
+          ],
+        },
+      };
+    }
+    assert.equal(messages.find((m) => m.role === "tool").content, "hello\n");
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { enabled: false }, toolDescriptions: "compact" }), "utf8");
+
+  const result = await runCli(["--once", "go"], { cwd: dir, env: { NO_COLOR: "1", FORCE_COLOR: undefined } });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, "I'll start by reading a.txt.\ndone\n", "the prose reply is shown, then the real answer");
+  assert.match(result.stderr, /  · no tool was called; reminded the model to call tools instead of describing them\n/);
+  assert.match(result.stderr, /  · repaired tool call: name "Read-File" → read_file, trailing-commas, extra-text\n· read_file: a\.txt\n/);
+
+  const verbose = await runCli(["--once", "-v", "go"], { cwd: dir, env: { NO_COLOR: "1", FORCE_COLOR: undefined } });
+  assert.equal(verbose.code, 0, verbose.stderr);
+  assert.match(verbose.stderr, /\[llm\] reply described a tool action without calling a tool; reminded once \(28 chars\): I'll start by reading a\.txt\./);
+  assert.match(verbose.stderr, /\[tool\] read_file call repaired: name "Read-File" → read_file, trailing-commas, extra-text/);
+  assert.match(verbose.stderr, /tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command\)/);
+});
+
 test("CLI: the command policy refuses shell file reads/writes with the right tool named, and the model recovers", async (t) => {
   const dir = await makeTempDir(t);
   await fs.writeFile(path.join(dir, "app.py"), "x = 1\n", "utf8");
