@@ -45,6 +45,10 @@ export const DEFAULT_CONFIG = Object.freeze({
   // `dir: null` = <user config dir>/cache. Entries are keyed by file
   // content (size + mtime, verified by SHA-256) so a changed file is a miss.
   cache: Object.freeze({ enabled: true, dir: null, maxBytes: 50 * 1024 * 1024, maxAgeDays: 30 }),
+  // Saved chat sessions (conversation history), so a chat can be resumed
+  // after the process ended. `dir: null` = <user config dir>/sessions; one
+  // subfolder per workspace; `keep` newest sessions per workspace are kept.
+  session: Object.freeze({ enabled: true, dir: null, keep: 20 }),
   loopGuard: Object.freeze({
     // End a run after this many consecutive tool calls that only repeated
     // work already done (identical call+result, or a read refused because
@@ -84,9 +88,11 @@ const TOP_LEVEL_KEYS = new Set([
   "permissions",
   "projectMap",
   "cache",
+  "session",
   "loopGuard",
   "subagent",
 ]);
+const SESSION_KEYS = new Set(["enabled", "dir", "keep"]);
 const LOOP_GUARD_KEYS = new Set(["maxUnproductiveCalls"]);
 const PERMISSION_KEYS = new Set(PERMISSION_TIERS);
 const PROJECT_MAP_KEYS = new Set(["enabled", "maxTokens", "depth"]);
@@ -639,6 +645,31 @@ export async function resolveConfig(raw, options = {}) {
       ? path.join(userConfigDir(), "cache")
       : path.resolve(baseDir, cache.dir.replace(/^~(?=$|[\\/])/, os.homedir()));
 
+  const session = { ...DEFAULT_CONFIG.session };
+  if (raw.session !== undefined) {
+    if (!isPlainObject(raw.session)) {
+      throw new ConfigError(`Invalid configuration: session must be an object. Received ${JSON.stringify(raw.session)}.`);
+    }
+    assertKnownKeys(raw.session, SESSION_KEYS, "session");
+    if (raw.session.enabled !== undefined) {
+      if (typeof raw.session.enabled !== "boolean") {
+        throw new ConfigError(`Invalid configuration: session.enabled must be a boolean. Received ${JSON.stringify(raw.session.enabled)}.`);
+      }
+      session.enabled = raw.session.enabled;
+    }
+    if (raw.session.dir !== undefined && raw.session.dir !== null) {
+      if (typeof raw.session.dir !== "string" || raw.session.dir.trim().length === 0) {
+        throw new ConfigError(`Invalid configuration: session.dir must be a non-empty string path or null. Received ${JSON.stringify(raw.session.dir)}.`);
+      }
+      session.dir = raw.session.dir;
+    }
+    session.keep = optionalInteger(raw.session.keep, "session.keep", DEFAULT_CONFIG.session.keep, { min: 1, max: 10_000 });
+  }
+  session.dir =
+    session.dir === null
+      ? path.join(userConfigDir(), "sessions")
+      : path.resolve(baseDir, session.dir.replace(/^~(?=$|[\\/])/, os.homedir()));
+
   let loopGuard = { ...DEFAULT_CONFIG.loopGuard };
   if (raw.loopGuard !== undefined) {
     if (!isPlainObject(raw.loopGuard)) {
@@ -802,6 +833,7 @@ export async function resolveConfig(raw, options = {}) {
     permissions: Object.freeze({ allow: Object.freeze(permissions.allow), ask: Object.freeze(permissions.ask), deny: Object.freeze(permissions.deny) }),
     projectMap: Object.freeze(projectMap),
     cache: Object.freeze(cache),
+    session: Object.freeze(session),
     loopGuard,
     subagent,
     source,

@@ -42,7 +42,7 @@ export function normalizePurpose(purpose) {
     .trim();
 }
 
-function workspaceKey(workspace) {
+export function workspaceKey(workspace) {
   const root = path.resolve(workspace);
   return `${path.basename(root).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 32) || "ws"}-${createHash("sha1").update(root).digest("hex").slice(0, 12)}`;
 }

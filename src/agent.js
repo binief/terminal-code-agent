@@ -190,6 +190,9 @@ export function describesUnperformedToolCall(text, toolNames) {
   );
 }
 
+/** User message sent by `continueRun()` when no follow-up text is given. */
+export const CONTINUE_MESSAGE = "Continue the interrupted work from where it stopped.";
+
 const TOOL_CALL_REMINDER =
   "You described an action but did not call any tool. Tool calls must be made through the tools interface (the tool_calls field of your reply), " +
   "never written as text. Make the tool call now. If the task is already complete, reply with the final answer only.";
@@ -506,6 +509,47 @@ export class Agent {
   }
 
   /**
+   * Snapshot of the conversation for saving to disk: the user/assistant/tool
+   * messages (not the instructions or the project map, which are rebuilt
+   * from the current configuration and workspace on restore) and whether an
+   * interrupted run can be continued. See `importState()`.
+   *
+   * @returns {{ version: 1, messages: Array<object>, pendingNudge: boolean }}
+   */
+  exportState() {
+    let systemCount = 0;
+    while (systemCount < this.messages.length && this.messages[systemCount]?.role === "system") systemCount += 1;
+    const messages = this.messages
+      .slice(systemCount)
+      .filter((message) => message !== this._projectMapMessage)
+      .map((message) => structuredClone(message));
+    return { version: 1, messages, pendingNudge: this._pendingNudge };
+  }
+
+  /**
+   * Replace the conversation with a saved snapshot from `exportState()`. The
+   * configured instructions are re-added as the system message; the project
+   * map is rebuilt at the next prompt. Read coverage from the old process is
+   * not restored, so previously read lines may be read again.
+   *
+   * @param {{ version?: number, messages: Array<object>, pendingNudge?: boolean }} state
+   */
+  importState(state) {
+    if (!state || typeof state !== "object" || !Array.isArray(state.messages)) {
+      throw new AgentError("importState: expected an object with a messages array.");
+    }
+    for (const [i, message] of state.messages.entries()) {
+      if (!message || typeof message !== "object" || !["user", "assistant", "tool"].includes(message.role)) {
+        throw new AgentError(`importState: messages[${i}] must be a user, assistant or tool message.`);
+      }
+    }
+    this.reset();
+    this._ensureInitialized();
+    this.messages.push(...state.messages.map((message) => structuredClone(message)));
+    this._pendingNudge = state.pendingNudge === true && this.messages.some((message) => message.role === "assistant");
+  }
+
+  /**
    * True when the previous `run()` was interrupted or failed after it had
    * already made progress (at least one assistant step is recorded). The next
    * `run()` or `continueRun()` then resumes from that history instead of
@@ -526,12 +570,7 @@ export class Agent {
       throw new AgentError("Nothing to continue: the previous run finished (or was rolled back before it made progress).");
     }
     const { message, ...rest } = options;
-    return this.run(
-      typeof message === "string" && message.trim().length > 0
-        ? message
-        : "Continue the interrupted work from where it stopped.",
-      rest,
-    );
+    return this.run(typeof message === "string" && message.trim().length > 0 ? message : CONTINUE_MESSAGE, rest);
   }
 
   emit(event) {
