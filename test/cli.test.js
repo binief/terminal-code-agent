@@ -1229,6 +1229,43 @@ test("CLI shows loop-guard notes (shell file reads, repeated identical calls) as
   assert.match(verbose.stderr, /\[tool\] execute_command loop guard: loop guard: app\.py has now been read 3 times/);
 });
 
+test("CLI shows repaired tool calls and the tool-call reminder as short status lines", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "a.txt"), "hello\n", "utf8");
+  const server = await startMockLlm((body) => {
+    const messages = body.messages ?? [];
+    if (!messages.some((m) => m.role === "assistant")) return textResponse("I'll start by reading a.txt.");
+    if (!messages.some((m) => m.role === "tool")) {
+      return {
+        body: {
+          choices: [
+            {
+              message: { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "Read-File", arguments: '```json\n{"path": "a.txt",}\n```' } }] },
+              finish_reason: "tool_calls",
+            },
+          ],
+        },
+      };
+    }
+    assert.equal(messages.find((m) => m.role === "tool").content, "hello\n");
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { enabled: false }, toolDescriptions: "compact" }), "utf8");
+
+  const result = await runCli(["--once", "go"], { cwd: dir, env: { NO_COLOR: "1", FORCE_COLOR: undefined } });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, "I'll start by reading a.txt.\ndone\n", "the prose reply is shown, then the real answer");
+  assert.match(result.stderr, /  · no tool was called; reminded the model to call tools instead of describing them\n/);
+  assert.match(result.stderr, /  · repaired tool call: name "Read-File" → read_file, trailing-commas, extra-text\n· read_file: a\.txt\n/);
+
+  const verbose = await runCli(["--once", "-v", "go"], { cwd: dir, env: { NO_COLOR: "1", FORCE_COLOR: undefined } });
+  assert.equal(verbose.code, 0, verbose.stderr);
+  assert.match(verbose.stderr, /\[llm\] reply described a tool action without calling a tool; reminded once \(28 chars\): I'll start by reading a\.txt\./);
+  assert.match(verbose.stderr, /\[tool\] read_file call repaired: name "Read-File" → read_file, trailing-commas, extra-text/);
+  assert.match(verbose.stderr, /tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command\)/);
+});
+
 test("CLI: the command policy refuses shell file reads/writes with the right tool named, and the model recovers", async (t) => {
   const dir = await makeTempDir(t);
   await fs.writeFile(path.join(dir, "app.py"), "x = 1\n", "utf8");
@@ -1568,4 +1605,105 @@ test("CLI copilot login writes the personal config: updates config.local.json (k
   const run = await runCli(["--once", "go"], { cwd: dir, env });
   assert.equal(run.code, 0, run.stderr);
   assert.equal(run.stdout, "ok\n");
+});
+
+test("CLI saves the chat after every turn; after a restart /continue picks up the interrupted session, --resume/--once --resume restore it, /sessions and /load list and switch", async (t) => {
+  const dir = await makeTempDir(t);
+  const sessionsDir = path.join(dir, "..", `${path.basename(dir)}-sessions`);
+  t.after(() => fs.rm(sessionsDir, { recursive: true, force: true }));
+  let fail = true;
+  const server = await startMockLlm((body) => {
+    const messages = body.messages;
+    const users = messages.filter((m) => m.role === "user").map((m) => m.content);
+    const tools = messages.filter((m) => m.role === "tool").length;
+    if (users.at(-1) === "long task" && tools === 0) return toolCallsResponse([{ id: "c1", name: "search", arguments: { pattern: "zzz" } }]);
+    if (users.at(-1) === "long task") return fail ? { status: 500, body: { error: "temporary failure" } } : textResponse("finished long task");
+    if (users.at(-1) === "Continue the interrupted work from where it stopped.") return textResponse(`continued after ${tools} tool result(s)`);
+    return textResponse(`answer to "${users.at(-1)}" (${users.length} user messages)`);
+  });
+  t.after(() => server.close());
+  await fs.writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ projectMap: { enabled: false }, session: { dir: sessionsDir, keep: 5 }, llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } }),
+    "utf8",
+  );
+
+  // Process 1: a task fails mid-way, the user closes the chat.
+  let result = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "long task\n/exit\n" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /HTTP 500.*Type \/continue to resume/);
+  const workspaceDirs = await fs.readdir(sessionsDir);
+  assert.equal(workspaceDirs.length, 1, "one folder per workspace");
+  const files = () => fs.readdir(path.join(sessionsDir, workspaceDirs[0]));
+  const [firstFile] = await files();
+  assert.match(firstFile, /^\d{8}-\d{6}-[a-z0-9]{4}\.json$/);
+  const firstId = firstFile.replace(/\.json$/, "");
+  const saved = JSON.parse(await fs.readFile(path.join(sessionsDir, workspaceDirs[0], firstFile), "utf8"));
+  assert.equal(saved.resumable, true);
+  assert.equal(saved.lastTask, "long task");
+  assert.deepEqual(saved.state.messages.map((m) => m.role), ["user", "assistant", "tool"]);
+
+  // Process 2: a fresh chat, /continue finds the interrupted session on disk.
+  result = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "/continue\n/sessions\n/exit\n" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, new RegExp(`Restored the interrupted session ${firstId} \\(saved just now\\); continuing "long task"`));
+  assert.match(result.stdout, /continued after 1 tool result\(s\)/);
+  assert.match(result.stderr, new RegExp(`Saved sessions for this workspace[^\\n]*\\n\\s+${firstId}\\s+just now, 2 turns "long task" \\(current\\)`));
+  assert.equal((await files()).length, 1, "continuing writes back to the same session file");
+
+  // Process 3: /continue with nothing interrupted explains and points at /load.
+  result = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "/continue\n/exit\n" });
+  assert.match(result.stderr, /Nothing to continue: no saved session was interrupted\. The last saved session finished \(.*\); \/load restores it/);
+  assert.equal(server.requests.filter((r) => r.body.messages.some((m) => m.content === "Continue the interrupted work from where it stopped.")).length, 1);
+
+  // Process 4: --resume restores the conversation, follow-ups see the history,
+  // /new starts a second session file, /load switches back, bad ids are reported.
+  result = await runCli(["--chat", "--no-stream", "--resume"], { cwd: dir, input: "follow-up\n/new\nfresh\n/sessions\n/load latest\n/load nope\n/exit\n" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, new RegExp(`Restored session ${firstId} \\(5 messages, 2 turns, saved just now\\)\\. Last task: "long task"\\.`));
+  assert.doesNotMatch(result.stderr, /It was interrupted/);
+  assert.match(result.stdout, /answer to "follow-up" \(3 user messages\)/);
+  assert.match(result.stdout, /answer to "fresh" \(1 user messages\)/);
+  assert.match(result.stderr, /Started a new conversation \(the previous one stays saved; \/sessions lists it\)/);
+  assert.equal((await files()).length, 2);
+  const listing = result.stderr.match(/Saved sessions for this workspace[\s\S]*?\n(\s+\d{8}-[^\n]*\n\s+\d{8}-[^\n]*)\n/);
+  assert.ok(listing, result.stderr);
+  assert.match(listing[1], /1 turn "fresh" \(current\)\n\s+\S+\s+just now, 3 turns "follow-up"/);
+  assert.match(result.stderr, /Session \S+ is the current conversation\./, "/load latest = the session just saved");
+  assert.match(result.stderr, /No saved session "nope" for this workspace\. \/sessions lists the available ones\./);
+
+  // --once --resume on a finished session needs a task; with a task it is a follow-up on the restored history.
+  result = await runCli(["--once", "--no-stream", `--resume=${firstId}`], { cwd: dir });
+  assert.equal(result.code, 2);
+  assert.match(result.stderr, /restored session has no interrupted work to continue; pass a task argument/);
+  result = await runCli(["--once", "--no-stream", `--resume=${firstId}`, "one more"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /answer to "one more" \(4 user messages\)/);
+
+  // A failing one-shot run is saved and `--once --resume` finishes it.
+  fail = true;
+  const beforeOnce = (await files()).length;
+  result = await runCli(["--once", "--no-stream", "long task"], { cwd: dir });
+  assert.equal(result.code, 3);
+  assert.match(result.stderr, /Session \S+ saved; `terminal-code-agent --resume` \(chat\) or `terminal-code-agent --once --resume` continues it\./);
+  assert.equal((await files()).length, beforeOnce + 1);
+  result = await runCli(["--once", "--no-stream", "--resume"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /It was interrupted/);
+  assert.match(result.stdout, /continued after 1 tool result\(s\)/);
+  // ...while a successful one-shot run leaves no session behind.
+  result = await runCli(["--once", "--no-stream", "quick question"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal((await files()).length, beforeOnce + 1);
+
+  // --no-session / session.enabled:false: nothing is written and the commands say so.
+  await fs.rm(sessionsDir, { recursive: true, force: true });
+  result = await runCli(["--chat", "--no-stream", "--no-session"], { cwd: dir, input: "hello\n/sessions\n/continue\n/exit\n" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /Sessions are disabled \(--no-session or session\.enabled: false\)\./);
+  assert.match(result.stderr, /Nothing to continue: the last task finished/);
+  await assert.rejects(() => fs.access(sessionsDir));
+  result = await runCli(["--chat", "--no-stream", "--resume"], { cwd: dir, input: "/exit\n" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /No saved session for this workspace yet/);
 });

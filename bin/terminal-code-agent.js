@@ -20,12 +20,16 @@ import {
   DEFAULT_COPILOT_MODEL,
 } from "../src/copilot.js";
 
+import { createSessionStore, formatAge } from "../src/session-store.js";
+
 const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
 const CHAT_HELP = `Commands:
   /help            Show this help
   /new             Start a new conversation (clears history; also /reset, /clear)
-  /continue        Resume the last interrupted or failed task from where it stopped
+  /continue        Resume the last interrupted or failed task from where it stopped (also loads the last saved interrupted session)
+  /sessions        List the saved sessions of this workspace (chats are saved after every turn)
+  /load [id]       Restore a saved session (default: the most recent one) and continue chatting in it
   /delegate <task> Run the task through subagents explicitly; separate parallel tasks with " | "
   /tools           List the tools offered to the model (shows whether subagents are enabled)
   /approve [tool]  Show which tools need your approval, or stop asking for one tool this session
@@ -36,7 +40,8 @@ const CHAT_HELP = `Commands:
   /exit            Leave the chat (also /quit; Ctrl-D also exits)
 Ctrl-C interrupts a running task; at an idle prompt it exits the chat.
 When a tool needs approval (by default delete_path), answer y (yes), n (no) or a (always allow this tool for the session).
-After an interruption, /continue (or any follow-up message) resumes the work; /new discards it.`;
+After an interruption, /continue (or any follow-up message) resumes the work; /new discards it.
+Sessions are saved automatically ("session" in config); start with --resume to pick up the last one.`;
 
 function printUsage(stream) {
   stream.write(
@@ -68,6 +73,9 @@ function printUsage(stream) {
       "  -y, --yes              Approve every tool call that would otherwise ask for confirmation (\"approval\" in config)",
       "      --no-cache         Do not read or write the persistent reader-report cache for this run (\"cache\" in config)",
       "      --no-map           Do not pin the project map (workspace snapshot) for this run (\"projectMap\" in config)",
+      "      --resume[=<id>]    Restore the last saved session of this workspace (or the given id) before starting; with",
+      "                         --once and no task, continue its interrupted work",
+      "      --no-session       Do not save this chat (\"session\" in config; sessions are saved after every turn)",
       "  -h, --help             Show this help",
       "  -V, --version          Show the version",
       "",
@@ -150,6 +158,13 @@ function parseArgv(argv) {
     else if (arg === "--no-cache") options.noCache = true;
     else if (arg === "--no-config") options.noConfig = true;
     else if (arg === "--no-map") options.noMap = true;
+    else if (arg === "--no-session") options.noSession = true;
+    else if (arg === "--resume") options.resume = "latest";
+    else if (arg.startsWith("--resume=")) {
+      const value = arg.slice("--resume=".length).trim();
+      if (value.length === 0) throw new ConfigError("Option --resume= requires a session id (or use --resume for the latest).");
+      options.resume = value;
+    }
     else if (arg === "--timeout") options.timeoutMs = Math.max(1, parseMs(arg, argv[++i]));
     else if (arg.startsWith("--timeout=")) options.timeoutMs = Math.max(1, parseMs("--timeout", arg.slice("--timeout=".length)));
     else if (arg === "--connect-timeout") options.connectTimeoutMs = parseMs(arg, argv[++i]);
@@ -697,6 +712,10 @@ function formatEvent(event) {
       return `[approval]${tag} ${event.name} ${event.approved ? "approved" : `declined${event.reason ? ` (${event.reason})` : ""}`}`;
     case "loop_guard":
       return `[tool]${tag} ${event.name} loop guard: ${event.notes.map((note) => clip(note.replace(/^\[|\]$/g, ""), 200)).join(" | ")}`;
+    case "tool_call_repaired":
+      return `[tool]${tag} ${event.name} call repaired: ${event.repairs.join(", ")}`;
+    case "tool_call_reminder":
+      return `[llm]${tag} reply described a tool action without calling a tool; reminded once (${event.content.length} chars): ${clip(event.content, 160)}`;
     case "subagent_queued":
       return `[subagent] ${event.subagentId}${subagentProgress(event)} queued (depth ${event.depth}, max concurrency ${event.maxConcurrency}): ${event.task}`;
     case "subagent_start":
@@ -852,6 +871,14 @@ function handleEvent(event, { verbose, output, session }) {
       if (!event.ok) {
         output.statusLine(`${c.rail(`${subIndent}${rail}`)}${c.error(`  ✗ ${summarizeToolError(event.output)}`)}`);
       }
+      break;
+    case "tool_call_repaired":
+      // The model's tool call needed fixing (name alias, malformed JSON):
+      // one gray line so the user knows the call did not come out clean.
+      output.statusLine(`${c.rail(`${subIndent}${rail}`)}${c.rail(`  · repaired tool call: ${clip(event.repairs.join(", "), 90)}`)}`);
+      break;
+    case "tool_call_reminder":
+      output.statusLine(`${c.rail(`${subIndent}${rail}`)}${c.rail("  · no tool was called; reminded the model to call tools instead of describing them")}`);
       break;
     case "loop_guard":
       // Wasted work spotted (repeated identical call, file read via the
@@ -1353,6 +1380,86 @@ function splitDelegateTasks(text) {
     .filter((task) => task.length > 0);
 }
 
+/** One-line summary of a saved session for /sessions and banners. */
+function describeSavedSession(entry, { current = false } = {}) {
+  const task = entry.lastTask ? ` "${clip(entry.lastTask.replace(/\s+/g, " "), 60)}"` : "";
+  const flags = [entry.resumable ? "interrupted — /continue resumes it" : null, current ? "current" : null].filter(Boolean);
+  return `${entry.id}  ${formatAge(entry.updatedAt)}, ${entry.turns} turn${entry.turns === 1 ? "" : "s"}${task}${flags.length > 0 ? ` (${flags.join(", ")})` : ""}`;
+}
+
+/**
+ * Save the conversation to the session store (after every turn). Failures
+ * are reported once as a status line and never stop the chat.
+ */
+async function saveSession(agent, session, output) {
+  const store = session.store;
+  if (!store?.enabled) return false;
+  const state = agent.exportState();
+  if (state.messages.length === 0) return false;
+  try {
+    const record = await store.save({ id: session.sessionId, state, model: agent.config.llm?.model ?? null, createdAt: session.sessionCreatedAt, turns: session.turns });
+    session.sessionCreatedAt = record.createdAt;
+    return true;
+  } catch (error) {
+    if (!session.saveErrorShown) {
+      session.saveErrorShown = true;
+      output.statusLine(`Could not save the session to ${store.dir}: ${error?.message ?? error} (sessions are disabled for the rest of this chat; set session.dir in the config).`);
+      session.store = null;
+    }
+    return false;
+  }
+}
+
+/**
+ * Restore a saved session into the agent. `id` is a session id or "latest";
+ * `resumableOnly` restricts "latest" to sessions with interrupted work.
+ * Returns the record, or null (with an explanatory status line) when there
+ * is nothing to load.
+ */
+async function loadSession(agent, session, output, id = "latest", { resumableOnly = false, quiet = false } = {}) {
+  const store = session.store;
+  if (!store?.enabled) {
+    if (!quiet) output.statusLine("Sessions are disabled (--no-session or session.enabled: false).");
+    return null;
+  }
+  let record = null;
+  if (id === "latest") {
+    const entry = await store.latest({ resumableOnly });
+    record = entry ? await store.load(entry.id) : null;
+    if (!record) {
+      if (!quiet) output.statusLine(resumableOnly ? `No saved session with interrupted work for this workspace (${store.dir}).` : `No saved session for this workspace yet (${store.dir}).`);
+      return null;
+    }
+  } else {
+    record = store.isValidId(id) ? await store.load(id) : null;
+    if (!record) {
+      if (!quiet) output.statusLine(`No saved session "${id}" for this workspace. /sessions lists the available ones.`);
+      return null;
+    }
+  }
+  try {
+    agent.importState(record.state);
+  } catch (error) {
+    if (!quiet) output.statusLine(`Saved session ${record.id} could not be restored: ${error?.message ?? error}`);
+    return null;
+  }
+  session.sessionId = record.id;
+  session.sessionCreatedAt = record.createdAt;
+  session.turns = record.turns ?? 0;
+  session.approvedTools?.clear?.();
+  const task = record.lastTask ? ` Last task: "${clip(record.lastTask.replace(/\s+/g, " "), 80)}".` : "";
+  const resumable = agent.canContinue ? " It was interrupted: /continue resumes it, or type a follow-up." : "";
+  if (!quiet) output.statusLine(`Restored session ${record.id} (${record.state.messages.length} messages, ${record.turns ?? 0} turn${record.turns === 1 ? "" : "s"}, saved ${formatAge(record.updatedAt)}).${task}${resumable}`);
+  return record;
+}
+
+/** Start a fresh session file for the next save (after /new or a restore). */
+function startNewSession(session) {
+  session.sessionId = session.store?.newId?.() ?? null;
+  session.sessionCreatedAt = null;
+  session.turns = 0;
+}
+
 function describeTools(agent) {
   const names = agent.tools.map((tool) => tool.name);
   const subagent = agent.config.subagent ?? {};
@@ -1375,12 +1482,55 @@ async function handleCommand(input, { agent, session, output }) {
       output.writeText(`${CHAT_HELP}\n`);
       return "continue";
     case "continue":
-    case "resume":
-      if (!agent.canContinue) {
-        output.statusLine("Nothing to continue: the last task finished. Type a new message instead.");
+    case "resume": {
+      if (agent.canContinue) return "resume";
+      // Nothing in this process — but a previous process may have left an
+      // interrupted session behind (the usual case right after restarting).
+      const conversationEmpty = !agent.messages.some((message) => message.role === "user");
+      if (conversationEmpty && session.store?.enabled) {
+        const record = await loadSession(agent, session, output, "latest", { resumableOnly: true, quiet: true });
+        if (record && agent.canContinue) {
+          output.statusLine(`Restored the interrupted session ${record.id} (saved ${formatAge(record.updatedAt)}); continuing "${clip((record.lastTask ?? "").replace(/\s+/g, " "), 60)}".`);
+          return "resume";
+        }
+        const latest = await session.store.latest();
+        output.statusLine(
+          latest
+            ? `Nothing to continue: no saved session was interrupted. The last saved session finished (${describeSavedSession(latest)}); /load restores it, /sessions lists all.`
+            : "Nothing to continue: this conversation is empty and no session is saved for this workspace. Type a new message instead.",
+        );
         return "continue";
       }
-      return "resume";
+      output.statusLine("Nothing to continue: the last task finished. Type a new message instead.");
+      return "continue";
+    }
+    case "sessions": {
+      if (!session.store?.enabled) {
+        output.statusLine("Sessions are disabled (--no-session or session.enabled: false).");
+        return "continue";
+      }
+      const entries = await session.store.list();
+      if (entries.length === 0) {
+        output.statusLine(`No saved sessions for this workspace yet (they are saved after every turn in ${session.store.dir}).`);
+        return "continue";
+      }
+      output.statusLine(`Saved sessions for this workspace (${session.store.dir}), newest first — /load <id> restores one:`);
+      for (const entry of entries) output.statusLine(`  ${describeSavedSession(entry, { current: entry.id === session.sessionId })}`);
+      return "continue";
+    }
+    case "load": {
+      let id = args[0] ?? "latest";
+      if (id === "latest" && session.store?.enabled) id = (await session.store.latest())?.id ?? "latest";
+      if (id === session.sessionId) {
+        output.statusLine(`Session ${id} is the current conversation.`);
+        return "continue";
+      }
+      const previous = agent.exportState();
+      const hadConversation = previous.messages.length > 0;
+      const record = await loadSession(agent, session, output, id);
+      if (!record && hadConversation) agent.importState(previous); // keep what we had
+      return "continue";
+    }
     case "tools":
       output.statusLine(describeTools(agent));
       return "continue";
@@ -1433,7 +1583,8 @@ async function handleCommand(input, { agent, session, output }) {
     case "reset":
     case "clear":
       agent.reset();
-      output.statusLine("Started a new conversation.");
+      startNewSession(session);
+      output.statusLine(session.store?.enabled ? "Started a new conversation (the previous one stays saved; /sessions lists it)." : "Started a new conversation.");
       return "continue";
     case "thinking":
     case "think": {
@@ -1651,6 +1802,16 @@ async function runChat({ agent, options, session, output, initialTask }) {
     if (!options.yes && (agent.tools.some((tool) => agent.requiresApproval(tool.name)) || agent.permissions.rules.ask.length > 0)) output.infoLine(describeApproval(agent, session));
     if (agent.permissions.count > 0) output.infoLine(`Permissions: ${agent.permissions.rules.deny.length} deny, ${agent.permissions.rules.ask.length} ask, ${agent.permissions.rules.allow.length} allow rules (/permissions lists them).`);
     output.infoLine(describeContextSetup(agent));
+    if (session.store?.enabled && !session.restored) {
+      const entries = await session.store.list();
+      if (entries.length > 0) {
+        const latest = entries[0];
+        output.infoLine(
+          `Saved sessions: ${entries.length} for this workspace — latest ${describeSavedSession(latest)}. ` +
+            `${latest.resumable ? "/continue picks it up" : "/load restores it"}; /sessions lists all. This chat is saved after every turn.`,
+        );
+      }
+    }
   }
 
   if (initialTask) {
@@ -1659,6 +1820,8 @@ async function runChat({ agent, options, session, output, initialTask }) {
       output,
       delegate: options.delegate ? splitDelegateTasks(initialTask) : null,
     });
+    session.turns += 1;
+    await saveSession(agent, session, output);
   }
 
   while (true) {
@@ -1678,12 +1841,18 @@ async function runChat({ agent, options, session, output, initialTask }) {
       }
       if (action === "resume") {
         await executeTurn(agent, null, { session, output });
+        session.turns += 1;
+        await saveSession(agent, session, output);
       } else if (action?.action === "delegate") {
         await executeTurn(agent, action.text, { session, output, delegate: action.tasks });
+        session.turns += 1;
+        await saveSession(agent, session, output);
       }
       continue;
     }
     await executeTurn(agent, text, { session, output });
+    session.turns += 1;
+    await saveSession(agent, session, output);
   }
 
   uninstallSigint();
@@ -1759,7 +1928,7 @@ async function main() {
   const chatMode = !options.once && (stdinIsTTY || options.chat);
 
   let task = options.task;
-  if (!task && !chatMode) {
+  if (!task && !chatMode && options.resume === undefined) {
     // Single-run mode with no task argument: prompt on a terminal, otherwise
     // read the task from piped stdin.
     task = stdinIsTTY ? await readTaskFromTerminal() : await readAllStdin();
@@ -1800,6 +1969,13 @@ async function main() {
     trimAnswerStart: false,
     subStreams: new Map(),
     approvedTools: new Set(),
+    // Saved sessions: the conversation is written to session.store after
+    // every turn under session.sessionId (see src/session-store.js).
+    store: null,
+    sessionId: null,
+    sessionCreatedAt: null,
+    turns: 0,
+    restored: false,
   };
   const agent = createAgent({
     config,
@@ -1807,6 +1983,33 @@ async function main() {
     onEvent: (event) => handleEvent(event, { verbose: options.verbose, output, session }),
   });
   session.stream = agent.stream;
+  session.store = createSessionStore({
+    dir: config.session.dir,
+    workspace: config.workspace,
+    keep: config.session.keep,
+    enabled: config.session.enabled && !options.noSession,
+  });
+  startNewSession(session);
+
+  if (options.resume !== undefined) {
+    const record = await loadSession(agent, session, output, options.resume);
+    if (!record) {
+      if (!chatMode) {
+        process.exitCode = 2;
+        return;
+      }
+    } else {
+      session.restored = true;
+    }
+    if (!chatMode && !task) {
+      if (!agent.canContinue) {
+        process.stderr.write("Error: the restored session has no interrupted work to continue; pass a task argument to send a follow-up.\n");
+        process.exitCode = 2;
+        return;
+      }
+      task = null; // continueRun
+    }
+  }
 
   if (chatMode) {
     await runChat({ agent, options, session, output, initialTask: task });
@@ -1832,8 +2035,18 @@ async function main() {
   const result = await executeTurn(agent, task, {
     session,
     output,
-    delegate: options.delegate ? splitDelegateTasks(task) : null,
+    delegate: options.delegate && task ? splitDelegateTasks(task) : null,
   });
+  session.turns += 1;
+  // A one-shot run is saved when it can be picked up later: it was
+  // interrupted or failed (so `--resume` / `/continue` can finish it), or it
+  // continued a restored session. Completed one-shots are not saved.
+  if (!result.ok || session.restored) {
+    const saved = await saveSession(agent, session, output);
+    if (saved && !result.ok && agent.canContinue) {
+      output.infoLine(`Session ${session.sessionId} saved; \`terminal-code-agent --resume\` (chat) or \`terminal-code-agent --once --resume\` continues it.`);
+    }
+  }
   uninstallSigint();
   if (!result.ok) {
     process.exitCode = result.aborted ? 130 : exitCodeForError(result.error);

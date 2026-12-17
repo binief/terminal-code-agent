@@ -112,6 +112,98 @@ function normalizeRawArguments(rawArguments, args) {
   return JSON.stringify(args ?? {});
 }
 
+/** Names small models use for the tools, mapped to the real tool names. */
+const TOOL_NAME_ALIASES = Object.freeze({
+  read: "read_file",
+  readfile: "read_file",
+  cat: "read_file",
+  open_file: "read_file",
+  view_file: "read_file",
+  write_file: "create_or_edit_file",
+  write: "create_or_edit_file",
+  edit_file: "create_or_edit_file",
+  edit: "create_or_edit_file",
+  create_file: "create_or_edit_file",
+  str_replace: "create_or_edit_file",
+  delete_file: "delete_path",
+  remove_file: "delete_path",
+  delete: "delete_path",
+  rm: "delete_path",
+  grep: "search",
+  search_files: "search",
+  find: "search",
+  ls: "list_files",
+  list_dir: "list_files",
+  list_directory: "list_files",
+  tree: "list_files",
+  bash: "execute_command",
+  shell: "execute_command",
+  run_command: "execute_command",
+  run: "execute_command",
+  exec: "execute_command",
+  terminal: "execute_command",
+  delegate: "delegate_to_subagent",
+  subagent: "delegate_to_subagent",
+});
+
+/**
+ * Map a tool name as written by the model onto a registered tool name:
+ * exact names pass through; otherwise case, `-`/space separators,
+ * `functions.`-style prefixes, trailing `()` and a few common aliases are
+ * tolerated. Returns null when no registered tool matches.
+ *
+ * @param {string} name
+ * @param {string[]} toolNames
+ * @returns {string | null}
+ */
+export function repairToolName(name, toolNames) {
+  if (toolNames.includes(name)) return name;
+  const normalized = String(name)
+    .trim()
+    .replace(/^(?:functions?|tools?|call|namespace)[.:/]/i, "")
+    .replace(/\(\)$/, "")
+    .replace(/[\s-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .toLowerCase();
+  if (normalized.length === 0) return null;
+  const exact = toolNames.find((candidate) => candidate.toLowerCase() === normalized);
+  if (exact) return exact;
+  const alias = TOOL_NAME_ALIASES[normalized];
+  if (alias && toolNames.includes(alias)) return alias;
+  return null;
+}
+
+/**
+ * Does an assistant reply without tool calls describe a tool action it did
+ * not perform? True for tool calls written as text (`<tool_call>` tags, JSON
+ * with "name"/"arguments"), mentions of a tool name, and "I will now read…"
+ * style announcements. Questions to the user are never flagged.
+ *
+ * @param {string} text
+ * @param {string[]} toolNames
+ */
+export function describesUnperformedToolCall(text, toolNames) {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (trimmed.length === 0 || /\?\s*$/.test(trimmed)) return false;
+  if (/<\/?(?:tool_call|function_call|tool_use|invoke)\b/i.test(trimmed)) return true;
+  if (/"(?:name|tool|function)"\s*:\s*"[\w.-]+"/i.test(trimmed) && /"(?:arguments|parameters|params|args|input)"\s*:/i.test(trimmed)) {
+    return true;
+  }
+  const distinctive = toolNames.filter((name) => name.includes("_"));
+  if (distinctive.length > 0 && new RegExp(`\\b(?:${distinctive.join("|")})\\b`).test(trimmed)) return true;
+  if (toolNames.includes("search") && /\bsearch\s*\(/.test(trimmed)) return true;
+  return /\b(?:I(?:'ll| will)|[Ll]et me|[Ll]et's|I(?:'m| am) going to|I need to|I should|[Ff]irst,? I(?:'ll| will)?)\s+(?:start|begin|first|now|quickly|read|look|check|open|run|search|inspect|examine|list|explore|create|edit|modify|update|write|delete|fix|add|remove|implement|apply|make)\b/.test(
+    trimmed,
+  );
+}
+
+/** User message sent by `continueRun()` when no follow-up text is given. */
+export const CONTINUE_MESSAGE = "Continue the interrupted work from where it stopped.";
+
+const TOOL_CALL_REMINDER =
+  "You described an action but did not call any tool. Tool calls must be made through the tools interface (the tool_calls field of your reply), " +
+  "never written as text. Make the tool call now. If the task is already complete, reply with the final answer only.";
+
 /**
  * Group tool calls from one assistant turn into execution batches.
  *
@@ -300,6 +392,7 @@ export class Agent {
     this._schedulingTools = this.tools.map((tool) =>
       this._approvalTools.has(tool.name) || this.permissions.mayAsk(tool.name) ? { ...tool, parallelSafe: false } : tool,
     );
+    this._toolNames = this.tools.map((tool) => tool.name);
     // Per-run loop guard (identical repeated calls, files read via the shell).
     this._ledger = null;
     // Read coverage lives for the whole session: lines returned in an
@@ -427,6 +520,47 @@ export class Agent {
   }
 
   /**
+   * Snapshot of the conversation for saving to disk: the user/assistant/tool
+   * messages (not the instructions or the project map, which are rebuilt
+   * from the current configuration and workspace on restore) and whether an
+   * interrupted run can be continued. See `importState()`.
+   *
+   * @returns {{ version: 1, messages: Array<object>, pendingNudge: boolean }}
+   */
+  exportState() {
+    let systemCount = 0;
+    while (systemCount < this.messages.length && this.messages[systemCount]?.role === "system") systemCount += 1;
+    const messages = this.messages
+      .slice(systemCount)
+      .filter((message) => message !== this._projectMapMessage)
+      .map((message) => structuredClone(message));
+    return { version: 1, messages, pendingNudge: this._pendingNudge };
+  }
+
+  /**
+   * Replace the conversation with a saved snapshot from `exportState()`. The
+   * configured instructions are re-added as the system message; the project
+   * map is rebuilt at the next prompt. Read coverage from the old process is
+   * not restored, so previously read lines may be read again.
+   *
+   * @param {{ version?: number, messages: Array<object>, pendingNudge?: boolean }} state
+   */
+  importState(state) {
+    if (!state || typeof state !== "object" || !Array.isArray(state.messages)) {
+      throw new AgentError("importState: expected an object with a messages array.");
+    }
+    for (const [i, message] of state.messages.entries()) {
+      if (!message || typeof message !== "object" || !["user", "assistant", "tool"].includes(message.role)) {
+        throw new AgentError(`importState: messages[${i}] must be a user, assistant or tool message.`);
+      }
+    }
+    this.reset();
+    this._ensureInitialized();
+    this.messages.push(...state.messages.map((message) => structuredClone(message)));
+    this._pendingNudge = state.pendingNudge === true && this.messages.some((message) => message.role === "assistant");
+  }
+
+  /**
    * True when the previous `run()` was interrupted or failed after it had
    * already made progress (at least one assistant step is recorded). The next
    * `run()` or `continueRun()` then resumes from that history instead of
@@ -447,12 +581,7 @@ export class Agent {
       throw new AgentError("Nothing to continue: the previous run finished (or was rolled back before it made progress).");
     }
     const { message, ...rest } = options;
-    return this.run(
-      typeof message === "string" && message.trim().length > 0
-        ? message
-        : "Continue the interrupted work from where it stopped.",
-      rest,
-    );
+    return this.run(typeof message === "string" && message.trim().length > 0 ? message : CONTINUE_MESSAGE, rest);
   }
 
   emit(event) {
@@ -545,6 +674,13 @@ export class Agent {
       await this._delegateExplicitly(delegate, { signal });
     }
 
+    // Tool-call reminder state for this run: at most one reminder, and only
+    // before the model has made any tool call (afterwards a reply without
+    // calls is the normal end of the run).
+    let madeToolCall = Boolean(delegate);
+    let reminded = false;
+    let pendingReminder = false;
+
     for (let step = 0; step < maxSteps; step++) {
       if (signal?.aborted) {
         throw new AgentError("Agent run was aborted.", { code: "ERR_AGENT_ABORTED" });
@@ -574,18 +710,21 @@ export class Agent {
         baseMessages.splice(contextNote.index, 0, contextNote.message);
       }
 
-      const requestMessages = this._pendingNudge
-        ? [
-            ...baseMessages,
-            {
-              role: "system",
-              content:
-                "The previous run was interrupted or failed. Continue from where it stopped using the conversation history above; " +
-                "do not start over. Re-check current file or workspace state before repeating work that may already have been applied, " +
-                "and skip anything that already completed.",
-            },
-          ]
-        : baseMessages;
+      const requestMessages = [...baseMessages];
+      if (this._pendingNudge) {
+        requestMessages.push({
+          role: "system",
+          content:
+            "The previous run was interrupted or failed. Continue from where it stopped using the conversation history above; " +
+            "do not start over. Re-check current file or workspace state before repeating work that may already have been applied, " +
+            "and skip anything that already completed.",
+        });
+      }
+      if (pendingReminder) {
+        // Transient: sent with this request only, not kept in the history.
+        requestMessages.push({ role: "system", content: TOOL_CALL_REMINDER });
+        pendingReminder = false;
+      }
       this.emit({
         type: "llm_request",
         step: step + 1,
@@ -627,7 +766,7 @@ export class Agent {
         this.emit({ type: "llm_thinking", step: step + 1, content: response.reasoning, streamed: stream });
       }
 
-      const toolCalls = response.toolCalls;
+      const toolCalls = response.toolCalls.map((call) => this._repairToolCall(call, step + 1));
       const assistantMessage = {
         role: "assistant",
         content: response.content ?? "",
@@ -646,9 +785,26 @@ export class Agent {
 
       if (toolCalls.length === 0) {
         const finalText = (response.content ?? "").trim();
+        if (
+          this.config.toolCallReminder !== false &&
+          !madeToolCall &&
+          !reminded &&
+          step + 1 < maxSteps &&
+          describesUnperformedToolCall(finalText, this._toolNames)
+        ) {
+          // The model announced or wrote out a tool call instead of making
+          // one (typical for small models). Show its text, remind it once,
+          // and let it try again; a second reply without calls is final.
+          reminded = true;
+          pendingReminder = true;
+          this.emit({ type: "assistant", step: step + 1, content: response.content });
+          this.emit({ type: "tool_call_reminder", step: step + 1, content: finalText });
+          continue;
+        }
         this.emit({ type: "final", step: step + 1, content: finalText });
         return finalText;
       }
+      madeToolCall = true;
 
       if (response.content && response.content.trim().length > 0) {
         this.emit({ type: "assistant", step: step + 1, content: response.content });
@@ -675,6 +831,28 @@ export class Agent {
       `Agent exceeded maxSteps (${maxSteps}) without producing a final answer. ` +
         `Increase ${this.depth === 0 ? "maxSteps" : "subagent.maxSteps"} or narrow the task.`,
     );
+  }
+
+  /**
+   * Apply the tolerant tool-call parsing: a misspelt/aliased tool name is
+   * mapped onto the registered tool, and argument repairs done by the LLM
+   * layer (double-encoded JSON, surrounding text, trailing commas) are
+   * reported. Emits one `tool_call_repaired` event per repaired call so the
+   * user can see the model's mistakes; the history stores the repaired call.
+   */
+  _repairToolCall(call, step) {
+    const repairs = [...(call.repairs ?? [])];
+    let name = call.name;
+    if (!this._toolNames.includes(name)) {
+      const repaired = repairToolName(name, this._toolNames);
+      if (repaired) {
+        repairs.unshift(`name "${name}" → ${repaired}`);
+        name = repaired;
+      }
+    }
+    if (repairs.length === 0) return call;
+    this.emit({ type: "tool_call_repaired", step, id: call.id, name, from: call.name, repairs });
+    return { ...call, name, repairs };
   }
 
   /**
