@@ -1,4 +1,4 @@
-import { AgentError } from "./errors.js";
+import { AgentError, ApprovalInterruptedError } from "./errors.js";
 import { chatCompletion, streamChatCompletion } from "./llm.js";
 import { createCopilotAuth } from "./copilot.js";
 import { estimateMessagesTokens, trimMessages } from "./context.js";
@@ -14,6 +14,9 @@ import { DEFAULT_READ_PROMPT } from "./tools/read-delegated.js";
 // Tokens set aside for the context note that replaces dropped messages.
 const CONTEXT_NOTE_RESERVE_TOKENS = 200;
 const CONTEXT_NOTE_MAX_CHARS = 400;
+
+/** Returned internally when an approval prompt was interrupted, not declined. */
+const APPROVAL_ABORTED = Symbol("approval-aborted");
 
 /**
  * One-line digest of the tool calls that context trimming removed, so the
@@ -59,8 +62,12 @@ export function summarizeDroppedWork(droppedAssistantMessages) {
   if (reads.size > 0) {
     const items = [...reads].map(([p, ranges]) => {
       if (ranges === null || ranges.length === 0) return p;
-      const merged = mergeRanges(ranges.map(([a, b]) => [a, b === Infinity ? a : b]));
-      return `${p} (lines ${formatRanges(merged)})`;
+      const finite = ranges.filter(([, last]) => last !== Infinity);
+      const openEnded = finite.length !== ranges.length;
+      const parts = [];
+      if (finite.length > 0) parts.push(`lines ${formatRanges(mergeRanges(finite))}`);
+      if (openEnded) parts.push("to end of file");
+      return `${p} (${parts.join("; ")})`;
     });
     parts.push(`read_file ${items.join(", ")}`);
   }
@@ -277,8 +284,8 @@ export class Agent {
       config,
       permissions: this.permissions,
       depth,
-      runSubagent: (task, nextDepth) => this.runSubagent(task, nextDepth),
-      runSubagents: (tasks, nextDepth) => this.runSubagents(tasks, nextDepth),
+      runSubagent: (task, nextDepth, options) => this.runSubagent(task, nextDepth, {}, options?.signal),
+      runSubagents: (tasks, nextDepth, options) => this.runSubagents(tasks, nextDepth, options?.signal),
       readWithSubagent: (spec) => this.readWithSubagent(spec),
       reportCache: this.reportCache,
     });
@@ -368,7 +375,8 @@ export class Agent {
 
   /**
    * Ask the approval handler about one tool call. Resolves to `null` when the
-   * call may run, otherwise to the error text returned to the model.
+   * call may run, to APPROVAL_ABORTED when the prompt was interrupted (rather
+   * than declined), otherwise to the error text returned to the model.
    */
   async _requestApproval(call, { step, signal, rule = null }) {
     const summary = summarizeToolCall(call.name, call.arguments);
@@ -382,6 +390,9 @@ export class Agent {
       try {
         approved = (await this.approve(request)) === true;
       } catch (error) {
+        // An interrupted prompt (Ctrl-C / EOF) is not a user decline. The
+        // caller records an explicit "aborted" tool result and stops the run.
+        if (error instanceof ApprovalInterruptedError || signal?.aborted) return APPROVAL_ABORTED;
         failure = error?.message ?? String(error);
       }
     }
@@ -479,6 +490,7 @@ export class Agent {
 
     const startIndex = this.messages.length;
     const wasInitialized = this._initialized;
+    const wasPendingNudge = this._pendingNudge;
     this._ensureInitialized();
     // The map is rebuilt from disk on every prompt (milliseconds), so files
     // created or removed by earlier prompts are reflected.
@@ -498,15 +510,21 @@ export class Agent {
         this.messages.splice(startIndex);
         if (!wasInitialized) {
           this._initialized = false;
-          // The pinned map went with the system messages; rebuild it next run.
-          this._projectMapMessage = null;
-          this.projectMap = null;
         }
       }
+      // The project map is pinned as a system message and may have been
+      // inserted by this call's refreshProjectMap(). If rollback removed it,
+      // drop the stale reference so the next prompt pins the map again.
+      if (this._projectMapMessage && !this.messages.includes(this._projectMapMessage)) {
+        this._projectMapMessage = null;
+        this.projectMap = null;
+      }
       // Keep failed/interrupted runs resumable: remember that the next run()
-      // should continue from the history that was recorded instead of redoing
-      // completed work, then surface the error as before.
-      this._pendingNudge = this.messages.slice(startIndex).some((message) => message.role === "assistant");
+      // should continue from the history already recorded instead of redoing
+      // completed work. A continuation that fails before it produces a new
+      // assistant step must not lose the resumability of the earlier run.
+      const madeProgress = this.messages.slice(startIndex).some((message) => message.role === "assistant");
+      this._pendingNudge = madeProgress || wasPendingNudge;
       throw error;
     }
   }
@@ -529,7 +547,7 @@ export class Agent {
 
     for (let step = 0; step < maxSteps; step++) {
       if (signal?.aborted) {
-        throw new AgentError("Agent run was aborted.");
+        throw new AgentError("Agent run was aborted.", { code: "ERR_AGENT_ABORTED" });
       }
 
       let trimmed = trimMessages(this.messages, { maxTokens: contextLimit });
@@ -572,8 +590,8 @@ export class Agent {
         type: "llm_request",
         step: step + 1,
         maxSteps,
-        messages: trimmed.messages.length,
-        tokens: trimmed.tokens,
+        messages: requestMessages.length,
+        tokens: requestMessages === baseMessages ? trimmed.tokens : estimateMessagesTokens(requestMessages),
         stream,
         tools: this.openAiTools.map((tool) => tool.function.name),
       });
@@ -648,7 +666,7 @@ export class Agent {
         });
       }
       if (aborted) {
-        throw new AgentError("Agent run was aborted.");
+        throw new AgentError("Agent run was aborted.", { code: "ERR_AGENT_ABORTED" });
       }
       this._assertProductive();
     }
@@ -765,7 +783,7 @@ export class Agent {
       this.messages.push({ role: "tool", tool_call_id: done.id, name: done.name, content: output });
     }
     if (aborted) {
-      throw new AgentError("Agent run was aborted.");
+      throw new AgentError("Agent run was aborted.", { code: "ERR_AGENT_ABORTED" });
     }
   }
 
@@ -816,6 +834,7 @@ export class Agent {
         });
       }
 
+      const outcomes = new Array(group.calls.length);
       const runOne = async (call, index) => {
         const coverageKey = `${++this._callSeq}:${call.id}`;
         this._toolCallKeys.push({ id: call.id, key: coverageKey });
@@ -830,7 +849,13 @@ export class Agent {
           this.emit({ type: "permission_denied", step, id: call.id, name: call.name, summary, rule: verdict.rule, action: verdict.action, target: verdict.target });
           refusal = deniedMessage({ name: call.name, summary, rule: verdict.rule });
         } else if (mustAsk && !signal?.aborted) {
-          refusal = await this._requestApproval(call, { step, signal, rule: verdict?.rule ?? null });
+          const decision = await this._requestApproval(call, { step, signal, rule: verdict?.rule ?? null });
+          if (decision === APPROVAL_ABORTED) {
+            aborted = true;
+            outcomes[index] = { call, result: { ok: false, output: "Error: Command aborted by the user.", code: "aborted" } };
+            return;
+          }
+          refusal = decision;
         }
         const result = refusal
           ? { ok: false, output: refusal, code: "denied" }
@@ -841,8 +866,24 @@ export class Agent {
                 callId: coverageKey,
                 coverage: this._ledger?.coverage ?? null,
               });
-        // Loop guard notes ride along with the tool output so the model sees
-        // them exactly where the wasted call happened.
+        outcomes[index] = { call, result };
+      };
+
+      if (concurrent) {
+        await Promise.all(group.calls.map((call, index) => runOne(call, index)));
+      } else {
+        for (let index = 0; index < group.calls.length; index++) {
+          await runOne(group.calls[index], index);
+        }
+      }
+
+      // Loop-guard notes and tool results are recorded in the model's call
+      // order, not completion order, so a parallel batch cannot change whether
+      // a streak counts as unproductive.
+      for (let index = 0; index < group.calls.length; index++) {
+        const outcome = outcomes[index];
+        if (!outcome) continue;
+        const { call, result } = outcome;
         const notes =
           this._ledger?.record({ name: call.name, arguments: call.arguments, ok: result.ok, output: result.output, code: result.code }) ?? [];
         if (notes.length > 0) {
@@ -859,14 +900,6 @@ export class Agent {
           parallel: concurrent,
         });
         results[start + index] = { call, ok: result.ok, output: result.output };
-      };
-
-      if (concurrent) {
-        await Promise.all(group.calls.map((call, index) => runOne(call, index)));
-      } else {
-        for (let index = 0; index < group.calls.length; index++) {
-          await runOne(group.calls[index], index);
-        }
       }
 
       if (signal?.aborted) aborted = true;
@@ -887,7 +920,7 @@ export class Agent {
    * (`subagent.instructions` when configured, else the parent's), and its
    * own step budget (`subagent.maxSteps`).
    */
-  async _runSubagentNow(task, depth, meta = {}) {
+  async _runSubagentNow(task, depth, meta = {}, signal) {
     if (depth > this.config.subagent.maxDepth) {
       throw new AgentError(`Subagent depth ${depth} exceeds subagent.maxDepth (${this.config.subagent.maxDepth}).`);
     }
@@ -923,7 +956,9 @@ export class Agent {
         }),
     });
     try {
-      const result = await subagent.run(task);
+      // A nested agent must see the parent's abort: otherwise Ctrl-C stops
+      // the parent while subagents keep editing files and running commands.
+      const result = await subagent.run(task, { signal });
       this.emit({
         type: "subagent_end",
         subagentId: id,
@@ -959,7 +994,7 @@ export class Agent {
    * (`subagent.maxConcurrency`). Emits `subagent_queued` when all slots are
    * busy so callers can show that the task is waiting its turn.
    */
-  _launchSubagent(task, depth, meta = {}) {
+  _launchSubagent(task, depth, meta = {}, signal) {
     const id = meta.id ?? this._allocateSubagentId();
     const limiter = this._subagentLimiter;
     if (limiter.activeCount() >= limiter.limit) {
@@ -974,7 +1009,7 @@ export class Agent {
         maxConcurrency: limiter.limit,
       });
     }
-    return limiter(() => this._runSubagentNow(task, depth, { ...meta, id }));
+    return limiter(() => this._runSubagentNow(task, depth, { ...meta, id }, signal));
   }
 
   /**
@@ -986,16 +1021,17 @@ export class Agent {
    * @param {string} task
    * @param {number} depth
    * @param {{ id?: string, index?: number, total?: number }} [meta]
+   * @param {AbortSignal} [signal] Parent signal, forwarded to the nested run.
    * @returns {Promise<string>}
    */
-  async runSubagent(task, depth, meta = {}) {
+  async runSubagent(task, depth, meta = {}, signal) {
     if (!this.config.subagent.enabled) {
       throw new AgentError("Subagents are disabled by configuration (subagent.enabled is false).");
     }
     if (depth > this.config.subagent.maxDepth) {
       throw new AgentError(`Subagent depth ${depth} exceeds subagent.maxDepth (${this.config.subagent.maxDepth}).`);
     }
-    return this._launchSubagent(task, depth, meta);
+    return this._launchSubagent(task, depth, meta, signal);
   }
 
   /**
@@ -1114,9 +1150,10 @@ export class Agent {
    *
    * @param {string[]} tasks
    * @param {number} depth
+   * @param {AbortSignal} [signal] Parent signal, forwarded to every nested run.
    * @returns {Promise<Array<{ task: string, ok: boolean, output: string, error?: string, id?: string }>>}
    */
-  async runSubagents(tasks, depth) {
+  async runSubagents(tasks, depth, signal) {
     if (!this.config.subagent.enabled) {
       throw new AgentError("Subagents are disabled by configuration (subagent.enabled is false).");
     }
@@ -1125,7 +1162,7 @@ export class Agent {
       tasks.map((task, i) => {
         const index = i + 1;
         const id = this._allocateSubagentId();
-        return this._launchSubagent(task, depth, { id, index, total }).then(
+        return this._launchSubagent(task, depth, { id, index, total }, signal).then(
           (output) => ({ task, ok: true, output, id }),
           (error) => ({ task, ok: false, output: "", error: error?.message ?? String(error), id }),
         );

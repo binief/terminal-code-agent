@@ -48,8 +48,8 @@ export const TOOL_NAMES = Object.freeze([
  * @param {{
  *   config: object,
  *   depth?: number,
- *   runSubagent: (task: string, depth: number) => Promise<string>,
- *   runSubagents?: (tasks: string[], depth: number) => Promise<Array<object>>,
+ *   runSubagent: (task: string, depth: number, options?: { signal?: AbortSignal }) => Promise<string>,
+ *   runSubagents?: (tasks: string[], depth: number, options?: { signal?: AbortSignal }) => Promise<Array<object>>,
  *   readWithSubagent?: (spec: object) => Promise<string>,
  *   reportCache?: object | null,
  * }} options  `reportCache`: persistent cache of reader reports (see

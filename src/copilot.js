@@ -401,6 +401,8 @@ export function createCopilotAuth({ env = process.env, fetchImpl, store = create
   let github = null; // { token, user, source }
   let copilot = null; // { token, expiresAt, apiBase, plan, chatEnabled }
   let pending = null;
+  let generation = 0;
+  const abortError = () => Object.assign(new Error("The operation was aborted"), { name: "AbortError", code: "ABORT_ERR" });
 
   async function githubToken(signal) {
     if (!github) {
@@ -413,15 +415,34 @@ export function createCopilotAuth({ env = process.env, fetchImpl, store = create
   async function copilotToken({ signal } = {}) {
     if (copilot && copilot.expiresAt - REFRESH_MARGIN_MS > now()) return copilot;
     if (!pending) {
+      const startedAtGeneration = generation;
+      // One token exchange is shared by every concurrent caller. It must not
+      // be bound to the first caller's signal: others would be cancelled by
+      // an abort they never requested. Each caller applies its own below.
       pending = (async () => {
-        const token = await githubToken(signal);
-        copilot = await exchangeCopilotToken(token, { env, fetchImpl, signal });
-        return copilot;
+        const token = await githubToken();
+        const session = await exchangeCopilotToken(token, { env, fetchImpl });
+        // An invalidate/reset during the exchange must not install a token
+        // that has just been discarded.
+        if (startedAtGeneration === generation) copilot = session;
+        return session;
       })().finally(() => {
         pending = null;
       });
+      pending.catch(() => {}); // a caller that aborts still leaves a consumer
     }
-    return pending;
+    if (!signal) return pending;
+    if (signal.aborted) throw abortError();
+    let onAbort;
+    const cancelled = new Promise((_, reject) => {
+      onAbort = () => reject(abortError());
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([pending, cancelled]);
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
 
   return {
@@ -442,10 +463,12 @@ export function createCopilotAuth({ env = process.env, fetchImpl, store = create
       };
     },
     invalidate() {
+      generation += 1;
       copilot = null;
     },
     /** Drop everything cached, e.g. after login/logout changed the store. */
     reset() {
+      generation += 1;
       github = null;
       copilot = null;
     },

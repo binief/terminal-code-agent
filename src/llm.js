@@ -2,8 +2,21 @@ import { LlmError } from "./errors.js";
 
 const RETRYABLE_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * Wait for `ms`, but return early on abort so a cancelled run is not held up
+ * by retry backoff. The next loop iteration notices the aborted signal.
+ */
+function sleep(ms, signal) {
+  if (!(ms > 0) || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener?.("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal?.addEventListener?.("abort", finish, { once: true });
+  });
 }
 
 export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
@@ -387,7 +400,7 @@ function buildRequestBody({ model, messages, tools, temperature, stream = false,
   }
   // Per-call `temperature` wins, then `llm.temperature`; absent/null means
   // the server's default.
-  if (typeof temperature === "number") body.temperature = temperature;
+  if (typeof temperature === "number" && Number.isFinite(temperature)) body.temperature = temperature;
   // Server-specific fields (e.g. `think`, `reasoning_effort`, `options`)
   // configured via `llm.extraBody`; they never override the core fields.
   if (extraBody && typeof extraBody === "object") {
@@ -431,6 +444,7 @@ export async function chatCompletion(options) {
 
   let lastError;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (signal?.aborted) throw new LlmError("LLM request was aborted.");
     const controller = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -468,7 +482,7 @@ export async function chatCompletion(options) {
         if (attempt < maxRetries) {
           const delayMs = retryDelayMs(attempt);
           onRetry?.({ attempt: attempt + 1, delayMs, reason: lastError.message });
-          await sleep(delayMs);
+          await sleep(delayMs, signal);
           continue;
         }
         throw lastError;
@@ -494,7 +508,7 @@ export async function chatCompletion(options) {
         if (RETRYABLE_STATUS.has(response.status) && attempt < maxRetries) {
           const delayMs = retryDelayMs(attempt);
           onRetry?.({ attempt: attempt + 1, delayMs, reason: lastError.message });
-          await sleep(delayMs);
+          await sleep(delayMs, signal);
           continue;
         }
         throw lastError;
@@ -562,6 +576,14 @@ export async function streamChatCompletion(options) {
   const body = JSON.stringify(
     buildRequestBody({ model: llm.model, messages, tools, temperature: temperature ?? llm.temperature, stream: true, extraBody: llm.extraBody }),
   );
+  // Providers either stream a name once in fragments or repeat the complete
+  // name on every fragment. Knowing the offered names lets us tell the two
+  // cases apart without breaking names that legitimately repeat characters.
+  const knownToolNames = new Set(
+    (Array.isArray(tools) ? tools : [])
+      .map((tool) => tool?.function?.name ?? tool?.name)
+      .filter((name) => typeof name === "string" && name.length > 0),
+  );
   const timeoutMs = llm.timeoutMs ?? 120_000;
   const connectTimeoutMs = llm.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const maxRetries = llm.maxRetries ?? 0;
@@ -569,6 +591,7 @@ export async function streamChatCompletion(options) {
 
   let lastError;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (signal?.aborted) throw new LlmError("LLM request was aborted.");
     const controller = new AbortController();
     const unlink = linkExternalSignal(signal, controller);
     let timer = null;
@@ -604,7 +627,7 @@ export async function streamChatCompletion(options) {
       if (!emittedAny && attempt < maxRetries) {
         const delayMs = retryDelayMs(attempt);
         onRetry?.({ attempt: attempt + 1, delayMs, reason: error.message });
-        await sleep(delayMs);
+        await sleep(delayMs, signal);
         return true;
       }
       return false;
@@ -699,7 +722,11 @@ export async function streamChatCompletion(options) {
         if (obj.usage) state.usage = obj.usage;
         const choice = Array.isArray(obj.choices) ? obj.choices[0] : undefined;
         if (!choice || typeof choice !== "object") return;
-        if (choice.finish_reason) state.finishReason = choice.finish_reason;
+        if (choice.finish_reason) {
+          state.finishReason = choice.finish_reason;
+          // The response is already complete; never replay it on a retry.
+          emittedAny = true;
+        }
         const delta = choice.delta ?? choice.message;
         if (!delta || typeof delta !== "object") return;
 
@@ -725,6 +752,10 @@ export async function streamChatCompletion(options) {
             : [];
         for (const toolCallDelta of toolCallDeltas) {
           if (!toolCallDelta || typeof toolCallDelta !== "object") continue;
+          // Tool calls are real progress even without text deltas: a retry
+          // after a dropped connection would reissue the whole request and
+          // could return different calls.
+          emittedAny = true;
           const index = Number.isInteger(toolCallDelta.index) ? toolCallDelta.index : 0;
           let entry = state.toolCalls.get(index);
           if (!entry) {
@@ -733,7 +764,12 @@ export async function streamChatCompletion(options) {
           }
           if (typeof toolCallDelta.id === "string" && toolCallDelta.id.length > 0) entry.id = toolCallDelta.id;
           const fn = toolCallDelta.function ?? toolCallDelta;
-          if (typeof fn.name === "string" && fn.name.length > 0) entry.name += fn.name;
+          if (typeof fn.name === "string" && fn.name.length > 0) {
+            // A complete offered name replaces any partial accumulation;
+            // anything else is another name fragment.
+            if (knownToolNames.has(fn.name)) entry.name = fn.name;
+            else entry.name += fn.name;
+          }
           if (typeof fn.arguments === "string") entry.arguments += fn.arguments;
           else if (fn.arguments && typeof fn.arguments === "object") entry.arguments += JSON.stringify(fn.arguments);
         }
@@ -805,24 +841,43 @@ export async function streamChatCompletion(options) {
                 flushSseBuffer();
               }
             } finally {
+              // Cancel on completion, [DONE] and error alike, so the HTTP body
+              // is released even when the provider keeps streaming.
               try {
-                if (sawDone) await reader.cancel();
-                else reader.releaseLock();
+                await reader.cancel();
               } catch {
-                // Stream is already closed.
+                try {
+                  reader.releaseLock();
+                } catch {
+                  // Stream is already closed.
+                }
               }
             }
           } else if (bodyStream && typeof bodyStream[Symbol.asyncIterator] === "function") {
             const decoder = new TextDecoder();
-            for await (const chunk of bodyStream) {
-              if (sawDone) break;
-              armTimer();
-              pushText(typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true }));
-            }
-            if (!sawDone) {
-              const tail = decoder.decode();
-              if (tail) pushText(tail);
-              flushSseBuffer();
+            const iterator = bodyStream[Symbol.asyncIterator]();
+            try {
+              // Pull the next chunk explicitly: `for await` would pull once
+              // more after [DONE] and hang if the server keeps the body open.
+              while (!sawDone) {
+                const { done, value } = await iterator.next();
+                if (done) break;
+                armTimer();
+                if (value !== undefined) {
+                  pushText(typeof value === "string" ? value : decoder.decode(value, { stream: true }));
+                }
+              }
+              if (!sawDone) {
+                const tail = decoder.decode();
+                if (tail) pushText(tail);
+                flushSseBuffer();
+              }
+            } finally {
+              try {
+                await iterator.return?.();
+              } catch {
+                // Stream is already closed.
+              }
             }
           } else if (typeof response.text === "function") {
             pushText(await response.text());

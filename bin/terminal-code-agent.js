@@ -6,7 +6,7 @@ import { createInterface } from "node:readline/promises";
 
 import { loadConfig, parseShowLines } from "../src/config.js";
 import { createAgent } from "../src/agent.js";
-import { ConfigError, LlmError, AgentError } from "../src/errors.js";
+import { ConfigError, LlmError, AgentError, ApprovalInterruptedError } from "../src/errors.js";
 import { summarizeToolCall, summarizeToolError } from "../src/format.js";
 import { createMarkdownStream, renderMarkdown } from "../src/markdown.js";
 import { clearCacheDir, inspectCacheDir } from "../src/report-cache.js";
@@ -245,10 +245,29 @@ async function readAllStdin() {
 async function readTaskFromTerminal() {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
-    return (await rl.question("Task> ")).trim();
+    // Ctrl-D / Ctrl-C at the prompt produce an empty task, not an unexpected
+    // error. The caller reports "no task provided" and exits cleanly.
+    const answer = await Promise.race([
+      rl.question("Task> "),
+      new Promise((resolve) => {
+        rl.once("close", () => resolve(""));
+        rl.once("SIGINT", () => resolve(""));
+      }),
+    ]);
+    return String(answer ?? "").trim();
   } finally {
     rl.close();
   }
+}
+
+/** Abort the active turn on Ctrl-C, or use `onIdle` when no turn is running. */
+function installSigintHandler(session, onIdle = () => process.exit(130)) {
+  const onSigint = () => {
+    if (session.activeAbort) session.activeAbort.abort();
+    else onIdle();
+  };
+  process.on("SIGINT", onSigint);
+  return () => process.off("SIGINT", onSigint);
 }
 
 /**
@@ -1309,7 +1328,9 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
     output.answerEnd();
     output.endLine();
     const resumeHint = agent.canContinue && session.chat ? " Type /continue to resume, or /new to start over." : "";
-    if (controller.signal.aborted) {
+    // An interrupted approval is reported as aborted even when the CLI's
+    // controller was not itself signalled (e.g. EOF at the prompt).
+    if (controller.signal.aborted || error?.code === "ERR_AGENT_ABORTED") {
       output.infoLine(`(interrupted)${resumeHint}`);
       return { ok: false, aborted: true, error };
     }
@@ -1444,44 +1465,61 @@ async function handleCommand(input, { agent, session, output }) {
 }
 
 /**
- * Buffer lines from a readline interface so messages typed (or piped) while a
- * turn is still running are queued instead of dropped.
+ * Route lines from a readline interface to chat or to an active approval
+ * prompt. Messages typed (or piped) before an approval prompt appears stay in
+ * the chat queue: an approval answer must never swallow the user's next
+ * message. Only lines that arrive while a prompt is waiting are answers.
  */
-function createLineQueue(rl) {
+function createLineQueue(rl, { interactive = false } = {}) {
   const queue = [];
   const waiters = [];
+  const approvalWaiters = [];
   let closed = false;
   rl.on("line", (line) => {
-    if (waiters.length > 0) waiters.shift()(line);
+    const approval = approvalWaiters.shift();
+    if (approval) approval(line);
+    else if (waiters.length > 0) waiters.shift()(line);
     else queue.push(line);
   });
   rl.on("close", () => {
     closed = true;
+    while (approvalWaiters.length > 0) approvalWaiters.shift()(null);
     while (waiters.length > 0) waiters.shift()(null);
   });
+
+  const wait = (list, signal) => {
+    if (signal?.aborted) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const waiter = (line) => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(line);
+      };
+      const onAbort = () => {
+        const index = list.indexOf(waiter);
+        if (index >= 0) list.splice(index, 1);
+        resolve(null);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      list.push(waiter);
+    });
+  };
+
   return {
-    /**
-     * Next line, or `null` when input is closed or `signal` aborts first
-     * (an abandoned waiter is removed so the line it would have taken is
-     * kept for the next reader).
-     */
+    /** Next chat message, including lines queued while a turn was running. */
     async next(signal) {
       if (queue.length > 0) return queue.shift();
       if (closed) return null;
-      if (signal?.aborted) return null;
-      return new Promise((resolve) => {
-        const waiter = (line) => {
-          signal?.removeEventListener("abort", onAbort);
-          resolve(line);
-        };
-        const onAbort = () => {
-          const index = waiters.indexOf(waiter);
-          if (index >= 0) waiters.splice(index, 1);
-          resolve(null);
-        };
-        signal?.addEventListener("abort", onAbort, { once: true });
-        waiters.push(waiter);
-      });
+      return wait(waiters, signal);
+    },
+    /**
+     * Next approval answer. On a terminal, only lines typed after the prompt
+     * was shown count, so earlier chat messages are never stolen. With piped
+     * input, scripted answers are already queued and must be consumed.
+     */
+    async nextApproval(signal) {
+      if (!interactive && queue.length > 0) return queue.shift();
+      if (closed) return null;
+      return wait(approvalWaiters, signal);
     },
   };
 }
@@ -1518,7 +1556,9 @@ function createApprover({ output, session, readLine, yes = false }) {
       const line = await readLine(signal);
       if (line === null) {
         process.stderr.write("\n");
-        return false;
+        // Ctrl-C or EOF is an interruption, not a user "no". Let the agent
+        // record an aborted result rather than a false decline in history.
+        throw new ApprovalInterruptedError();
       }
       // A terminal echoes the typed answer itself; piped input does not, so
       // the transcript shows what was answered.
@@ -1591,13 +1631,17 @@ async function runChat({ agent, options, session, output, initialTask }) {
   const rl = interactive
     ? createInterface({ input: process.stdin, output: process.stdout, terminal: true })
     : createInterface({ input: process.stdin, terminal: false });
-  const lines = createLineQueue(rl);
+  const lines = createLineQueue(rl, { interactive });
+  // A process SIGINT covers piped input; readline's own SIGINT covers a raw
+  // terminal. Both abort an active turn, and close the prompt when idle.
+  const uninstallSigint = installSigintHandler(session, () => rl.close());
   rl.on("SIGINT", () => {
     if (session.activeAbort) session.activeAbort.abort();
     else rl.close();
   });
-  // Approval answers are read from the same input as chat messages.
-  agent.approve = createApprover({ output, session, yes: options.yes, readLine: (signal) => lines.next(signal) });
+  // Approval answers use a dedicated route: chat messages queued earlier are
+  // never consumed as y/n/a answers.
+  agent.approve = createApprover({ output, session, yes: options.yes, readLine: (signal) => lines.nextApproval(signal) });
 
   if (interactive) {
     output.infoLine(
@@ -1642,6 +1686,7 @@ async function runChat({ agent, options, session, output, initialTask }) {
     await executeTurn(agent, text, { session, output });
   }
 
+  uninstallSigint();
   try {
     rl.close();
   } catch {
@@ -1767,6 +1812,7 @@ async function main() {
     await runChat({ agent, options, session, output, initialTask: task });
     return;
   }
+  const uninstallSigint = installSigintHandler(session);
 
   // Single-run mode: approval answers come from the terminal when there is
   // one; with piped stdin there is nobody to ask, so such calls are declined
@@ -1779,7 +1825,7 @@ async function main() {
     readLine: stdinIsTTY
       ? (signal) => {
           approvalInput ??= createLineQueue(createInterface({ input: process.stdin, terminal: false }));
-          return approvalInput.next(signal);
+          return approvalInput.nextApproval(signal);
         }
       : null,
   });
@@ -1788,26 +1834,36 @@ async function main() {
     output,
     delegate: options.delegate ? splitDelegateTasks(task) : null,
   });
+  uninstallSigint();
   if (!result.ok) {
     process.exitCode = result.aborted ? 130 : exitCodeForError(result.error);
   }
 }
 
+/**
+ * Last-resort forced exit for rejected startup/commands. Pause stdin first:
+ * on Windows a piped stdin torn down by libuv while process.exit() runs can
+ * abort with UV_HANDLE_CLOSING.
+ */
+function exitProcess(code) {
+  try {
+    process.stdin.pause();
+  } catch {
+    // Nothing to clean up (e.g. stdin already closed).
+  }
+  process.exit(code);
+}
+
 main().then(
   () => {
-    // Exit explicitly: a half-open connection to an unreachable LLM server
-    // (or a lingering keep-alive socket) must not keep the process alive
-    // after the work is done. Wait for stdout/stderr to drain first.
-    const code = process.exitCode ?? 0;
-    let pending = 2;
-    const done = () => {
-      if (--pending === 0) process.exit(code);
-    };
-    process.stdout.write("", done);
-    process.stderr.write("", done);
+    // Let Node exit naturally so stdio handles (notably a piped stdin on
+    // Windows) are torn down in the right order. Forcing process.exit() here
+    // can abort in libuv with UV_HANDLE_CLOSING; process.exitCode already
+    // carries the outcome.
+    process.exitCode ??= 0;
   },
   (error) => {
     process.stderr.write(`${describeError(error)}\n`);
-    process.exit(exitCodeForError(error));
+    exitProcess(exitCodeForError(error));
   },
 );

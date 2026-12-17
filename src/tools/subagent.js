@@ -94,7 +94,8 @@ export function createDelegateTool({ config, depth, runSubagent, runSubagents })
       required: [],
       additionalProperties: false,
     },
-    async execute(args) {
+    async execute(args, options = {}) {
+      const signal = options?.signal;
       if (config.subagent.enabled === false) {
         throw new ToolError("Subagents are disabled by configuration (subagent.enabled is false).");
       }
@@ -108,7 +109,7 @@ export function createDelegateTool({ config, depth, runSubagent, runSubagents })
       const maxReportChars = config.subagent.maxReportChars;
 
       if (tasks.length === 1 && !parallel) {
-        const report = await runSubagent(tasks[0], depth + 1);
+        const report = await runSubagent(tasks[0], depth + 1, { signal });
         const text = typeof report === "string" && report.length > 0 ? report : "(subagent returned no output)";
         return truncateReport(text, maxReportChars);
       }
@@ -117,9 +118,9 @@ export function createDelegateTool({ config, depth, runSubagent, runSubagents })
       // `parallel: false` runs them strictly one after another.
       let settled;
       if (parallel && runSubagents) {
-        settled = await runSubagents(tasks, depth + 1);
+        settled = await runSubagents(tasks, depth + 1, { signal });
       } else if (parallel) {
-        const outcomes = await Promise.allSettled(tasks.map((task) => runSubagent(task, depth + 1)));
+        const outcomes = await Promise.allSettled(tasks.map((task) => runSubagent(task, depth + 1, { signal })));
         settled = outcomes.map((outcome, i) => ({
           task: tasks[i],
           ok: outcome.status === "fulfilled",
@@ -130,7 +131,7 @@ export function createDelegateTool({ config, depth, runSubagent, runSubagents })
         settled = [];
         for (const task of tasks) {
           try {
-            settled.push({ task, ok: true, output: await runSubagent(task, depth + 1) });
+            settled.push({ task, ok: true, output: await runSubagent(task, depth + 1, { signal }) });
           } catch (error) {
             settled.push({ task, ok: false, output: "", error: error?.message ?? String(error) });
           }

@@ -34,3 +34,11 @@ export class AgentError extends Error {
     this.code = options.code ?? "ERR_AGENT";
   }
 }
+
+/** Raised by an approval handler when its prompt was interrupted (abort/EOF). */
+export class ApprovalInterruptedError extends Error {
+  constructor(message = "Approval prompt was interrupted.") {
+    super(message);
+    this.name = "ApprovalInterruptedError";
+  }
+}

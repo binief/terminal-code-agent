@@ -11,7 +11,23 @@ function killTree(child) {
   if (!child || child.exitCode !== null || child.killed) return;
   try {
     if (process.platform === "win32") {
-      child.kill("SIGKILL");
+      // `shell: true` runs the command through cmd.exe, which does not pass
+      // termination on to its children. Kill the whole tree explicitly.
+      try {
+        const killer = spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        killer.on("error", () => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Process may already have exited.
+          }
+        });
+      } catch {
+        child.kill("SIGKILL");
+      }
     } else {
       // Negative PID targets the process group created via `detached: true`.
       try {
