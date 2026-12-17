@@ -6,3 +6,4 @@ npm-debug.log*
 coverage/
 *.local.json
 *.local.json.bak
+*.bat
