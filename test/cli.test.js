@@ -872,7 +872,8 @@ test("CLI copilot login/status/models/logout and llm.provider copilot runs, neve
   const login = await runCli(["copilot", "login"], { cwd: dir, env });
   assert.equal(login.code, 0, login.stderr);
   assert.match(login.stdout, new RegExp(`To sign in, open ${gh.url}/login/device in a browser and enter the code:\\n\\n    ABCD-1234\\n`));
-  assert.match(login.stderr, /Waiting for you to authorize GitHub Copilot… \(code valid for 15 min, Ctrl-C to cancel\)\n✓ Signed in as octocat\. Copilot access confirmed \(plan: copilot_for_individual\)\.\n  Credentials stored in ~\/user-config\/copilot\.json \(readable only by you\)\. Nothing was added to config\.json\./);
+  assert.match(login.stderr, /Waiting for you to authorize GitHub Copilot… \(code valid for 15 min, Ctrl-C to cancel\)\n✓ Signed in as octocat\. Copilot access confirmed \(plan: copilot_for_individual\)\.\n  Credentials stored in ~\/user-config\/copilot\.json \(readable only by you\); they are never written to a config file\.\n  Created config\.local\.json: "llm": \{ "provider": "copilot", "model": "gpt-4\.1" \} \(other settings copied from config\.json\)\.\n  config\.local\.json takes precedence over config\.json from now on; delete it to go back\./);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(dir, "config.local.json"), "utf8")), { llm: { provider: "copilot", stream: false, model: "gpt-4.1" } });
   assert.ok(!secrets.test(login.stdout + login.stderr), "login output must not contain tokens");
   const credFile = path.join(credDir, "copilot.json");
   if (process.platform !== "win32") assert.equal((await fs.stat(credFile)).mode & 0o777, 0o600);
@@ -881,7 +882,7 @@ test("CLI copilot login/status/models/logout and llm.provider copilot runs, neve
   // Status: account, Copilot access, configured model; no tokens.
   const status = await runCli(["copilot", "status"], { cwd: dir, env });
   assert.equal(status.code, 0, status.stderr);
-  assert.match(status.stdout, /^GitHub Copilot\n  Signed in:  yes, as octocat, since \d{4}-\d{2}-\d{2} — credentials in ~\/user-config\/copilot\.json\n  Copilot:    access OK — API http:\/\/127\.0\.0\.1:\d+, plan copilot_for_individual, session token valid for \d+ more min \(renewed automatically\)\n  Config:     llm\.provider "copilot", model gpt-4\.1 \(config\.json\)\n$/);
+  assert.match(status.stdout, /^GitHub Copilot\n  Signed in:  yes, as octocat, since \d{4}-\d{2}-\d{2} — credentials in ~\/user-config\/copilot\.json\n  Copilot:    access OK — API http:\/\/127\.0\.0\.1:\d+, plan copilot_for_individual, session token valid for \d+ more min \(renewed automatically\)\n  Config:     llm\.provider "copilot", model gpt-4\.1 \(config\.local\.json\)\n$/);
   assert.ok(!secrets.test(status.stdout + status.stderr));
 
   // Models: chat models only, current one flagged, tool-call capability noted.
@@ -917,14 +918,19 @@ test("CLI copilot login/status/models/logout and llm.provider copilot runs, neve
   const bad = await runCli(["copilot", "frobnicate"], { cwd: dir, env });
   assert.equal(bad.code, 2);
   assert.match(bad.stderr, /Usage: terminal-code-agent copilot <login\|status\|logout\|models> \(unknown subcommand "frobnicate"\)/);
+  await fs.rm(path.join(dir, "config.local.json")); // written by login above; it would take precedence
   await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { provider: "copilot", apiKey: "sk-no" } }), "utf8");
   const conflict = await runCli(["--once", "go"], { cwd: dir, env });
   assert.equal(conflict.code, 2);
   assert.match(conflict.stderr, /llm\.apiKey\/llm\.apiKeyEnv cannot be used with llm\.provider "copilot"/);
-  // Login still works without a usable config and tells the user what to set.
+  // Login still works without a usable config; with -c the named file is created.
   const loginNoConfig = await runCli(["copilot", "login", "-c", "missing.json"], { cwd: dir, env });
   assert.equal(loginNoConfig.code, 0, loginNoConfig.stderr);
-  assert.match(loginNoConfig.stderr, /Set "llm": \{ "provider": "copilot" \} in missing\.json to use it/);
+  assert.match(loginNoConfig.stderr, /Created missing\.json: "llm": \{ "provider": "copilot", "model": "gpt-4\.1" \} \(other settings copied from config\.json\)\.\n  Removed from llm: apiKey \(not used with Copilot\)\./);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(dir, "missing.json"), "utf8")), { llm: { provider: "copilot", model: "gpt-4.1" } });
+  const loginSkip = await runCli(["copilot", "login", "-c", "other.json", "--no-config"], { cwd: dir, env });
+  assert.match(loginSkip.stderr, /Set "llm": \{ "provider": "copilot" \} in other\.json to use it/);
+  await assert.rejects(() => fs.access(path.join(dir, "other.json")));
 });
 
 test("CLI copilot: accounts without Copilot access and revoked tokens get actionable errors", async (t) => {
@@ -1478,4 +1484,88 @@ test("CLI permissions: /permissions lists the rules, denied calls show the rule,
   const bad = await runCli(["--once", "x"], { cwd: dir });
   assert.equal(bad.code, 2);
   assert.match(bad.stderr, /Configuration error: Invalid configuration: permissions\.deny\[0\]: "Write\(x\)" is not of the form Action\(pattern\)/);
+});
+
+test("CLI copilot login writes the personal config: updates config.local.json (keeping other settings, backing up), seeds from config.json, keeps a Copilot model, honours --no-config and -c, leaves invalid files alone", async (t) => {
+  const dir = await makeTempDir(t);
+  const credDir = path.join(dir, "user-config");
+  const gh = await startMockGithub({ pendingPolls: 0 });
+  t.after(() => gh.close());
+  const env = { ...gh.env(), TERMINAL_CODE_AGENT_CONFIG_DIR: credDir, COPILOT_GITHUB_TOKEN: undefined, HOME: dir };
+  const readJson = async (name) => JSON.parse(await fs.readFile(path.join(dir, name), "utf8"));
+  const loginLines = (result) => result.stderr.split("\n").filter((line) => line.startsWith("  ")).map((line) => line.trim());
+
+  // Existing personal config pointing at an OpenAI-compatible server with a key: llm is rewritten, the rest kept, previous version backed up.
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: "http://localhost:11434/v1/chat/completions", model: "qwen2.5-coder:7b" }, maxSteps: 50 }), "utf8");
+  await fs.writeFile(
+    path.join(dir, "config.local.json"),
+    JSON.stringify({ llm: { url: "http://10.0.0.5:3000/v1/chat/completions", model: "qwen2.5-coder:7b", apiKey: "sk-secret", temperature: 0.2, extraBody: { options: { num_ctx: 50000 } } }, maxSteps: 2400, contextLimit: 50000 }),
+    "utf8",
+  );
+  const first = await runCli(["copilot", "login"], { cwd: dir, env });
+  assert.equal(first.code, 0, first.stderr);
+  assert.deepEqual(loginLines(first).slice(1), [
+    'Updated config.local.json: "llm": { "provider": "copilot", "model": "gpt-4.1" } (other settings kept).',
+    'Removed from llm: url "http://10.0.0.5:3000/v1/chat/completions", apiKey (not used with Copilot).',
+    'Model "qwen2.5-coder:7b" is not offered by your Copilot plan; using gpt-4.1 (`terminal-code-agent copilot models` lists the options).',
+    "llm.extraBody was kept; remove server-specific fields from it if Copilot rejects requests.",
+    "Previous version saved as config.local.json.bak.",
+  ]);
+  assert.deepEqual(await readJson("config.local.json"), {
+    llm: { provider: "copilot", temperature: 0.2, extraBody: { options: { num_ctx: 50000 } }, model: "gpt-4.1" },
+    maxSteps: 2400,
+    contextLimit: 50000,
+  });
+  assert.equal((await readJson("config.local.json.bak")).llm.apiKey, "sk-secret", "the backup is the untouched previous file");
+  assert.equal((await readJson("config.json")).llm.url, "http://localhost:11434/v1/chat/completions", "the tracked example config is never modified");
+  assert.ok(!first.stderr.includes("sk-secret") && !first.stdout.includes("sk-secret"));
+
+  // Already Copilot: nothing changes, no new backup.
+  await fs.rm(path.join(dir, "config.local.json.bak"));
+  const again = await runCli(["copilot", "login"], { cwd: dir, env });
+  assert.equal(again.code, 0, again.stderr);
+  assert.deepEqual(loginLines(again).slice(1), ['config.local.json already uses llm.provider "copilot" (model gpt-4.1); nothing to change.']);
+  await assert.rejects(() => fs.access(path.join(dir, "config.local.json.bak")));
+
+  // --no-config: only the credentials, plus the manual hint.
+  await fs.rm(path.join(dir, "config.local.json"));
+  const skipped = await runCli(["copilot", "login", "--no-config"], { cwd: dir, env });
+  assert.equal(skipped.code, 0, skipped.stderr);
+  assert.match(skipped.stderr, /Set "llm": \{ "provider": "copilot" \} in config\.json to use it/);
+  await assert.rejects(() => fs.access(path.join(dir, "config.local.json")));
+
+  // -c <file>: that file is updated instead of config.local.json; a model Copilot offers is kept.
+  await fs.writeFile(path.join(dir, "mine.json"), JSON.stringify({ llm: { url: "http://x/v1", model: "gpt-4.1", apiKeyEnv: "KEY" }, color: "never" }), "utf8");
+  const explicit = await runCli(["copilot", "login", "-c", "mine.json"], { cwd: dir, env });
+  assert.equal(explicit.code, 0, explicit.stderr);
+  assert.deepEqual(loginLines(explicit).slice(1), [
+    'Updated mine.json: "llm": { "provider": "copilot", "model": "gpt-4.1" } (other settings kept).',
+    'Removed from llm: url "http://x/v1", apiKeyEnv (not used with Copilot).',
+    "Previous version saved as mine.json.bak.",
+  ]);
+  assert.deepEqual(await readJson("mine.json"), { llm: { provider: "copilot", model: "gpt-4.1" }, color: "never" });
+  await assert.rejects(() => fs.access(path.join(dir, "config.local.json")));
+
+  // Nothing to seed from: a minimal file is created.
+  await fs.rm(path.join(dir, "config.json"));
+  const bare = await runCli(["copilot", "login"], { cwd: dir, env });
+  assert.deepEqual(loginLines(bare).slice(1), [
+    'Created config.local.json: "llm": { "provider": "copilot", "model": "gpt-4.1" }.',
+    "config.local.json takes precedence over config.json from now on; delete it to go back.",
+  ]);
+  assert.deepEqual(await readJson("config.local.json"), { llm: { provider: "copilot", model: "gpt-4.1" } });
+
+  // An unparsable target is never overwritten.
+  await fs.writeFile(path.join(dir, "config.local.json"), "{ not json", "utf8");
+  const broken = await runCli(["copilot", "login"], { cwd: dir, env });
+  assert.equal(broken.code, 0, broken.stderr);
+  assert.match(broken.stderr, /config\.local\.json exists but is not a JSON object; left untouched\. Set "llm": \{ "provider": "copilot" \} there yourself/);
+  assert.equal(await fs.readFile(path.join(dir, "config.local.json"), "utf8"), "{ not json");
+
+  // The written config is valid and a run goes through Copilot with it.
+  await fs.writeFile(path.join(dir, "config.local.json"), JSON.stringify({ llm: { url: "http://localhost:11434/v1", stream: false } }), "utf8");
+  await runCli(["copilot", "login"], { cwd: dir, env });
+  const run = await runCli(["--once", "go"], { cwd: dir, env });
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(run.stdout, "ok\n");
 });

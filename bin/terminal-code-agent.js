@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import process from "node:process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, promises as fsp } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 
@@ -17,6 +17,7 @@ import {
   logout as copilotLogout,
   redactSecrets,
   COPILOT_GITHUB_TOKEN_ENV,
+  DEFAULT_COPILOT_MODEL,
 } from "../src/copilot.js";
 
 const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
@@ -82,11 +83,12 @@ function printUsage(stream) {
       "",
       "GitHub Copilot:",
       "  copilot login      Sign in to GitHub (device flow) and authorize Copilot; stores the token",
-      "                     in your user config directory, readable only by you",
+      "                     in your user config directory, readable only by you, then writes",
+      "                     \"llm\": { \"provider\": \"copilot\" } to config.local.json (git-ignored) so the",
+      "                     next run uses Copilot. --no-config skips that step; -c <file> updates that file instead.",
       "  copilot status     Show the signed-in account and whether Copilot access works",
       "  copilot logout     Remove the stored credentials",
       "  copilot models     List the chat models available to your Copilot account",
-      "  Then set \"llm\": { \"provider\": \"copilot\" } in config.json (model defaults to gpt-4.1).",
       "",
       "Report cache:",
       "  cache status       Show where reader reports are cached (\"cache.dir\" in config) and how much is stored",
@@ -146,6 +148,7 @@ function parseArgv(argv) {
     else if (arg === "--delegate") options.delegate = true;
     else if (arg === "--yes" || arg === "-y") options.yes = true;
     else if (arg === "--no-cache") options.noCache = true;
+    else if (arg === "--no-config") options.noConfig = true;
     else if (arg === "--no-map") options.noMap = true;
     else if (arg === "--timeout") options.timeoutMs = Math.max(1, parseMs(arg, argv[++i]));
     else if (arg.startsWith("--timeout=")) options.timeoutMs = Math.max(1, parseMs("--timeout", arg.slice("--timeout=".length)));
@@ -168,7 +171,11 @@ function parseArgv(argv) {
       const value = argv[++i];
       if (value === undefined) throw new ConfigError(`Option ${arg} requires a file path.`);
       options.configFile = value;
-    } else if (arg.startsWith("--config=")) options.configFile = arg.slice("--config=".length);
+      options.configFileExplicit = true;
+    } else if (arg.startsWith("--config=")) {
+      options.configFile = arg.slice("--config=".length);
+      options.configFileExplicit = true;
+    }
     else if (arg === "--workspace" || arg === "-w") {
       const value = argv[++i];
       if (value === undefined) throw new ConfigError(`Option ${arg} requires a directory path.`);
@@ -184,7 +191,10 @@ function parseArgv(argv) {
   if (options.once && options.chat) {
     throw new ConfigError("Options --once and --chat cannot be combined.");
   }
-  if (options.configFile === null) options.configFile = defaultConfigFile();
+  if (options.configFile === null) {
+    options.configFile = defaultConfigFile();
+    options.configFileExplicit = Boolean(process.env.TERMINAL_CODE_AGENT_CONFIG);
+  }
   if (positionals[0] === "copilot") {
     const sub = positionals[1];
     if (!COPILOT_SUBCOMMANDS.includes(sub)) {
@@ -1039,6 +1049,94 @@ async function runCacheCommand(action, options, output) {
 }
 
 /**
+ * After `copilot login`: make the personal config use Copilot.
+ *
+ * Target file: the `-c` file (or `TERMINAL_CODE_AGENT_CONFIG`) when one was
+ * given explicitly, otherwise `config.local.json` next to `config.json` —
+ * git-ignored, so the tracked example config is never modified. An existing
+ * target is updated in place (everything but `llm` is kept; the previous
+ * version is saved as `<file>.bak`); a missing one is seeded from
+ * `config.json` when present (instructions, subagent settings, …) so only
+ * the `llm` block changes. In `llm`, `url`/`apiKey`/`apiKeyEnv` are dropped
+ * and `provider: "copilot"` set; the model is kept when Copilot offers it,
+ * otherwise it becomes the default.
+ *
+ * @returns {Promise<{ path: string, lines: string[] }>}
+ */
+async function writeCopilotConfig({ options, availableModels }) {
+  const explicit = options.configFileExplicit === true;
+  const target = explicit ? options.configFile : "config.local.json";
+  const targetPath = path.resolve(target);
+
+  const readJson = async (file) => {
+    try {
+      return JSON.parse(await fsp.readFile(file, "utf8"));
+    } catch (error) {
+      if (error?.code === "ENOENT") return undefined;
+      return null; // exists but unreadable/invalid
+    }
+  };
+  const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+  const lines = [];
+  let base = await readJson(targetPath);
+  const existed = base !== undefined;
+  if (base === null || (existed && !isObject(base))) {
+    return {
+      path: targetPath,
+      lines: [`${target} exists but is not a JSON object; left untouched. Set "llm": { "provider": "copilot" } there yourself (model defaults to ${DEFAULT_COPILOT_MODEL}).`],
+    };
+  }
+  if (existed && base.llm?.provider === "copilot") {
+    const model = typeof base.llm.model === "string" ? base.llm.model : DEFAULT_COPILOT_MODEL;
+    return { path: targetPath, lines: [`${target} already uses llm.provider "copilot" (model ${model}); nothing to change.`] };
+  }
+  let seededFrom = null;
+  if (!existed) {
+    const example = path.resolve("config.json");
+    const seed = example !== targetPath ? await readJson(example) : undefined;
+    if (isObject(seed)) {
+      base = seed;
+      seededFrom = "config.json";
+    } else {
+      base = {};
+    }
+  }
+
+  const previousLlm = isObject(base.llm) ? base.llm : {};
+  const { url, apiKey, apiKeyEnv, provider, ...kept } = previousLlm;
+  const previousModel = typeof previousLlm.model === "string" ? previousLlm.model : null;
+  const keepModel = previousModel && (availableModels ? availableModels.includes(previousModel) : previousLlm.provider === "copilot");
+  const model = keepModel ? previousModel : DEFAULT_COPILOT_MODEL;
+  const llm = { provider: "copilot", ...kept, model };
+  const next = { ...base, llm };
+
+  if (existed) {
+    await fsp.copyFile(targetPath, `${targetPath}.bak`);
+  }
+  await fsp.writeFile(targetPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+
+  const dropped = [url !== undefined ? `url ${JSON.stringify(url)}` : null, apiKey !== undefined ? "apiKey" : null, apiKeyEnv !== undefined ? "apiKeyEnv" : null].filter(Boolean);
+  const verb = existed ? "Updated" : "Created";
+  lines.push(
+    `${verb} ${target}: "llm": { "provider": "copilot", "model": "${model}" }${seededFrom ? ` (other settings copied from ${seededFrom})` : existed ? " (other settings kept)" : ""}.`,
+  );
+  if (dropped.length > 0) lines.push(`Removed from llm: ${dropped.join(", ")} (not used with Copilot).`);
+  if (previousModel && !keepModel) {
+    lines.push(
+      availableModels
+        ? `Model ${JSON.stringify(previousModel)} is not offered by your Copilot plan; using ${model} (\`terminal-code-agent copilot models\` lists the options).`
+        : `Model ${JSON.stringify(previousModel)} replaced by ${model} (\`terminal-code-agent copilot models\` lists the options).`,
+    );
+  }
+  if (kept.extraBody !== undefined) lines.push(`llm.extraBody was kept; remove server-specific fields from it if Copilot rejects requests.`);
+  if (existed) lines.push(`Previous version saved as ${target}.bak.`);
+  if (!explicit && options.configFile !== "config.local.json") {
+    lines.push(`${target} takes precedence over ${options.configFile} from now on; delete it to go back.`);
+  }
+  return { path: targetPath, lines };
+}
+
+/**
  * `terminal-code-agent copilot <login|status|logout|models>`.
  *
  * Config is optional here: `status`/`models` use it only to show the model
@@ -1094,8 +1192,18 @@ async function runCopilotCommand(action, options, output) {
         output.statusLine(
           c.subagent(`✓ Signed in${result.user ? ` as ${result.user}` : ""}. Copilot access confirmed${result.copilot.plan ? ` (plan: ${result.copilot.plan})` : ""}.`),
         );
-        output.infoLine(`  Credentials stored in ${tildify(result.credentialsPath)} (readable only by you). Nothing was added to ${options.configFile}.`);
-        if (providerHint) output.infoLine(`  ${providerHint}`);
+        output.infoLine(`  Credentials stored in ${tildify(result.credentialsPath)} (readable only by you); they are never written to a config file.`);
+        if (options.noConfig) {
+          if (providerHint) output.infoLine(`  ${providerHint}`);
+          return 0;
+        }
+        // Point the personal config at Copilot so the next run uses it.
+        const availableModels = await createCopilotAuth({ env, store })
+          .listModels()
+          .then((models) => models.filter((m) => m.enabled !== false && m.toolCalls !== false).map((m) => m.id))
+          .catch(() => null);
+        const written = await writeCopilotConfig({ options, availableModels });
+        for (const line of written.lines) output.infoLine(`  ${line}`);
         return 0;
       } catch (error) {
         if (controller.signal.aborted) {
