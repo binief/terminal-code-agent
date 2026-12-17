@@ -57,11 +57,10 @@ Try it against a local Ollama server with an OpenAI-compatible endpoint:
 node bin/terminal-code-agent.js "Summarize README.md"
 ```
 
-Or use your GitHub Copilot subscription — sign in once, then point the config at the provider (no URL or API key needed; see [GitHub Copilot](#github-copilot)):
+Or use your GitHub Copilot subscription — sign in once and the login writes a `config.local.json` with `"llm": { "provider": "copilot" }` for you (no URL or API key needed; see [GitHub Copilot](#github-copilot)):
 
 ```sh
 node bin/terminal-code-agent.js copilot login
-echo '{ "llm": { "provider": "copilot" } }' > config.json
 node bin/terminal-code-agent.js "Summarize README.md"
 ```
 
@@ -83,6 +82,7 @@ node bin/terminal-code-agent.js "Summarize README.md"
 | `--chat` | Stay in chat mode after the task even when stdin is not a terminal (useful for scripted multi-turn tests). |
 | `-y, --yes` | Approve every tool call that would otherwise wait for your confirmation (`approval` in config; by default `delete_path`). For scripts and CI — see [Approval](#approval). |
 | `--no-cache` | Do not read or write the persistent reader-report cache for this run (`cache.enabled` in config). See [Report cache](#report-cache). |
+| `--no-config` | With `copilot login` only: sign in without creating or updating `config.local.json`. See [GitHub Copilot](#github-copilot). |
 | `--no-map` | Do not pin the project map for this run (`projectMap.enabled` in config). See [Project map](#project-map). |
 | `cache <status\|clear>` | Show where reader reports are cached and how much is stored, or delete them all; see [Report cache](#report-cache). |
 | `--delegate` | Run the task through subagents explicitly instead of letting the model decide: `terminal-code-agent --delegate "Summarize src/db/ | Run npm test and report failures"` fans out one subagent per ` \| `-separated part, then the model integrates the reports. See [Making the model delegate](#making-the-model-delegate). |
@@ -283,23 +283,27 @@ and expects a standard chat-completions response: `{"choices":[{"message":{"role
 
 ## GitHub Copilot
 
-The agent can use a GitHub Copilot subscription instead of a self-hosted or API-key endpoint. Setup is two steps and no secret ever goes into `config.json`:
+The agent can use a GitHub Copilot subscription instead of a self-hosted or API-key endpoint. Setup is one step and no secret ever goes into a config file:
 
 ```bash
 terminal-code-agent copilot login     # sign in to GitHub and authorize Copilot (one time)
 ```
 
+A successful login also switches your personal configuration to Copilot: it creates `config.local.json` (git-ignored, seeded from `config.json` when that exists) or updates the one you already have — or the file named with `-c`/`TERMINAL_CODE_AGENT_CONFIG` — so that it contains
+
 ```json
-{ "llm": { "provider": "copilot" } }
+{ "llm": { "provider": "copilot", "model": "gpt-4.1" } }
 ```
 
-That is enough — `llm.url` and `llm.apiKey` are not needed (and `apiKey`/`apiKeyEnv` are rejected). `llm.model` defaults to `gpt-4.1`; everything else (`stream`, `timeoutMs`, `maxRetries`, `headers`, `extraBody`, subagents, …) works as with any other endpoint. See `examples/config.copilot.json`.
+Everything else in the file (`workspace`, `maxSteps`, `permissions`, `llm.temperature`, …) is kept; `llm.url`, `llm.apiKey` and `llm.apiKeyEnv` are removed because Copilot does not use them, and the previous version is saved as `config.local.json.bak` (also git-ignored). Your `llm.model` is kept when your Copilot plan offers it, otherwise `gpt-4.1` is used (`copilot models` lists the options). Nothing is written when the file already uses `provider: "copilot"`, when it is not valid JSON (a hint tells you what to set), or when you pass `--no-config` — then set `"llm": { "provider": "copilot" }` yourself.
+
+With that, `llm.url` and `llm.apiKey` are not needed (and `apiKey`/`apiKeyEnv` are rejected). `llm.model` defaults to `gpt-4.1`; everything else (`stream`, `timeoutMs`, `maxRetries`, `headers`, `extraBody`, subagents, …) works as with any other endpoint. See `examples/config.copilot.json`.
 
 ### Subcommands
 
 | Command | What it does | Exit code |
 | --- | --- | --- |
-| `copilot login` | Runs GitHub's **device flow**: prints a URL (`https://github.com/login/device`) and a short code, waits while you approve the *GitHub Copilot* app in a browser (Ctrl-C cancels), stores the resulting GitHub token, then verifies Copilot access. Works without a `config.json`. | `0` signed in with Copilot access; `3` sign-in failed / no Copilot access (the GitHub sign-in is kept so `status` can explain); `130` cancelled |
+| `copilot login [--no-config]` | Runs GitHub's **device flow**: prints a URL (`https://github.com/login/device`) and a short code, waits while you approve the *GitHub Copilot* app in a browser (Ctrl-C cancels), stores the resulting GitHub token, verifies Copilot access, then writes `llm.provider "copilot"` into `config.local.json` (or the `-c` file) as described above — `--no-config` skips that last step. Works without a `config.json`. | `0` signed in with Copilot access; `3` sign-in failed / no Copilot access (the GitHub sign-in is kept so `status` can explain); `130` cancelled |
 | `copilot status` | Shows the signed-in account, where the credentials come from, whether Copilot access works (API endpoint, plan, remaining session-token lifetime), and the configured model. Never prints tokens. | `0` access OK; `3` not signed in or Copilot unavailable |
 | `copilot logout` | Deletes the stored credentials file. The authorization on GitHub's side stays until you revoke it under [Settings → Applications](https://github.com/settings/applications). | `0` |
 | `copilot models` | Lists the chat models available to your account (`id`, name, vendor, and flags such as `[current]`, `[no tool calls]`, `[disabled by policy]`). Use an `id` as `llm.model`. | `0` |
@@ -313,19 +317,23 @@ To sign in, open https://github.com/login/device in a browser and enter the code
 
 Waiting for you to authorize GitHub Copilot… (code valid for 15 min, Ctrl-C to cancel)
 ✓ Signed in as octocat. Copilot access confirmed (plan: copilot_for_individual).
-  Credentials stored in ~/.config/terminal-code-agent/copilot.json (readable only by you). Nothing was added to config.json.
+  Credentials stored in ~/.config/terminal-code-agent/copilot.json (readable only by you); they are never written to a config file.
+  Updated config.local.json: "llm": { "provider": "copilot", "model": "gpt-4.1" } (other settings kept).
+  Removed from llm: url "http://localhost:11434/v1/chat/completions" (not used with Copilot).
+  Model "qwen2.5-coder:7b" is not offered by your Copilot plan; using gpt-4.1 (`terminal-code-agent copilot models` lists the options).
+  Previous version saved as config.local.json.bak.
 
 $ terminal-code-agent copilot status
 GitHub Copilot
   Signed in:  yes, as octocat, since 2026-12-15 — credentials in ~/.config/terminal-code-agent/copilot.json
   Copilot:    access OK — API https://api.individual.githubcopilot.com, plan copilot_for_individual, session token valid for 28 more min (renewed automatically)
-  Config:     llm.provider "copilot", model gpt-4.1 (config.json)
+  Config:     llm.provider "copilot", model gpt-4.1 (config.local.json)
 ```
 
 ### How authentication works
 
 1. **Sign-in (once).** `copilot login` asks GitHub for a device code using the public client id of GitHub Copilot's editor integration and the minimal `read:user` scope, polls `https://github.com/login/oauth/access_token` at the interval GitHub requests (honoring `slow_down`), and receives a long-lived GitHub OAuth token. Expired codes, denied requests, and cancellation each produce a specific message and store nothing.
-2. **Storage.** Only that GitHub token is persisted, as JSON in `copilot.json` under the user config directory — `$TERMINAL_CODE_AGENT_CONFIG_DIR`, else `$XDG_CONFIG_HOME/terminal-code-agent`, else `%APPDATA%\terminal-code-agent` (Windows), else `~/.config/terminal-code-agent`. The file is created with mode `0600` inside a `0700` directory, written atomically (temp file + rename), and lives outside any repository, so it cannot be committed by accident. It is never copied into `config.json`.
+2. **Storage.** Only that GitHub token is persisted, as JSON in `copilot.json` under the user config directory — `$TERMINAL_CODE_AGENT_CONFIG_DIR`, else `$XDG_CONFIG_HOME/terminal-code-agent`, else `%APPDATA%\terminal-code-agent` (Windows), else `~/.config/terminal-code-agent`. The file is created with mode `0600` inside a `0700` directory, written atomically (temp file + rename), and lives outside any repository, so it cannot be committed by accident. It is never copied into `config.json` or `config.local.json` — the config file only gets `"provider": "copilot"`.
 3. **Per request.** Before each LLM call the agent exchanges the GitHub token for a short-lived **Copilot session token** (`GET https://api.github.com/copilot_internal/v2/token`, ~30 minutes), caches it in memory, renews it two minutes before expiry, and sends it as `Authorization: Bearer …` to the Copilot API endpoint GitHub returns (`https://api.githubcopilot.com` or your plan's regional/business endpoint) together with the client headers Copilot expects (`Editor-Version`, `Copilot-Integration-Id: vscode-chat`, `X-Initiator: user|agent`). If the API answers `401` the cached token is dropped and the request repeated once with a fresh one. The root agent and all subagents share one session cache.
 4. **Headless machines / CI.** Set `COPILOT_GITHUB_TOKEN` to a GitHub OAuth token obtained with `copilot login` elsewhere; it takes precedence over the file and is never written to disk. `copilot status` shows which source is in use and `copilot logout` reminds you if the variable is still set.
 
