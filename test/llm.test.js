@@ -549,3 +549,79 @@ test("a server that accepts the connection but never answers is reported after l
     assert.ok(Date.now() - started < 3000);
   }
 });
+
+test("llm.timeoutMs is not capped by Node's built-in 300 s headers/body timeout (slow first byte, long silence while streaming)", async (t) => {
+  const { getLongRequestDispatcher, resetLongRequestDispatcher, describeFetchFailure } = await import("../src/llm.js");
+  const http = await import("node:http");
+  // Headers arrive late, then (for streaming) a long pause before the next chunk.
+  const server = http.createServer((req, res) => {
+    const stream = req.url.includes("stream");
+    setTimeout(() => {
+      if (!stream) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "late but fine" } }] }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "slow " } }] })}\n\n`);
+      setTimeout(() => {
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "stream" } }] })}\n\n`);
+        res.end("data: [DONE]\n\n");
+      }, 2_500);
+    }, 2_500);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  // Stand in for Node's defaults (300 s) with a 500 ms limit on the global
+  // dispatcher (undici's timers have ~1 s granularity, hence the 2.5 s delays).
+  const dispatcher = await getLongRequestDispatcher();
+  assert.ok(dispatcher, "the long-request dispatcher is available on this Node.js");
+  const key = Symbol.for("undici.globalDispatcher.1");
+  const original = globalThis[key];
+  const Agent = original.constructor;
+  globalThis[key] = new Agent({ headersTimeout: 500, bodyTimeout: 500 });
+  t.after(() => {
+    globalThis[key] = original;
+    resetLongRequestDispatcher();
+  });
+  resetLongRequestDispatcher();
+
+  // Plain fetch hits the limit (this is what the agent used to do)...
+  await assert.rejects(
+    () => fetch(`${base}/plain`),
+    (error) => error.cause?.code === "UND_ERR_HEADERS_TIMEOUT",
+  );
+  // ...and that failure is explained in the agent's words.
+  const headersError = await fetch(`${base}/plain`).catch((error) => error);
+  assert.match(
+    describeFetchFailure(headersError, { url: base, timeoutMs: 900_000 }),
+    /stopped waiting for the response headers \(Headers Timeout Error\) before llm\.timeoutMs \(900000ms\) expired\. Node's fetch waits at most 300 s/,
+  );
+  assert.match(
+    describeFetchFailure({ message: "fetch failed", cause: { code: "UND_ERR_BODY_TIMEOUT", message: "Body Timeout Error" } }, { url: base, timeoutMs: 1 }),
+    /stopped waiting for response data \(Body Timeout Error\)/,
+  );
+
+  // The agent's requests are governed by llm.timeoutMs only.
+  const result = await chatCompletion({ llm: llmFor(`${base}/v1/chat/completions`, { timeoutMs: 15_000 }), messages: [{ role: "user", content: "hi" }] });
+  assert.equal(result.content, "late but fine");
+  const deltas = [];
+  const streamed = await streamChatCompletion({
+    llm: llmFor(`${base}/stream`, { timeoutMs: 15_000 }),
+    messages: [{ role: "user", content: "hi" }],
+    onDelta: (delta) => deltas.push(delta),
+  });
+  assert.equal(streamed.content, "slow stream");
+  assert.deepEqual(deltas, ["slow ", "stream"]);
+
+  // llm.timeoutMs itself still applies to a slow first byte.
+  await assert.rejects(
+    () => chatCompletion({ llm: llmFor(`${base}/v1/chat/completions`, { timeoutMs: 200 }), messages: [] }),
+    (e) => e instanceof LlmError && /no response within 200ms \(llm\.timeoutMs\)/.test(e.message),
+  );
+
+  // A custom fetchImpl is left alone (no dispatcher injected).
+  assert.equal(await getLongRequestDispatcher(async () => new Response("{}")), undefined);
+});

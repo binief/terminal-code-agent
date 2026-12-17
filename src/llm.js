@@ -76,6 +76,42 @@ function retryDelayMs(attempt) {
 }
 
 /**
+ * Node's built-in fetch (undici) gives up waiting for the response headers
+ * after 300 s (`UND_ERR_HEADERS_TIMEOUT`) and for the next body chunk after
+ * 300 s (`UND_ERR_BODY_TIMEOUT`) — regardless of the AbortSignal — so a slow
+ * model that needs more than five minutes before its first byte failed even
+ * with a large `llm.timeoutMs`. The agent enforces its own limits
+ * (`llm.connectTimeoutMs`, `llm.timeoutMs`), so LLM requests go through a
+ * dispatcher with those built-in limits disabled. Node does not export
+ * undici's `Agent` class; it is reached through the global dispatcher that
+ * fetch installs. Where that is not available (other runtimes, a custom
+ * `fetchImpl`) fetch's defaults apply and the error message explains them.
+ */
+const UNDICI_GLOBAL_DISPATCHER = Symbol.for("undici.globalDispatcher.1");
+let longRequestDispatcher;
+
+export async function getLongRequestDispatcher(fetchImpl = globalThis.fetch) {
+  if (fetchImpl !== globalThis.fetch || typeof fetchImpl !== "function") return undefined;
+  if (longRequestDispatcher !== undefined) return longRequestDispatcher ?? undefined;
+  try {
+    if (!globalThis[UNDICI_GLOBAL_DISPATCHER]) {
+      // fetch installs its global dispatcher on first use; a data: URL does not touch the network.
+      await fetchImpl("data:,").then((response) => response.body?.cancel()).catch(() => {});
+    }
+    const Agent = globalThis[UNDICI_GLOBAL_DISPATCHER]?.constructor;
+    longRequestDispatcher = typeof Agent === "function" ? new Agent({ headersTimeout: 0, bodyTimeout: 0 }) : null;
+  } catch {
+    longRequestDispatcher = null;
+  }
+  return longRequestDispatcher ?? undefined;
+}
+
+/** Test hook: forget the cached dispatcher so the next request builds a new one. */
+export function resetLongRequestDispatcher() {
+  longRequestDispatcher = undefined;
+}
+
+/**
  * Forward an external AbortSignal to an internal controller.
  * Returns a cleanup function that removes the listener.
  */
@@ -179,6 +215,17 @@ export function describeFetchFailure(error, { url, timeoutMs, connectTimeoutMs, 
       const extra = detail && !/^Connect timeout/i.test(detail) ? ` (${detail})` : "";
       return `connection timed out${connectTimeoutMs ? ` after ${connectTimeoutMs}ms (llm.connectTimeoutMs)` : ""}${extra}. ${hint}`;
     }
+    case "UND_ERR_HEADERS_TIMEOUT":
+      return (
+        `the HTTP client stopped waiting for the response headers (${detail ?? code}) before llm.timeoutMs (${timeoutMs}ms) expired. ` +
+        "Node's fetch waits at most 300 s for the first byte unless the agent's long-request dispatcher is available (Node.js 18+). " +
+        "Update Node.js, or make the server answer sooner (llm.stream: true, a smaller prompt or a faster model)."
+      );
+    case "UND_ERR_BODY_TIMEOUT":
+      return (
+        `the HTTP client stopped waiting for response data (${detail ?? code}) before llm.timeoutMs (${timeoutMs}ms) expired. ` +
+        "Node's fetch waits at most 300 s between chunks unless the agent's long-request dispatcher is available (Node.js 18+)."
+      );
     case "ECONNRESET":
     case "EPIPE":
     case "UND_ERR_SOCKET":
@@ -582,6 +629,7 @@ export async function chatCompletion(options) {
           headers: target.headers,
           body,
           signal: controller.signal,
+          dispatcher: await getLongRequestDispatcher(fetchImpl),
         });
       } catch (error) {
         if (signal?.aborted) {
@@ -765,6 +813,7 @@ export async function streamChatCompletion(options) {
           headers: target.headers,
           body,
           signal: controller.signal,
+          dispatcher: await getLongRequestDispatcher(fetchImpl),
         });
       } catch (error) {
         if (signal?.aborted) {
