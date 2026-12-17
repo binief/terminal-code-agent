@@ -1,0 +1,28 @@
+{
+  "instructions": ["instructions_examples/small-model.md", "instructions_examples/project.md"],
+  "llm": {
+    "url": "http://localhost:11434/v1/chat/completions",
+    "model": "qwen2.5-coder:7b",
+    "stream": true,
+    "timeoutMs": 180000,
+    "maxRetries": 2,
+    "temperature": 0,
+    "extraBody": { "options": { "num_ctx": 32768 } }
+  },
+  "contextLimit": 32768,
+  "maxSteps": 40,
+  "maxToolOutputChars": 10000,
+  "parallelToolCalls": false,
+  "toolDescriptions": "compact",
+  "toolCallReminder": true,
+  "commandPolicy": {
+    "fileReads": "block",
+    "fileWrites": "block",
+    "deletes": "block",
+    "search": "block",
+    "listing": "block"
+  },
+  "loopGuard": { "maxUnproductiveCalls": 5 },
+  "projectMap": { "enabled": true, "maxTokens": 1000, "depth": 2 },
+  "subagent": { "enabled": false }
+}

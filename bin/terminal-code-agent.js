@@ -678,6 +678,10 @@ function formatEvent(event) {
       return `[approval]${tag} ${event.name} ${event.approved ? "approved" : `declined${event.reason ? ` (${event.reason})` : ""}`}`;
     case "loop_guard":
       return `[tool]${tag} ${event.name} loop guard: ${event.notes.map((note) => clip(note.replace(/^\[|\]$/g, ""), 200)).join(" | ")}`;
+    case "tool_call_repaired":
+      return `[tool]${tag} ${event.name} call repaired: ${event.repairs.join(", ")}`;
+    case "tool_call_reminder":
+      return `[llm]${tag} reply described a tool action without calling a tool; reminded once (${event.content.length} chars): ${clip(event.content, 160)}`;
     case "subagent_queued":
       return `[subagent] ${event.subagentId}${subagentProgress(event)} queued (depth ${event.depth}, max concurrency ${event.maxConcurrency}): ${event.task}`;
     case "subagent_start":
@@ -833,6 +837,14 @@ function handleEvent(event, { verbose, output, session }) {
       if (!event.ok) {
         output.statusLine(`${c.rail(`${subIndent}${rail}`)}${c.error(`  ✗ ${summarizeToolError(event.output)}`)}`);
       }
+      break;
+    case "tool_call_repaired":
+      // The model's tool call needed fixing (name alias, malformed JSON):
+      // one gray line so the user knows the call did not come out clean.
+      output.statusLine(`${c.rail(`${subIndent}${rail}`)}${c.rail(`  · repaired tool call: ${clip(event.repairs.join(", "), 90)}`)}`);
+      break;
+    case "tool_call_reminder":
+      output.statusLine(`${c.rail(`${subIndent}${rail}`)}${c.rail("  · no tool was called; reminded the model to call tools instead of describing them")}`);
       break;
     case "loop_guard":
       // Wasted work spotted (repeated identical call, file read via the

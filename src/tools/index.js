@@ -6,6 +6,7 @@ import { createDeletePathTool } from "./delete.js";
 import { createExecuteCommandTool } from "./shell.js";
 import { createDelegateTool } from "./subagent.js";
 import { createDelegatedReadFileTool } from "./read-delegated.js";
+import { compactTool } from "./compact.js";
 
 export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./paths.js";
 
@@ -37,6 +38,10 @@ export const TOOL_NAMES = Object.freeze([
  * Subagents themselves (depth >= 1) always read directly — they are the
  * readers, and their context is discarded when they finish — as does the
  * top-level agent when delegated reads are switched off.
+ *
+ * With `config.toolDescriptions: "compact"` every tool gets the terse
+ * descriptions of ./compact.js (same schema and behaviour, roughly half
+ * the tokens) — meant for small models.
  *
  * Each tool carries a `parallelSafe` flag used by the agent to schedule
  * independent calls from the same assistant turn concurrently:
@@ -74,7 +79,7 @@ export function createTools({ config, depth = 0, runSubagent, runSubagents, read
   if (subagentsEnabled) {
     tools.push(createDelegateTool({ config, depth, runSubagent, runSubagents }));
   }
-  return tools;
+  return config.toolDescriptions === "compact" ? tools.map((tool) => compactTool(tool, config)) : tools;
 }
 
 /**

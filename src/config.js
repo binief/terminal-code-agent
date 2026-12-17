@@ -28,6 +28,12 @@ export const DEFAULT_CONFIG = Object.freeze({
   lineEndings: "auto",
   color: "auto",
   markdown: true,
+  // "full": the detailed tool descriptions; "compact": terse descriptions
+  // (roughly half the tokens) for small models and short contexts.
+  toolDescriptions: "full",
+  // Re-prompt once per run when the model describes a tool action in prose
+  // (or writes a tool call as text) instead of calling a tool.
+  toolCallReminder: true,
   commandPolicy: DEFAULT_COMMAND_POLICY,
   approval: DEFAULT_APPROVAL,
   permissions: { allow: [], ask: [], deny: [] },
@@ -71,6 +77,8 @@ const TOP_LEVEL_KEYS = new Set([
   "lineEndings",
   "color",
   "markdown",
+  "toolDescriptions",
+  "toolCallReminder",
   "commandPolicy",
   "approval",
   "permissions",
@@ -90,6 +98,9 @@ const CACHE_KEYS = new Set(["enabled", "dir", "maxBytes", "maxAgeDays"]);
  * `plain` (an alias of `never`).
  */
 export const COLOR_MODES = Object.freeze(["auto", "always", "never", "plain"]);
+
+/** Supported `toolDescriptions` values. */
+export const TOOL_DESCRIPTION_MODES = Object.freeze(["full", "compact"]);
 
 /** Supported `llm.provider` values: plain OpenAI-compatible endpoint, or GitHub Copilot. */
 export const LLM_PROVIDERS = Object.freeze(["openai", "copilot"]);
@@ -651,6 +662,26 @@ export async function resolveConfig(raw, options = {}) {
     markdown = raw.markdown;
   }
 
+  let toolDescriptions = DEFAULT_CONFIG.toolDescriptions;
+  if (raw.toolDescriptions !== undefined) {
+    if (!TOOL_DESCRIPTION_MODES.includes(raw.toolDescriptions)) {
+      throw new ConfigError(
+        `Invalid configuration: toolDescriptions must be "full" or "compact". Received ${JSON.stringify(raw.toolDescriptions)}.`,
+      );
+    }
+    toolDescriptions = raw.toolDescriptions;
+  }
+
+  let toolCallReminder = DEFAULT_CONFIG.toolCallReminder;
+  if (raw.toolCallReminder !== undefined) {
+    if (typeof raw.toolCallReminder !== "boolean") {
+      throw new ConfigError(
+        `Invalid configuration: toolCallReminder must be a boolean. Received ${JSON.stringify(raw.toolCallReminder)}.`,
+      );
+    }
+    toolCallReminder = raw.toolCallReminder;
+  }
+
   let subagentRaw = raw.subagent ?? {};
   if (!isPlainObject(subagentRaw)) {
     throw new ConfigError("Invalid configuration: subagent must be an object.");
@@ -764,6 +795,8 @@ export async function resolveConfig(raw, options = {}) {
     lineEndings,
     color,
     markdown,
+    toolDescriptions,
+    toolCallReminder,
     commandPolicy,
     approval: Object.freeze(approval),
     permissions: Object.freeze({ allow: Object.freeze(permissions.allow), ask: Object.freeze(permissions.ask), deny: Object.freeze(permissions.deny) }),
