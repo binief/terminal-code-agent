@@ -18,7 +18,13 @@ Requires Node.js 20 or newer. There are no runtime dependencies; the LLM is call
 
 1. Copy the checked-in [`config.json`](./config.json) example to **`config.local.json`** and edit that (see [Configuration](#configuration)). `*.local.json` is git-ignored and is picked up automatically when present, so your server URL, API key and workspace path survive `git pull` and never land in a commit. Editing `config.json` itself works too, but it is a tracked file: a pull that touches it will conflict with (or ask you to discard) your local changes.
 2. Point `llm.url` at any OpenAI-compatible `/chat/completions` endpoint and set `llm.model`.
-3. Put your agent instructions in files and list their paths in `instructions` (see [`instructions/base.md`](./instructions/base.md)).
+3. Put your agent instructions in files and list their paths in `instructions`. The shipped examples live in [`instructions_examples/`](./instructions_examples/); copy that folder to **`instructions/`** (git-ignored, like `config.local.json`) and edit the copies, so your own rules survive `git pull` too:
+
+   ```sh
+   cp -r instructions_examples instructions      # Windows: xcopy /E /I instructions_examples instructions
+   ```
+
+   and in `config.local.json`: `"instructions": ["instructions/base.md", "instructions/project.md"]`. The example `config.json` lists the `instructions_examples/` files so that a fresh clone works unchanged.
 4. Run the agent. On a terminal it opens an interactive chat session that stays open for continuous follow-up messages, and responses stream to the terminal as they are generated:
 
 ```sh
@@ -47,7 +53,7 @@ Try it against a local Ollama server with an OpenAI-compatible endpoint:
 ```jsonc
 // config.json
 {
-  "instructions": ["instructions/base.md", "instructions/project.md"],
+  "instructions": ["instructions_examples/base.md", "instructions_examples/project.md"],
   "llm": { "url": "http://localhost:11434/v1/chat/completions", "model": "qwen2.5-coder:7b" },
   "contextLimit": 32000
 }
@@ -253,10 +259,11 @@ Configuration is a JSON object, supplied as a file (`loadConfig({ configFile })`
 ```
 
 - Paths are resolved against the directory of the config file (for programmatic configs, against `baseDir`, which defaults to `process.cwd()`).
+- **Where to keep your files.** `instructions_examples/` holds the tracked examples and is updated by `git pull`; do not edit it in place. `instructions/` is git-ignored: copy the examples there (`cp -r instructions_examples instructions`), edit the copies, and list them in `config.local.json`. Pulling never touches `instructions/`, and nothing in it can be committed by accident.
 - Each path must exist, be a readable regular file, and be readable as UTF-8 text. Missing files, directories, and permission errors fail configuration loading with a `ConfigError` naming the path and array index.
 - File contents are concatenated in array order with a blank line between files. Files are used verbatim — no headers, separators, or built-in text are injected.
 - If the array is empty or omitted, **no system message is sent at all**. The agent never adds instructions of its own.
-- **Keep instruction files about how to work, not about tools.** Everything the model needs to know to use a tool correctly — which tool is the only way to read, write or search; `read_file`'s `offset`/`limit` and `purpose` modes; what `execute_command` must not be used for; how to write `delegate_to_subagent` tasks — is in the tool descriptions the model receives with every request, and is kept current by the code (e.g. `execute_command` lists the exclusions of the active `commandPolicy`). The shipped [`instructions/base.md`](./instructions/base.md) therefore contains only execution and flow rules: understand before changing, plan and parallelize first, minimal edits, verify, react to failures and notes, resume after interruptions, summarize at the end. Put project conventions (style, test command, files to avoid) in your own file such as `instructions/project.md`.
+- **Keep instruction files about how to work, not about tools.** Everything the model needs to know to use a tool correctly — which tool is the only way to read, write or search; `read_file`'s `offset`/`limit` and `purpose` modes; what `execute_command` must not be used for; how to write `delegate_to_subagent` tasks — is in the tool descriptions the model receives with every request, and is kept current by the code (e.g. `execute_command` lists the exclusions of the active `commandPolicy`). The shipped [`instructions_examples/base.md`](./instructions_examples/base.md) therefore contains only execution and flow rules: understand before changing, plan and parallelize first, minimal edits, verify, react to failures and notes, resume after interruptions, summarize at the end. Put project conventions (style, test command, files to avoid) in your own file such as `instructions/project.md`.
 - If the combined instructions alone exceed `contextLimit`, config loading fails with an error describing the sizes involved.
 
 ### LLM endpoint
@@ -675,7 +682,7 @@ When [context trimming](#context-limit) has to drop earlier steps, the model los
 
 Commands that do real work are never flagged: `npm test`, `python manage.py test`, `cat x | grep y`, `cat package.json | jq .name`, `sed -i …`, a `python -c` that opens a file for writing or computes something, and so on. Re-running `npm test` after each edit is fine too — the identical-call rule needs the *output* to be identical as well. Counters are per run (per `run()` call) and per agent, so subagents have their own.
 
-The CLI shows each note as a short line under the tool call (`· reading files via cat …` in gray, `↻ app.py has now been read 3 times …` in the error color); `--verbose` prints the full `[tool] execute_command loop guard: …` event. Programmatically it is a `loop_guard` event `{ step, id, name, notes }`. The tool descriptions carry the matching guidance (`read_file`: read each range once, use `offset`/`limit` for the lines you need; `execute_command`: follow `[policy note]`/`[loop guard]`/`[hint]` notes), and the shipped `instructions/base.md` adds only the general rule: when a result carries a note, change what you do next.
+The CLI shows each note as a short line under the tool call (`· reading files via cat …` in gray, `↻ app.py has now been read 3 times …` in the error color); `--verbose` prints the full `[tool] execute_command loop guard: …` event. Programmatically it is a `loop_guard` event `{ step, id, name, notes }`. The tool descriptions carry the matching guidance (`read_file`: read each range once, use `offset`/`limit` for the lines you need; `execute_command`: follow `[policy note]`/`[loop guard]`/`[hint]` notes), and the shipped `instructions_examples/base.md` adds only the general rule: when a result carries a note, change what you do next.
 
 ## Project map
 
@@ -715,7 +722,7 @@ Reader subagents (see [Reads through subagents](#reads-through-subagents)) answe
 Whether subagents get used at all is a **model decision**: `delegate_to_subagent` is offered on every request (check with `/tools`, the chat banner, or `--verbose`, whose `[llm] request (…, tools: …)` line lists the tools sent), but the model has to choose to call it. Small local models — e.g. `qwen2.5-coder:7b` — very rarely delegate on their own, even with a good tool description, and the OpenAI-compatible `tool_choice` field that could force it is **not supported by Ollama**, so the agent cannot force delegation at the API level. Three things help, in increasing order of certainty:
 
 1. **Tool description.** The built-in description of `delegate_to_subagent` is prescriptive: it says when to use it (several files/modules to inspect, the same change in several places, tests to run while editing, long investigations), prefers the parallel `tasks` form, and includes an example call.
-2. **Instructions.** The *when* lives in your instruction files (there is still no hidden prompt): the shipped `instructions/base.md` has a "Plan first" rule — split the task into independent parts and run them in parallel through subagents as the first step, then integrate the reports. The *how* (`tasks` array of 2–8 self-contained strings, what a task must contain, what not to delegate, use reports directly) lives in the `delegate_to_subagent` tool description. Small models follow concrete rules far better than "delegate when useful"; tailor the triggers in your instructions to your project (e.g. name the directories that should always be explored by subagents).
+2. **Instructions.** The *when* lives in your instruction files (there is still no hidden prompt): the shipped `instructions_examples/base.md` has a "Plan first" rule — split the task into independent parts and run them in parallel through subagents as the first step, then integrate the reports. The *how* (`tasks` array of 2–8 self-contained strings, what a task must contain, what not to delegate, use reports directly) lives in the `delegate_to_subagent` tool description. Small models follow concrete rules far better than "delegate when useful"; tailor the triggers in your instructions to your project (e.g. name the directories that should always be explored by subagents).
 3. **Explicit delegation.** When it must happen, don't ask — tell: `/delegate Summarize src/db/ | Run npm test and report failures` in chat, `--delegate "…"` on the command line, or `run(msg, { delegate: [...] })` programmatically. The subagents run immediately (in parallel, bounded by `subagent.maxConcurrency`), their reports go into the conversation as the result of a real `delegate_to_subagent` call, and the model then continues from those reports — so follow-up messages can refer to them.
 
 Also check `maxSteps`/`subagent.maxSteps`: if a subagent hits its step limit its section reports `failed: Agent exceeded maxSteps …`, which can look as if "nothing happened".
@@ -775,7 +782,7 @@ src/tools/                   the seven tools (file, delete, read-delegated, sear
 src/markdown.js              streaming Markdown → terminal renderer
 config.json                  example configuration (local Ollama) — copy to config.local.json (git-ignored) for personal settings
 examples/config.copilot.json example configuration for GitHub Copilot
-instructions/                example instruction files
+instructions_examples/       example instruction files — copy to instructions/ (git-ignored) for your own rules
 test/                        node:test suite
 test-support/                test helpers (mock OpenAI-compatible server, mock GitHub/Copilot server)
 ```

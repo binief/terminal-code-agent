@@ -1,7 +1,7 @@
 {
   "instructions": [
-    "instructions/base.md",
-    "instructions/project.md"
+    "instructions_examples/base.md",
+    "instructions_examples/project.md"
   ],
   "llm": {
     "url": "http://localhost:11434/v1/chat/completions",
