@@ -77,6 +77,8 @@ test("programmatic config works with defaults and no instructions", async (t) =>
   assert.equal(config.instructionsText, "");
   assert.equal(config.contextLimit, DEFAULT_CONFIG.contextLimit);
   assert.equal(config.maxSteps, DEFAULT_CONFIG.maxSteps);
+  assert.equal(DEFAULT_CONFIG.maxSteps, 100);
+  assert.equal(config.llm.temperature, null);
   assert.equal(config.subagent.maxDepth, DEFAULT_CONFIG.subagent.maxDepth);
   assert.deepEqual(config.llm.headers, {});
   assert.equal(config.llm.timeoutMs, DEFAULT_CONFIG.llm.timeoutMs);
@@ -347,6 +349,27 @@ test("llm.extraBody is passed through as an object and may not override core req
     resolveConfig({ llm: { ...base.llm, extraBody: { messages: [], tools: [] } } }, { baseDir: dir }),
     (e) => e instanceof ConfigError && /llm\.extraBody must not set messages, tools/.test(e.message),
   );
+});
+
+test("llm.temperature: number 0-2 or null, rejected when also set in extraBody", async (t) => {
+  const dir = await makeTempDir(t);
+  const base = { llm: { url: "https://example.test/chat" } };
+  assert.equal((await resolveConfig({ llm: { ...base.llm, temperature: 0 } }, { baseDir: dir })).llm.temperature, 0);
+  assert.equal((await resolveConfig({ llm: { ...base.llm, temperature: 0.2 } }, { baseDir: dir })).llm.temperature, 0.2);
+  assert.equal((await resolveConfig({ llm: { ...base.llm, temperature: null } }, { baseDir: dir })).llm.temperature, null);
+  for (const bad of ["0.2", -0.1, 2.5, Number.NaN, true]) {
+    await assert.rejects(
+      resolveConfig({ llm: { ...base.llm, temperature: bad } }, { baseDir: dir }),
+      (e) => e instanceof ConfigError && /llm\.temperature must be a number between 0 and 2/.test(e.message),
+      `temperature ${String(bad)}`,
+    );
+  }
+  await assert.rejects(
+    resolveConfig({ llm: { ...base.llm, temperature: 0.2, extraBody: { temperature: 0.9 } } }, { baseDir: dir }),
+    (e) => e instanceof ConfigError && /llm\.extraBody must not set temperature; use llm\.temperature instead/.test(e.message),
+  );
+  // extraBody.temperature alone is still accepted (older configs).
+  assert.deepEqual((await resolveConfig({ llm: { ...base.llm, extraBody: { temperature: 0.9 } } }, { baseDir: dir })).llm.extraBody, { temperature: 0.9 });
 });
 
 test("subagent configuration: enabled, maxConcurrency, contextLimit, instructions, maxReportChars", async (t) => {

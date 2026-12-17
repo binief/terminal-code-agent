@@ -1716,3 +1716,36 @@ test("permissions: subagents inherit the rules; without an approve handler ask r
   const subResult = server.requests.find((r) => r.body.messages.some((m) => m.role === "tool" && m.tool_call_id === "s2")).body.messages.find((m) => m.tool_call_id === "s2").content;
   assert.match(subResult, /nobody could be asked \(this run has no approval handler\)\. Do not retry it\. .* allow it with --yes, or change the permissions rule Bash\(echo deploy \*\)\.$/);
 });
+
+test("llm.temperature is sent with every request: top-level agent, task subagents and reader subagents", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "a.txt"), "alpha\n", "utf8");
+  const server = await startMockLlm((body) => {
+    if (!body.tools || body.tools.length === 0) return textResponse("reader report");
+    const user = body.messages.filter((m) => m.role === "user").at(-1)?.content ?? "";
+    const tools = body.messages.filter((m) => m.role === "tool");
+    if (user.includes("SUBAGENT TASK")) {
+      return tools.length === 0 ? toolCallsResponse([{ id: "s1", name: "read_file", arguments: { path: "a.txt" } }]) : textResponse("sub done");
+    }
+    if (tools.length === 0) {
+      return toolCallsResponse([
+        { id: "r1", name: "read_file", arguments: { path: "a.txt", purpose: "what is in it" } },
+        { id: "d1", name: "delegate_to_subagent", arguments: { task: "look at a.txt" } },
+      ]);
+    }
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+
+  const config = await makeConfig(t, server.url, { llm: { url: server.url, model: "mock-model", stream: false, temperature: 0.2 } }, dir);
+  const agent = createAgent({ config });
+  assert.equal(await agent.run("go"), "done");
+  assert.ok(server.requests.length >= 4, `${server.requests.length} requests`);
+  for (const request of server.requests) assert.equal(request.body.temperature, 0.2, JSON.stringify(request.body).slice(0, 120));
+
+  // Unset: the field is absent so the server's default applies.
+  server.requests.length = 0;
+  const plain = createAgent({ config: await makeConfig(t, server.url, {}, dir) });
+  assert.equal(await plain.run("go"), "done");
+  for (const request of server.requests) assert.equal("temperature" in request.body, false);
+});

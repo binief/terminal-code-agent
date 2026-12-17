@@ -385,6 +385,8 @@ function buildRequestBody({ model, messages, tools, temperature, stream = false,
     body.tools = tools;
     body.tool_choice = "auto";
   }
+  // Per-call `temperature` wins, then `llm.temperature`; absent/null means
+  // the server's default.
   if (typeof temperature === "number") body.temperature = temperature;
   // Server-specific fields (e.g. `think`, `reasoning_effort`, `options`)
   // configured via `llm.extraBody`; they never override the core fields.
@@ -420,7 +422,7 @@ export async function chatCompletion(options) {
   }
 
   const body = JSON.stringify(
-    buildRequestBody({ model: llm.model, messages, tools, temperature, stream: false, extraBody: llm.extraBody }),
+    buildRequestBody({ model: llm.model, messages, tools, temperature: temperature ?? llm.temperature, stream: false, extraBody: llm.extraBody }),
   );
   const timeoutMs = llm.timeoutMs ?? 120_000;
   const connectTimeoutMs = llm.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
@@ -558,7 +560,7 @@ export async function streamChatCompletion(options) {
   }
 
   const body = JSON.stringify(
-    buildRequestBody({ model: llm.model, messages, tools, temperature, stream: true, extraBody: llm.extraBody }),
+    buildRequestBody({ model: llm.model, messages, tools, temperature: temperature ?? llm.temperature, stream: true, extraBody: llm.extraBody }),
   );
   const timeoutMs = llm.timeoutMs ?? 120_000;
   const connectTimeoutMs = llm.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;

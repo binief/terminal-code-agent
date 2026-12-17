@@ -5,7 +5,7 @@
     "timeoutMs": 120000
   },
   "contextLimit": 128000,
-  "maxSteps": 24,
+  "maxSteps": 100,
   "subagent": {
     "enabled": true
   }
