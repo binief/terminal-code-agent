@@ -21,7 +21,7 @@ export const DEFAULT_APPROVAL = Object.freeze({ delete_path: "ask" });
 export const DEFAULT_CONFIG = Object.freeze({
   contextLimit: 128_000,
   workspace: ".",
-  maxSteps: 24,
+  maxSteps: 100,
   commandTimeoutMs: 30_000,
   maxToolOutputChars: 24_000,
   parallelToolCalls: true,
@@ -107,6 +107,7 @@ const LLM_KEYS = new Set([
   "connectTimeoutMs",
   "maxRetries",
   "stream",
+  "temperature",
   "extraBody",
 ]);
 const SUBAGENT_KEYS = new Set([
@@ -296,15 +297,27 @@ function normalizeLlm(rawLlm, env, sourceLabel) {
     stream = rawLlm.stream;
   }
 
+  // Sampling temperature. `null`/absent: not sent, the server's default
+  // applies. Coding work is usually best at 0–0.3.
+  let temperature = null;
+  if (rawLlm.temperature !== undefined && rawLlm.temperature !== null) {
+    if (typeof rawLlm.temperature !== "number" || !Number.isFinite(rawLlm.temperature) || rawLlm.temperature < 0 || rawLlm.temperature > 2) {
+      throw new ConfigError(
+        `Invalid configuration: llm.temperature must be a number between 0 and 2 (or null to use the server's default). Received ${JSON.stringify(rawLlm.temperature)}.`,
+      );
+    }
+    temperature = rawLlm.temperature;
+  }
+
   let extraBody = null;
   if (rawLlm.extraBody !== undefined && rawLlm.extraBody !== null) {
     if (!isPlainObject(rawLlm.extraBody)) {
       throw new ConfigError("Invalid configuration: llm.extraBody must be an object of extra JSON fields for the request body.");
     }
-    const reserved = ["messages", "model", "stream", "tools", "tool_choice"].filter((key) => key in rawLlm.extraBody);
+    const reserved = ["messages", "model", "stream", "tools", "tool_choice", ...(temperature !== null ? ["temperature"] : [])].filter((key) => key in rawLlm.extraBody);
     if (reserved.length > 0) {
       throw new ConfigError(
-        `Invalid configuration: llm.extraBody must not set ${reserved.join(", ")}; these are controlled by the agent.`,
+        `Invalid configuration: llm.extraBody must not set ${reserved.join(", ")}; ${reserved.includes("temperature") ? "use llm.temperature instead of extraBody.temperature" : "these are controlled by the agent"}.`,
       );
     }
     extraBody = { ...rawLlm.extraBody };
@@ -320,6 +333,7 @@ function normalizeLlm(rawLlm, env, sourceLabel) {
     connectTimeoutMs,
     maxRetries,
     stream,
+    temperature,
     extraBody,
   };
 }
