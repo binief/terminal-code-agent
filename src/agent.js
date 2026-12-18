@@ -11,6 +11,17 @@ import { buildProjectMap } from "./project-map.js";
 import { createReportCache, hashText } from "./report-cache.js";
 import { DEFAULT_READ_PROMPT } from "./tools/read-delegated.js";
 
+// Most OpenAI-compatible chat templates expect at most one system message,
+// at the start. Keep internal history unchanged; combine request-only notes,
+// instructions and the map just before sending, preserving their order and
+// leaving user/assistant/tool messages (including tool call pairs) untouched.
+function prepareRequestMessages(messages) {
+  const system = messages.filter((message) => message.role === "system");
+  if (system.length === 0) return messages;
+  const rest = messages.filter((message) => message.role !== "system");
+  return [{ role: "system", content: system.map((message) => message.content).join("\n\n") }, ...rest];
+}
+
 // Tokens set aside for the context note that replaces dropped messages.
 const CONTEXT_NOTE_RESERVE_TOKENS = 200;
 const CONTEXT_NOTE_MAX_CHARS = 400;
@@ -710,12 +721,12 @@ export class Agent {
         baseMessages.splice(contextNote.index, 0, contextNote.message);
       }
 
-      const requestMessages = [...baseMessages];
+      let requestMessages = [...baseMessages];
       if (this._pendingNudge) {
         requestMessages.push({
           role: "system",
           content:
-            "The previous run was interrupted or failed. Continue from where it stopped using the conversation history above; " +
+            "The previous run was interrupted or failed. Continue from where it stopped using the conversation history; " +
             "do not start over. Re-check current file or workspace state before repeating work that may already have been applied, " +
             "and skip anything that already completed.",
         });
@@ -725,6 +736,7 @@ export class Agent {
         requestMessages.push({ role: "system", content: TOOL_CALL_REMINDER });
         pendingReminder = false;
       }
+      requestMessages = prepareRequestMessages(requestMessages);
       this.emit({
         type: "llm_request",
         step: step + 1,
@@ -911,7 +923,7 @@ export class Agent {
     const content =
       `[context note: earlier messages were dropped from this request to fit the context limit` +
       `${droppedCalls > 0 ? ` (${droppedCalls} tool call${droppedCalls === 1 ? "" : "s"} in ${dropped.length} step${dropped.length === 1 ? "" : "s"})` : ""}. ` +
-      "The task is the first user message above. The dropped work already happened: do not redo edits or commands, " +
+      "The task is the first user message in the conversation. The dropped work already happened: do not redo edits or commands, " +
       `and re-read only the lines you still need${digest ? ` (already done: ${digest})` : ""}. ` +
       "Continue from the most recent messages below.]";
     return { index, message: { role: "system", content } };

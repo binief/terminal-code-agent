@@ -108,7 +108,10 @@ test("agent.exportState/importState round-trip the conversation without instruct
   assert.equal(await second.continueRun(), "finished");
   assert.equal(second.canContinue, false);
   const sent = server.requests.at(-1).body.messages;
-  assert.equal(sent.filter((m) => m.role === "system").length, 3, "instructions + project map + one-off continue note");
+  assert.equal(sent.filter((m) => m.role === "system").length, 1);
+  assert.match(sent[0].content, /INSTRUCTIONS/);
+  assert.match(sent[0].content, /\[project map/);
+  assert.match(sent[0].content, /previous run was interrupted or failed/);
   assert.equal(sent.find((m) => m.role === "tool").content, "hello\n", "the restored tool result is what the model sees");
   assert.equal(sent.filter((m) => m.role === "user").at(-1).content, CONTINUE_MESSAGE);
 

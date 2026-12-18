@@ -230,17 +230,19 @@ test("context trimming inserts a note digesting the dropped work and releases co
   assert.match(results.at(-1).output, /^app\.py: lines 120-128 of 390\n/);
 
   const last = server.requests.at(-1).body.messages;
-  // Task pinned first, then the note, then the kept suffix — and the budget still holds.
-  assert.equal(last[0].role, "user");
-  assert.equal(last[1].role, "system");
+  // Note goes in the initial system message, followed by the task and kept suffix.
+  assert.equal(last[0].role, "system");
+  assert.equal(last[1].role, "user");
   assert.equal(
-    last[1].content,
+    last[0].content,
     "[context note: earlier messages were dropped from this request to fit the context limit (6 tool calls in 6 steps). " +
-      "The task is the first user message above. The dropped work already happened: do not redo edits or commands, and re-read only the lines you still need " +
+      "The task is the first user message in the conversation. The dropped work already happened: do not redo edits or commands, and re-read only the lines you still need " +
       "(already done: read_file app.py (lines 120-137, 200-259), db.py (lines 1-20); create_or_edit_file db.py; execute_command). " +
       "Continue from the most recent messages below.]",
   );
   for (const request of server.requests) {
+    const positions = request.body.messages.map((m, i) => m.role === "system" ? i : -1).filter((i) => i >= 0);
+    assert.ok(positions.length === 0 || (positions.length === 1 && positions[0] === 0));
     let tokens = 0;
     for (const m of request.body.messages) {
       tokens += 4;
