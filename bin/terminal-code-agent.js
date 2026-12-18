@@ -26,6 +26,7 @@ const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.u
 
 const CHAT_HELP = `Commands:
   /help            Show this help
+  /paste           Enter multiline text; finish with /end on its own line
   /new             Start a new conversation (clears history; also /reset, /clear)
   /continue        Resume the last interrupted or failed task from where it stopped (also loads the last saved interrupted session)
   /sessions        List the saved sessions of this workspace (chats are saved after every turn)
@@ -1621,18 +1622,36 @@ async function handleCommand(input, { agent, session, output }) {
  * the chat queue: an approval answer must never swallow the user's next
  * message. Only lines that arrive while a prompt is waiting are answers.
  */
-function createLineQueue(rl, { interactive = false } = {}) {
+function createLineQueue(rl, { interactive = false, input = null } = {}) {
   const queue = [];
   const waiters = [];
   const approvalWaiters = [];
   let closed = false;
+  // Readline emits each pasted newline as a separate line even in bracketed
+  // paste mode. Hold those lines until the user presses Enter after the paste.
+  let pasting = false;
+  let pastedLines = [];
+  const onKeypress = (_character, key) => {
+    if (key?.name === "paste-start") pasting = true;
+    else if (key?.name === "paste-end") pasting = false;
+  };
+  if (interactive && input) input.on("keypress", onKeypress);
   rl.on("line", (line) => {
+    if (pasting) {
+      pastedLines.push(line);
+      return;
+    }
+    if (pastedLines.length) {
+      line = [...pastedLines, line].join("\n");
+      pastedLines = [];
+    }
     const approval = approvalWaiters.shift();
     if (approval) approval(line);
     else if (waiters.length > 0) waiters.shift()(line);
     else queue.push(line);
   });
   rl.on("close", () => {
+    if (interactive && input) input.removeListener("keypress", onKeypress);
     closed = true;
     while (approvalWaiters.length > 0) approvalWaiters.shift()(null);
     while (waiters.length > 0) waiters.shift()(null);
@@ -1782,7 +1801,8 @@ async function runChat({ agent, options, session, output, initialTask }) {
   const rl = interactive
     ? createInterface({ input: process.stdin, output: process.stdout, terminal: true })
     : createInterface({ input: process.stdin, terminal: false });
-  const lines = createLineQueue(rl, { interactive });
+  const lines = createLineQueue(rl, { interactive, input: process.stdin });
+  if (interactive) process.stdout.write("\x1b[?2004h");
   // A process SIGINT covers piped input; readline's own SIGINT covers a raw
   // terminal. Both abort an active turn, and close the prompt when idle.
   const uninstallSigint = installSigintHandler(session, () => rl.close());
@@ -1828,12 +1848,31 @@ async function runChat({ agent, options, session, output, initialTask }) {
     // On a terminal, a blank line separates turns so the next prompt does not
     // sit directly under the previous answer or progress lines.
     if (interactive) process.stdout.write(`${output.lastKindIsSet() ? "\n" : ""}${prompt}`);
-    const line = await lines.next();
+    let line = await lines.next();
     if (line === null) break;
+    let literal = false;
+    if (line.trim().toLowerCase() === "/paste") {
+      output.statusLine("Paste or type your instruction; finish with /end on its own line (Ctrl-D cancels).");
+      const parts = [];
+      let complete = false;
+      while (true) {
+        if (interactive) process.stdout.write("| ");
+        const part = await lines.next();
+        if (part === null) break;
+        if (part.trim() === "/end") { complete = true; break; }
+        parts.push(part);
+      }
+      if (!complete) {
+        output.statusLine("Multiline instruction cancelled.");
+        break;
+      }
+      line = parts.join("\n");
+      literal = true;
+    }
     const text = line.trim();
     if (text.length === 0) continue;
     output.turnStart();
-    if (text.startsWith("/")) {
+    if (!literal && !text.includes("\n") && text.startsWith("/")) {
       const action = await handleCommand(text, { agent, session, output });
       if (action === "exit") {
         rl.close();
@@ -1861,7 +1900,7 @@ async function runChat({ agent, options, session, output, initialTask }) {
   } catch {
     // Already closed.
   }
-  if (interactive) process.stdout.write("\n");
+  if (interactive) process.stdout.write("\x1b[?2004l\n");
 }
 
 async function main() {

@@ -108,6 +108,7 @@ Chat commands (in chat mode):
 | Command | Meaning |
 | --- | --- |
 | `/help` | Show chat command help. |
+| `/paste` | Enter a multiline instruction; finish with `/end` on a line by itself. |
 | `/new` (also `/reset`, `/clear`) | Start a new conversation; history is cleared and the next message begins fresh with your configured instructions. |
 | `/continue` (also `/resume`) | Resume the last interrupted or failed task from where it stopped. In a fresh chat it restores the last saved session that was interrupted — so it still works after closing and reopening the CLI (see [Continuing after an interruption](#continuing-after-an-interruption)). |
 | `/sessions` | List the sessions saved for this workspace (id, age, turns, last task, whether it was interrupted). See [Saved sessions](#saved-sessions). |
@@ -120,6 +121,8 @@ Chat commands (in chat mode):
 | `/stream [on\|off]` | Show or toggle streaming for subsequent requests. |
 | `/thinking [on\|off]` | Show or hide the model's thinking blocks (also `/think`). |
 | `/exit` (also `/quit`) | Leave the chat. Ctrl-D also exits. |
+
+For multiline instructions, paste directly in a terminal that supports bracketed paste, then press Enter to submit the whole message. In other terminals, type `/paste` and press Enter, paste or type your text, then enter `/end` on a separate line. Lines inside `/paste` are treated as text, not commands; Ctrl-D cancels an unfinished instruction. Piped `--chat` input remains one message per line unless you use `/paste`.
 
 Structured output (streamed content, final answers, and the text a model says alongside its tool calls) goes to stdout; thinking blocks, tool-call notices, errors, and (with `--verbose`) progress events go to stderr. In chat mode an error on one turn (LLM failure, step limit, etc.) is printed and the session continues with the next message.
 
