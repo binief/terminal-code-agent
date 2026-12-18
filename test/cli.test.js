@@ -1707,3 +1707,25 @@ test("CLI saves the chat after every turn; after a restart /continue picks up th
   assert.equal(result.code, 0, result.stderr);
   assert.match(result.stderr, /No saved session for this workspace yet/);
 });
+
+test("/paste sends multiline text as one instruction and does not execute commands inside it", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm(() => textResponse("done"));
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m" }, projectMap: { enabled: false }, cache: { enabled: false } }));
+  const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "/paste\nfirst line\n\n/exit\nlast line\n/end\n/exit\n" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(server.requests.length, 1);
+  assert.equal(server.requests[0].body.messages.at(-1).content, "first line\n\n/exit\nlast line");
+});
+
+test("/paste discards an unfinished instruction on EOF", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm(() => textResponse("unexpected"));
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m" } }));
+  const result = await runCli(["--chat"], { cwd: dir, input: "/paste\nunfinished\n" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(server.requests.length, 0);
+  assert.match(result.stderr, /cancelled/i);
+});
