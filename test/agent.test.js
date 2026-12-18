@@ -517,15 +517,15 @@ test("an interrupted run can be continued: the next request carries a resume nud
   assert.equal(agent.canContinue, false);
   const resumed = server.requests[1].body.messages;
   // History is intact (task, assistant tool call, aborted tool result) and the
-  // resume instruction is appended after it, before the model is asked again.
+  // resume instruction is combined into the initial system message.
   assert.deepEqual(
     resumed.map((m) => m.role),
-    ["user", "assistant", "tool", "user", "system"],
+    ["system", "user", "assistant", "tool", "user"],
   );
-  assert.equal(resumed[0].content, "do the work");
-  assert.match(resumed[2].content, /aborted: true/);
-  assert.equal(resumed[3].content, "Continue the interrupted work from where it stopped.");
-  assert.match(resumed[4].content, /interrupted or failed\. Continue from where it stopped/);
+  assert.equal(resumed[1].content, "do the work");
+  assert.match(resumed[3].content, /aborted: true/);
+  assert.equal(resumed[4].content, "Continue the interrupted work from where it stopped.");
+  assert.match(resumed[0].content, /interrupted or failed\. Continue from where it stopped/);
   // The nudge is request-only; it is not persisted in the history.
   assert.ok(!agent.messages.some((m) => m.role === "system" && /interrupted or failed/.test(m.content)));
 
@@ -547,8 +547,8 @@ test("an interrupted run can be continued: the next request carries a resume nud
   assert.equal(agent2.canContinue, true);
   assert.equal(await agent2.continueRun({ message: "keep going" }), "recovered");
   const req = failing.requests.at(-1).body.messages;
-  assert.equal(req.at(-2).content, "keep going");
-  assert.equal(req.at(-1).role, "system");
+  assert.equal(req.at(-1).content, "keep going");
+  assert.equal(req[0].role, "system");
 
   // reset() discards the resumable state.
   agent2._pendingNudge = true;
@@ -1474,14 +1474,12 @@ test("project map: pinned after the instructions, rebuilt from disk on every run
   assert.equal(await agent.run("first"), "ok: first");
   const first = server.requests[0].body.messages;
   assert.equal(first[0].role, "system");
-  assert.equal(first[0].content, "RULES");
-  assert.equal(first[1].role, "system");
-  assert.match(first[1].content, /^\[project map — a snapshot of the workspace/);
-  assert.match(first[1].content, /Instruction files in effect: rules\.md/);
-  assert.match(first[1].content, /src\/\n  a\.js/);
-  assert.doesNotMatch(first[1].content, /b\.js/);
-  assert.equal(first[2].role, "user");
-  assert.equal(first[2].content, "first");
+  assert.match(first[0].content, /^RULES\n\n\[project map — a snapshot of the workspace/);
+  assert.match(first[0].content, /Instruction files in effect: rules\.md/);
+  assert.match(first[0].content, /src\/\n  a\.js/);
+  assert.doesNotMatch(first[0].content, /b\.js/);
+  assert.equal(first[1].role, "user");
+  assert.equal(first[1].content, "first");
   assert.ok(agent.projectMap.tokens <= 500);
   let mapEvents = events.filter((e) => e.type === "project_map");
   assert.equal(mapEvents.length, 1);
@@ -1494,8 +1492,8 @@ test("project map: pinned after the instructions, rebuilt from disk on every run
   assert.equal(await agent.run("create"), "ok: create");
   assert.equal(await agent.run("third"), "ok: third");
   const third = server.requests.at(-1).body.messages;
-  assert.equal(third.filter((m) => m.role === "system" && m.content.startsWith("[project map")).length, 1);
-  assert.match(third[1].content, /src\/\n  a\.js\n  b\.js/);
+  assert.equal(third.filter((m) => m.role === "system" && m.content.includes("[project map")).length, 1);
+  assert.match(third[0].content, /src\/\n  a\.js\n  b\.js/);
   assert.equal(third.filter((m) => m.role === "user").length, 3, "history is kept across runs");
   mapEvents = events.filter((e) => e.type === "project_map");
   assert.deepEqual(mapEvents.map((e) => e.changed), [true, false, true]);
@@ -1510,8 +1508,8 @@ test("project map: pinned after the instructions, rebuilt from disk on every run
   fail = false;
   assert.equal(await agent.run("again"), "ok: again");
   const again = server.requests.at(-1).body.messages;
-  assert.equal(again[1].role, "system");
-  assert.match(again[1].content, /^\[project map/);
+  assert.equal(again[0].role, "system");
+  assert.match(again[0].content, /\[project map/);
   assert.equal(again.filter((m) => m.role === "user").length, 1);
 
   // Disabled: no system message, no event. Nested agents never pin a map.
@@ -1748,4 +1746,36 @@ test("llm.temperature is sent with every request: top-level agent, task subagent
   const plain = createAgent({ config: await makeConfig(t, server.url, {}, dir) });
   assert.equal(await plain.run("go"), "done");
   for (const request of server.requests) assert.equal("temperature" in request.body, false);
+});
+
+test("strict chat templates accept instructions, map, reminder and resume in streaming and non-streaming requests", async (t) => {
+  for (const stream of [false, true]) {
+    const dir = await makeTempDir(t);
+    await fs.writeFile(path.join(dir, "rules.md"), "PROJECT RULES");
+    const server = await startMockLlm((body, index) => {
+      const systems = body.messages.map((m, i) => m.role === "system" ? i : -1).filter((i) => i >= 0);
+      if (systems.length > 1 || (systems.length === 1 && systems[0] !== 0)) {
+        return { status: 500, body: { error: { message: "System message must be at the beginning" } } };
+      }
+      if (index === 0) return textResponse("I'll start by searching the project.");
+      if (index === 1) return toolCallsResponse([{ id: "search1", name: "search", arguments: { pattern: "nonexistent" } }]);
+      if (index === 2) return { status: 500, body: { error: "temporary failure" } };
+      return textResponse("resumed");
+    });
+    t.after(() => server.close());
+    const config = await makeConfig(t, server.url, { instructions: ["rules.md"], projectMap: { enabled: true }, llm: { url: server.url, model: "m", stream, maxRetries: 0 } }, dir);
+    const agent = createAgent({ config });
+    await assert.rejects(() => agent.run("find the missing text"), /temporary failure/);
+    assert.equal(await agent.continueRun(), "resumed");
+    assert.equal(server.requests.length, 4);
+    const reminder = server.requests[1].body.messages;
+    assert.match(reminder[0].content, /PROJECT RULES/);
+    assert.match(reminder[0].content, /\[project map/);
+    assert.match(reminder[0].content, /did not call any tool/);
+    const resumed = server.requests[3].body.messages;
+    assert.match(resumed[0].content, /previous run was interrupted or failed/);
+    assert.equal(resumed.find((m) => m.role === "assistant" && m.tool_calls)?.tool_calls[0].id, "search1");
+    assert.equal(resumed.find((m) => m.role === "tool")?.tool_call_id, "search1");
+    assert.ok(!agent.messages.some((m) => m.role === "system" && /did not call any tool|previous run was interrupted/.test(m.content)));
+  }
 });

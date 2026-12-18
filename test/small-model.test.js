@@ -328,11 +328,10 @@ test("agent reminds the model once when it describes a tool action without calli
   const server = await startMockLlm((body, index) => {
     if (index === 0) return textResponse("I'll start by reading a.txt.");
     if (index === 1) {
-      const last = body.messages.at(-1);
-      assert.equal(last.role, "system");
-      assert.match(last.content, /did not call any tool.*Make the tool call now/);
-      assert.equal(body.messages.at(-2).role, "assistant");
-      assert.equal(body.messages.at(-2).content, "I'll start by reading a.txt.");
+      assert.equal(body.messages[0].role, "system");
+      assert.match(body.messages[0].content, /did not call any tool.*Make the tool call now/);
+      assert.equal(body.messages.at(-1).role, "assistant");
+      assert.equal(body.messages.at(-1).content, "I'll start by reading a.txt.");
       return toolCallsResponse([{ id: "c1", name: "read_file", arguments: { path: "a.txt" } }]);
     }
     // The reminder was transient: it is not part of the later history.

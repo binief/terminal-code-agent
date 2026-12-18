@@ -66,7 +66,7 @@ test("CLI runs a task from arguments and prints the agent's final answer", async
   assert.equal(await fs.readFile(path.join(dir, "note.txt"), "utf8"), "hello");
   // The instruction file is sent verbatim as the system message; no hidden text.
   assert.equal(server.requests[0].body.messages[0].role, "system");
-  assert.equal(server.requests[0].body.messages[0].content, "TEST INSTRUCTIONS");
+  assert.match(server.requests[0].body.messages[0].content, /^TEST INSTRUCTIONS\n\n\[project map/);
   // Default config file is config.json when -c is omitted.
   const viaDefault = await runCli(["create note.txt"], { cwd: dir });
   assert.equal(viaDefault.code, 0, viaDefault.stderr);
@@ -294,10 +294,10 @@ test("CLI chat mode resumes an interrupted or failed task with /continue", async
   const resumed = server.requests[2].body.messages;
   assert.deepEqual(
     resumed.map((m) => m.role),
-    ["user", "assistant", "tool", "user", "system"],
+    ["system", "user", "assistant", "tool", "user"],
   );
-  assert.equal(resumed[0].content, "long task");
-  assert.equal(resumed[3].content, "Continue the interrupted work from where it stopped.");
+  assert.equal(resumed[1].content, "long task");
+  assert.equal(resumed[4].content, "Continue the interrupted work from where it stopped.");
   // After a successful resume there is nothing left to continue.
   assert.equal((result.stderr.match(/Nothing to continue/g) ?? []).length, 2);
   assert.equal(server.requests.length, 3);
