@@ -1729,3 +1729,63 @@ test("/paste discards an unfinished instruction on EOF", async (t) => {
   assert.equal(server.requests.length, 0);
   assert.match(result.stderr, /cancelled/i);
 });
+
+test("/compact saves original and summary separately and continues interrupted work", async (t) => {
+  const dir = await makeTempDir(t);
+  const sessions = path.join(dir, "sessions");
+  const server = await startMockLlm((body) => {
+    if (body.messages[0]?.content?.startsWith("Summarize the following conversation")) {
+      assert.ok(!body.tools, "summary request must not have tools");
+      assert.match(body.messages[1].content, /original task/);
+      return textResponse("Goal: original task. Test failed; fix remains unfinished.");
+    }
+    if (body.messages.some((m) => m.role === "user" && m.content.includes("Conversation handoff"))) {
+      return textResponse("continued from handoff");
+    }
+    if (body.messages.some((m) => m.role === "tool")) return { status: 500, body: { error: "fail after progress" } };
+    return toolCallsResponse([{ id: "search-1", name: "search", arguments: { pattern: "missing" } }]);
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, session: { dir: sessions, keep: 2 }, projectMap: { enabled: false }, cache: { enabled: false } }));
+  const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "original task\n/compact\n/continue\n/exit\n" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /original .* remains available via \/load/);
+  assert.match(result.stdout, /continued from handoff/);
+  const folders = await fs.readdir(sessions);
+  const files = await fs.readdir(path.join(sessions, folders[0]));
+  assert.equal(files.filter((f) => f.endsWith(".json")).length, 2);
+  const records = await Promise.all(files.filter((f) => f.endsWith(".json")).map(async (f) => JSON.parse(await fs.readFile(path.join(sessions, folders[0], f), "utf8"))));
+  const old = records.find((r) => r.state.messages.some((m) => m.content === "original task"));
+  const fresh = records.find((r) => r.state.messages.some((m) => m.content?.includes("Conversation handoff")));
+  assert.ok(old?.state.pendingNudge);
+  assert.ok(fresh);
+  assert.equal(fresh.state.pendingNudge, false);
+  assert.ok(fresh.state.messages.some((m) => m.content === "continued from handoff"));
+});
+
+test("failed /compact leaves the conversation unchanged", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body) => body.messages[0]?.content?.startsWith("Summarize the following conversation")
+    ? { status: 500, body: { error: "summary unavailable" } }
+    : textResponse("normal answer"));
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, projectMap: { enabled: false }, cache: { enabled: false } }));
+  const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "hello\n/compact\nfollow-up\n/exit\n" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /Compaction failed:.*current conversation was not changed/);
+  const last = server.requests.at(-1).body.messages;
+  assert.deepEqual(last.map((m) => m.content), ["hello", "normal answer", "follow-up"]);
+});
+
+test("/compact requires saved sessions and enough retention", async (t) => {
+  for (const configSession of [{ enabled: false }, { keep: 1 }]) {
+    const dir = await makeTempDir(t);
+    const server = await startMockLlm(() => textResponse("answer"));
+    t.after(() => server.close());
+    await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, session: configSession, projectMap: { enabled: false }, cache: { enabled: false } }));
+    const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "hello\n/compact\n/exit\n" });
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stderr, /Cannot compact/);
+    assert.equal(server.requests.length, 1);
+  }
+});

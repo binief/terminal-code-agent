@@ -78,10 +78,11 @@ export function createSessionStore({ dir, workspace, keep = 20, enabled = true, 
   }
 
   /** Drop the oldest sessions beyond `keep`. Never throws. */
-  async function prune(protectId = null) {
+  async function prune(protectId = null, preserveIds = []) {
     try {
       const all = await list();
-      const excess = all.filter((entry) => entry.id !== protectId).slice(Math.max(0, keep - (protectId ? 1 : 0)));
+      const protectedIds = new Set([protectId, ...preserveIds].filter(Boolean));
+      const excess = all.filter((entry) => !protectedIds.has(entry.id)).slice(Math.max(0, keep - protectedIds.size));
       for (const entry of excess) {
         await fs.rm(fileFor(entry.id), { force: true });
       }
@@ -147,7 +148,7 @@ export function createSessionStore({ dir, workspace, keep = 20, enabled = true, 
      *
      * @param {{ id: string, state: { version: number, messages: Array<object>, pendingNudge: boolean }, model?: string|null, createdAt?: string, turns?: number }} session
      */
-    async save({ id, state, model = null, createdAt, turns }) {
+    async save({ id, state, model = null, createdAt, turns, preserveIds = [] }) {
       if (enabled === false) return null;
       if (!isValidId(id)) throw new Error(`Invalid session id "${id}".`);
       const timestamp = now().toISOString();
@@ -168,7 +169,7 @@ export function createSessionStore({ dir, workspace, keep = 20, enabled = true, 
       const tmp = `${file}.${process.pid}.tmp`;
       await fs.writeFile(tmp, JSON.stringify(record), { encoding: "utf8", mode: 0o600 });
       await fs.rename(tmp, file);
-      await prune(id);
+      await prune(id, preserveIds);
       return record;
     },
 

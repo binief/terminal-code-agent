@@ -1779,3 +1779,36 @@ test("strict chat templates accept instructions, map, reminder and resume in str
     assert.ok(!agent.messages.some((m) => m.role === "system" && /did not call any tool|previous run was interrupted/.test(m.content)));
   }
 });
+
+test("compaction warns when source is omitted and never mutates the original history", async (t) => {
+  const server = await startMockLlm((body) => {
+    assert.match(body.messages[1].content, /middle of transcript omitted/);
+    assert.ok(!body.tools);
+    return textResponse("Some details were omitted; work remains.");
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { contextLimit: 2000 });
+  const agent = createAgent({ config });
+  agent.importState({ version: 1, messages: [{ role: "user", content: "start " + "x".repeat(20000) }, { role: "assistant", content: "unfinished" }], pendingNudge: true });
+  const before = agent.exportState();
+  const result = await agent.compactSummary();
+  assert.equal(result.omitted, true);
+  assert.match(result.summary, /work remains/);
+  assert.deepEqual(agent.exportState(), before);
+});
+
+test("compaction rejects empty or truncated summaries without changing history", async (t) => {
+  let truncated = false;
+  const server = await startMockLlm(() => truncated
+    ? { body: { choices: [{ message: { role: "assistant", content: "incomplete" }, finish_reason: "length" }] } }
+    : textResponse(""));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url);
+  const agent = createAgent({ config });
+  agent.importState({ version: 1, messages: [{ role: "user", content: "task" }], pendingNudge: false });
+  const before = agent.exportState();
+  await assert.rejects(() => agent.compactSummary(), /did not produce a complete/);
+  truncated = true;
+  await assert.rejects(() => agent.compactSummary(), /did not produce a complete/);
+  assert.deepEqual(agent.exportState(), before);
+});
