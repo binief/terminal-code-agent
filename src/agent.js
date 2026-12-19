@@ -3,6 +3,7 @@ import { chatCompletion, streamChatCompletion } from "./llm.js";
 import { createCopilotAuth } from "./copilot.js";
 import { estimateMessagesTokens, trimMessages } from "./context.js";
 import { createTools, runTool, toOpenAiTools } from "./tools/index.js";
+import { validateTodos, formatTodos } from "./tools/todo.js";
 import { createCallLedger } from "./loop-guard.js";
 import { summarizeToolCall } from "./format.js";
 import { createReadCoverage, formatRanges, mergeRanges } from "./read-coverage.js";
@@ -357,6 +358,7 @@ export class Agent {
     this._pendingNudge = false;
     this._compactionGoals = null;
     this._compactionReviewRequired = false;
+    this._todos = [];
     /** @type {Array<object>} Persistent conversation history (OpenAI message shape). */
     this.messages = [];
     this._initialized = false;
@@ -388,6 +390,12 @@ export class Agent {
     this.tools = createTools({
       config,
       permissions: this.permissions,
+      getTodos: () => this._todos,
+      setTodos: (todos) => {
+        this._validateTodoBudget(todos);
+        this._todos = todos;
+        this.emit({ type: "todo_update", todos: this.todos });
+      },
       depth,
       runSubagent: (task, nextDepth, options) => this.runSubagent(task, nextDepth, {}, options?.signal),
       runSubagents: (tasks, nextDepth, options) => this.runSubagents(tasks, nextDepth, options?.signal),
@@ -420,6 +428,12 @@ export class Agent {
     // The pinned project-map system message (top-level agent only).
     this._projectMapMessage = null;
     this.projectMap = null;
+  }
+
+  _validateTodoBudget(todos) {
+    if (todos.length && estimateMessagesTokens([{ role: "system", content: `Current session todo list (advisory; user instructions take precedence):\n${formatTodos(todos)}` }]) > this.config.contextLimit / 4) {
+      throw new AgentError("Todo list is too large for the context limit; use fewer or shorter items.");
+    }
   }
 
   /** Add the instructions system message once per conversation. */
@@ -528,6 +542,7 @@ export class Agent {
     this._pendingNudge = false;
     this._compactionGoals = null;
     this._compactionReviewRequired = false;
+    this._todos = [];
     this._coverage = createReadCoverage();
     this._toolCallKeys = [];
     this._projectMapMessage = null;
@@ -550,6 +565,7 @@ export class Agent {
       .filter((message) => message !== this._projectMapMessage)
       .map((message) => structuredClone(message));
     return { version: 1, messages, pendingNudge: this._pendingNudge,
+      ...(this._todos.length ? { todos: this.todos } : {}),
       ...(this._compactionGoals ? { compactionGoals: structuredClone(this._compactionGoals) } : {}),
       ...(this._compactionReviewRequired ? { compactionReviewRequired: true } : {}),
     };
@@ -572,7 +588,11 @@ export class Agent {
         throw new AgentError(`importState: messages[${i}] must be a user, assistant or tool message.`);
       }
     }
+    let todos;
+    try { todos = validateTodos(state.todos ?? []); this._validateTodoBudget(todos); }
+    catch (error) { throw new AgentError(`importState: invalid todos: ${error.message}`); }
     this.reset();
+    this._todos = todos;
     this._ensureInitialized();
     this.messages.push(...state.messages.map((message) => structuredClone(message)));
     this._pendingNudge = state.pendingNudge === true && this.messages.some((message) => message.role === "assistant");
@@ -636,6 +656,8 @@ export class Agent {
     }
     return { summary, omitted, goals };
   }
+
+  get todos() { return structuredClone(this._todos); }
 
   get compactionReviewRequired() { return this._compactionReviewRequired; }
 
@@ -776,13 +798,15 @@ export class Agent {
         throw new AgentError("Agent run was aborted.", { code: "ERR_AGENT_ABORTED" });
       }
 
-      let trimmed = trimMessages(this.messages, { maxTokens: contextLimit });
+      const todoNote = this._todos.length ? { role: "system", content: `Current session todo list (advisory; user instructions take precedence):\n${formatTodos(this._todos)}` } : null;
+      const todoReserve = todoNote ? estimateMessagesTokens([todoNote]) : 0;
+      let trimmed = trimMessages(this.messages, { maxTokens: Math.max(1, contextLimit - todoReserve) });
       let contextNote = null;
       if (trimmed.dropped > 0) {
         // Make room for a note in place of the dropped messages, then tell
         // the model what it can no longer see so it does not redo that work,
         // and release the read coverage of results it can no longer see.
-        trimmed = trimMessages(this.messages, { maxTokens: Math.max(1, contextLimit - CONTEXT_NOTE_RESERVE_TOKENS) });
+        trimmed = trimMessages(this.messages, { maxTokens: Math.max(1, contextLimit - todoReserve - CONTEXT_NOTE_RESERVE_TOKENS) });
         contextNote = this._contextNote(trimmed.messages);
       }
       if (trimmed.dropped > 0 || trimmed.truncated) {
@@ -801,6 +825,7 @@ export class Agent {
       }
 
       let requestMessages = [...baseMessages];
+      if (todoNote) requestMessages.push(todoNote);
       if (this._pendingNudge) {
         requestMessages.push({
           role: "system",

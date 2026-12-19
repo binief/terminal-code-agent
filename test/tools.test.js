@@ -26,15 +26,15 @@ function toolByName(tools, name) {
   return tools.find((tool) => tool.name === name);
 }
 
-test("exactly seven tools are exposed with OpenAI-compatible schemas", async (t) => {
+test("eight tools are exposed with OpenAI-compatible schemas", async (t) => {
   const workspace = await makeWorkspace(t);
   const tools = createTools({ config: makeConfig(workspace), runSubagent: async () => "ok" });
   assert.deepEqual(
     tools.map((tool) => tool.name),
-    ["read_file", "create_or_edit_file", "delete_path", "search", "list_files", "execute_command", "delegate_to_subagent"],
+    ["read_file", "create_or_edit_file", "delete_path", "search", "list_files", "execute_command", "delegate_to_subagent", "update_todos"],
   );
   const openAi = toOpenAiTools(tools);
-  assert.equal(openAi.length, 7);
+  assert.equal(openAi.length, 8);
   for (const entry of openAi) {
     assert.equal(entry.type, "function");
     assert.equal(typeof entry.function.description, "string");
@@ -505,4 +505,17 @@ test("delete_path removes files and directories inside the workspace, needs recu
   // Without approval configured the description does not promise a prompt.
   const silent = toolByName(createTools({ config: makeConfig(workspace, { approval: { delete_path: "never" } }), runSubagent: async () => "" }), "delete_path");
   assert.ok(!/approve/.test(silent.description));
+});
+
+test("update_todos validates atomically and can clear the list", async (t) => {
+  const tools = createTools({ config: makeConfig(await makeWorkspace(t)) });
+  const todo = toolByName(tools, "update_todos");
+  assert.equal(todo.parallelSafe, false);
+  assert.match(await todo.execute({ todos: [{ task: "Review requirements", status: "in_progress" }, { task: "Run tests", status: "pending" }] }), /\[in_progress\] Review requirements/);
+  await assert.rejects(() => todo.execute({ todos: [{ task: "Injected\nline", status: "pending" }] }), /single-line/);
+  await assert.rejects(() => todo.execute({ todos: [{ task: "Test", status: "completed" }] }), /status/);
+  await assert.rejects(() => todo.execute({ todos: Array.from({ length: 21 }, () => ({ task: "test", status: "pending" })) }), /at most 20/);
+  assert.equal(await todo.execute({ todos: [] }), "Todo list updated:\nNo todos.");
+  const nested = createTools({ config: makeConfig(await makeWorkspace(t)), depth: 1 });
+  assert.ok(!nested.some((t) => t.name === "update_todos"), "subagents cannot overwrite the root plan");
 });

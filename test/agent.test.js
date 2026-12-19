@@ -342,7 +342,7 @@ test("agent reports LLM errors and validates the task", async (t) => {
   assert.throws(() => new Agent(), /requires a resolved config/);
 });
 
-test("agent passes tool definitions with the seven requested tools on every request", async (t) => {
+test("agent passes tool definitions with the available tools on every request", async (t) => {
   const server = await startMockLlm(() => textResponse("ok"));
   t.after(() => server.close());
   const config = await makeConfig(t, server.url);
@@ -356,6 +356,7 @@ test("agent passes tool definitions with the seven requested tools on every requ
     "list_files",
     "read_file",
     "search",
+    "update_todos",
   ]);
 });
 
@@ -891,12 +892,12 @@ test("subagent.enabled: false removes the delegation tool and disables runSubage
   const agent = createAgent({ config });
   assert.deepEqual(
     agent.tools.map((tool) => tool.name),
-    ["read_file", "create_or_edit_file", "delete_path", "search", "list_files", "execute_command"],
+    ["read_file", "create_or_edit_file", "delete_path", "search", "list_files", "execute_command", "update_todos"],
   );
   await agent.run("hello");
   assert.deepEqual(
     server.requests[0].body.tools.map((tool) => tool.function.name).sort(),
-    ["create_or_edit_file", "delete_path", "execute_command", "list_files", "read_file", "search"],
+    ["create_or_edit_file", "delete_path", "execute_command", "list_files", "read_file", "search", "update_todos"],
   );
   await assert.rejects(() => agent.runSubagent("task", 1), /Subagents are disabled/);
   await assert.rejects(() => agent.runSubagents(["a"], 1), /Subagents are disabled/);
@@ -1866,4 +1867,48 @@ test("legacy compacted sessions require review and cannot be silently continued"
   await assert.rejects(() => agent.continueRun(), /Review/);
   await assert.rejects(() => agent.run("Continue the interrupted work from where it stopped."), /Review/);
   assert.equal(server.requests.length, 0);
+});
+
+test("todo updates are visible, persisted, restored, and sent as advisory context", async (t) => {
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) return toolCallsResponse([{ id: "todo1", name: "update_todos", arguments: { todos: [{ task: "Inspect requirements", status: "in_progress" }, { task: "Run tests", status: "pending" }] } }]);
+    if (index === 1) {
+      assert.match(body.messages[0].content, /Current session todo list \(advisory; user instructions take precedence\)/);
+      assert.match(body.messages[0].content, /\[in_progress\] Inspect requirements/);
+      return toolCallsResponse([{ id: "todo2", name: "update_todos", arguments: { todos: [{ task: "Inspect requirements", status: "done" }, { task: "Run tests", status: "in_progress" }] } }]);
+    }
+    if (index === 2) return { status: 500, body: { error: "fail after plan" } };
+    assert.match(body.messages[0].content, /\[done\] Inspect requirements/);
+    assert.match(body.messages[0].content, /\[in_progress\] Run tests/);
+    return textResponse("resumed");
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } });
+  const events = [];
+  const agent = createAgent({ config, onEvent: (e) => events.push(e) });
+  await assert.rejects(() => agent.run("implement feature"), /fail after plan/);
+  assert.equal(events.filter((e) => e.type === "todo_update").length, 2);
+  const snapshot = agent.exportState();
+  assert.deepEqual(snapshot.todos, [{ task: "Inspect requirements", status: "done" }, { task: "Run tests", status: "in_progress" }]);
+  snapshot.todos[0].task = "mutated copy";
+  assert.equal(agent.todos[0].task, "Inspect requirements");
+  const restored = createAgent({ config });
+  restored.importState(agent.exportState());
+  assert.equal(await restored.continueRun(), "resumed");
+  const before = restored.exportState();
+  assert.throws(() => restored.importState({ messages: [], todos: [{ task: "x", status: "fake" }] }), /invalid todos/);
+  assert.deepEqual(restored.exportState(), before);
+  restored.reset();
+  assert.deepEqual(restored.todos, []);
+});
+
+test("todo list respects the context budget without modifying existing todos", async (t) => {
+  const server = await startMockLlm(() => textResponse("ok"));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { contextLimit: 1200 });
+  const agent = createAgent({ config });
+  const todo = agent.tools.find((t) => t.name === "update_todos");
+  await todo.execute({ todos: [{ task: "real goal", status: "pending" }] });
+  await assert.rejects(() => todo.execute({ todos: Array.from({ length: 20 }, (_, i) => ({ task: `${i} ${"x".repeat(150)}`, status: "pending" })) }), /too large/);
+  assert.deepEqual(agent.todos, [{ task: "real goal", status: "pending" }]);
 });

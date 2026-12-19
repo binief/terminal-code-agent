@@ -63,6 +63,8 @@ const PARAM_DESCRIPTIONS = Object.freeze({
 
 function describe(tool, config) {
   switch (tool.name) {
+    case "update_todos":
+      return "For multi-step work, maintain the complete user-requested todo list. Statuses: pending, in_progress, done. Mark done only when verified; do not invent tasks. Empty list clears it.";
     case "read_file":
       return tool.delegated === true
         ? `Read files in the workspace (${ONLY("read files", "cat, type, sed -n or scripts")}). ` +
