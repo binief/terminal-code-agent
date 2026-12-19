@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { startMockGithub } from "../test-support/mock-github.js";
+import { createSessionStore } from "../src/session-store.js";
 import { startMockLlm, textResponse, toolCallsResponse } from "../test-support/mock-llm.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1739,7 +1740,7 @@ test("/compact saves original and summary separately and continues interrupted w
       assert.match(body.messages[1].content, /original task/);
       return textResponse("Goal: original task. Test failed; fix remains unfinished.");
     }
-    if (body.messages.some((m) => m.role === "user" && m.content.includes("Conversation handoff"))) {
+    if (body.messages.some((m) => m.role === "user" && m.content.includes("Verbatim user instructions from the original conversation"))) {
       return textResponse("continued from handoff");
     }
     if (body.messages.some((m) => m.role === "tool")) return { status: 500, body: { error: "fail after progress" } };
@@ -1756,7 +1757,7 @@ test("/compact saves original and summary separately and continues interrupted w
   assert.equal(files.filter((f) => f.endsWith(".json")).length, 2);
   const records = await Promise.all(files.filter((f) => f.endsWith(".json")).map(async (f) => JSON.parse(await fs.readFile(path.join(sessions, folders[0], f), "utf8"))));
   const old = records.find((r) => r.state.messages.some((m) => m.content === "original task"));
-  const fresh = records.find((r) => r.state.messages.some((m) => m.content?.includes("Conversation handoff")));
+  const fresh = records.find((r) => r.state.messages.some((m) => m.content?.includes("Verbatim user instructions from the original conversation")));
   assert.ok(old?.state.pendingNudge);
   assert.ok(fresh);
   assert.equal(fresh.state.pendingNudge, false);
@@ -1788,4 +1789,42 @@ test("/compact requires saved sessions and enough retention", async (t) => {
     assert.match(result.stderr, /Cannot compact/);
     assert.equal(server.requests.length, 1);
   }
+});
+
+test("/compact preserves middle user requests and requires explicit confirmation after omissions, even after restart", async (t) => {
+  const dir = await makeTempDir(t);
+  const sessions = path.join(dir, "sessions");
+  const store = createSessionStore({ dir: sessions, workspace: dir, keep: 5 });
+  const id = store.newId();
+  const initial = "Analyze the project";
+  const middle = "Make the chatbot answer varied questions, not only predefined replies.";
+  const latest = "Use my configured endpoint.";
+  await store.save({ id, state: { version: 1, pendingNudge: true, messages: [
+    { role: "user", content: initial }, { role: "assistant", content: "x".repeat(20000) },
+    { role: "user", content: middle }, { role: "assistant", content: "y".repeat(20000) },
+    { role: "user", content: latest }, { role: "assistant", content: "failed" },
+  ] } });
+  const server = await startMockLlm((body) => body.messages[0]?.content?.startsWith("Summarize the following conversation")
+    ? textResponse("Suggested: rewrite unrelated code.")
+    : textResponse("continued"));
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, contextLimit: 2000, session: { dir: sessions, keep: 5 }, projectMap: { enabled: false }, cache: { enabled: false } }));
+  const first = await runCli(["--chat", "--no-stream", `--resume=${id}`], { cwd: dir, input: "/compact\n/continue\n/exit\n" });
+  assert.equal(first.code, 0, first.stderr);
+  assert.match(first.stderr, /use \/continue confirm/i);
+  assert.equal(server.requests.length, 1, "unconfirmed continue must not send a request");
+  const records = await store.list();
+  const newEntry = records.find((entry) => entry.id !== id);
+  const record = await store.load(newEntry.id);
+  assert.equal(record.state.compactionReviewRequired, true);
+  assert.deepEqual(record.state.compactionGoals.instructions, [initial, middle, latest]);
+  for (const text of [initial, middle, latest]) assert.ok(record.state.messages[0].content.includes(text));
+  assert.equal(record.state.messages[1].role, "assistant");
+  assert.match(record.state.messages[1].content, /suggestions are unapproved/);
+  const second = await runCli(["--chat", "--no-stream", `--resume=${newEntry.id}`], { cwd: dir, input: "/handoff\n/continue\n/continue confirm\n/exit\n" });
+  assert.match(second.stdout, /Make the chatbot answer varied questions/);
+  assert.equal(second.code, 0, second.stderr);
+  assert.match(second.stdout, /continued/);
+  assert.equal(server.requests.length, 2);
+  for (const text of [initial, middle, latest]) assert.ok(server.requests[1].body.messages.some((m) => m.content?.includes(text)));
 });
