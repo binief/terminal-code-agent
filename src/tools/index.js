@@ -7,6 +7,7 @@ import { createExecuteCommandTool } from "./shell.js";
 import { createDelegateTool } from "./subagent.js";
 import { createDelegatedReadFileTool } from "./read-delegated.js";
 import { compactTool } from "./compact.js";
+import { createTodoTool } from "./todo.js";
 
 export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./paths.js";
 
@@ -19,15 +20,16 @@ export const TOOL_NAMES = Object.freeze([
   "list_files",
   "execute_command",
   "delegate_to_subagent",
+  "update_todos",
 ]);
 
 /**
- * Create the agent's tool set. There are seven tools in total, grouped into
+ * Create the agent's tool set. The root has eight tools, grouped into
  * the categories: read files, create/edit files, delete files/directories,
- * search, list files, execute commands, and delegate to subagents.
+ * search, list files, execute commands, delegate to subagents, and track todos.
  *
  * `delegate_to_subagent` is only registered when `config.subagent.enabled` is
- * not `false`; with subagents disabled the agent exposes the six remaining
+ * not `false`; with subagents disabled the root agent exposes the seven remaining
  * tools and the model never sees a delegation tool.
  *
  * `read_file` comes in two flavours. When subagents are enabled,
@@ -49,6 +51,7 @@ export const TOOL_NAMES = Object.freeze([
  *     read-only / isolated and may run in parallel;
  *   - `create_or_edit_file`, `delete_path` and `execute_command` mutate the
  *     workspace and always run one at a time, in the model's requested order.
+ *   - `update_todos` changes the session plan and is serialized; it is root-only.
  *
  * @param {{
  *   config: object,
@@ -60,7 +63,7 @@ export const TOOL_NAMES = Object.freeze([
  * }} options  `reportCache`: persistent cache of reader reports (see
  *   src/report-cache.js), used by the delegated read_file only.
  */
-export function createTools({ config, depth = 0, runSubagent, runSubagents, readWithSubagent, reportCache = null, permissions = null }) {
+export function createTools({ config, depth = 0, runSubagent, runSubagents, readWithSubagent, reportCache = null, permissions = null, getTodos, setTodos }) {
   const subagentsEnabled = config.subagent?.enabled !== false;
   const delegateReads =
     subagentsEnabled &&
@@ -79,6 +82,7 @@ export function createTools({ config, depth = 0, runSubagent, runSubagents, read
   if (subagentsEnabled) {
     tools.push(createDelegateTool({ config, depth, runSubagent, runSubagents }));
   }
+  if (depth === 0) tools.push(createTodoTool({ getTodos, setTodos }));
   return config.toolDescriptions === "compact" ? tools.map((tool) => compactTool(tool, config)) : tools;
 }
 

@@ -6,6 +6,7 @@ import { createInterface } from "node:readline/promises";
 
 import { loadConfig, parseShowLines } from "../src/config.js";
 import { createAgent } from "../src/agent.js";
+import { formatTodos } from "../src/tools/todo.js";
 import { ConfigError, LlmError, AgentError, ApprovalInterruptedError } from "../src/errors.js";
 import { summarizeToolCall, summarizeToolError } from "../src/format.js";
 import { createMarkdownStream, renderMarkdown } from "../src/markdown.js";
@@ -35,6 +36,7 @@ const CHAT_HELP = `Commands:
   /load [id]       Restore a saved session (default: the most recent one) and continue chatting in it
   /delegate <task> Run the task through subagents explicitly; separate parallel tasks with " | "
   /tools           List the tools offered to the model (shows whether subagents are enabled)
+  /todo            Show the current session todo list
   /approve [tool]  Show which tools need your approval, or stop asking for one tool this session
   /map             Show the project map pinned for the model (workspace snapshot, rebuilt every prompt)
   /permissions     Show the permissions rules (deny / ask / allow) from the config
@@ -848,6 +850,10 @@ function handleEvent(event, { verbose, output, session }) {
     if (!verbose) return;
   }
   const c = output.c;
+  if (event.type === "todo_update") {
+    output.statusLine(`Todos:\n${formatTodos(event.todos)}`);
+    return;
+  }
   if (verbose) {
     const line = formatEvent(event);
     if (line) output.statusLine(colorVerboseLine(line, c));
@@ -1528,6 +1534,7 @@ async function handleCommand(input, { agent, session, output }) {
           pendingNudge: original.pendingNudge,
           compactionGoals: goals,
           compactionReviewRequired: omitted,
+          ...(original.todos ? { todos: original.todos } : {}),
 
         };
         await store.save({ id: oldId, state: original, model, createdAt: session.sessionCreatedAt, turns: session.turns });
@@ -1615,6 +1622,10 @@ async function handleCommand(input, { agent, session, output }) {
       if (!record && hadConversation) agent.importState(previous); // keep what we had
       return "continue";
     }
+    case "todo":
+    case "todos":
+      output.statusLine(`Todos:\n${formatTodos(agent.todos)}`);
+      return "continue";
     case "tools":
       output.statusLine(describeTools(agent));
       return "continue";

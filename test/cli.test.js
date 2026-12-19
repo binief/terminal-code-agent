@@ -515,7 +515,7 @@ test("CLI /delegate, --delegate and /tools make subagent use explicit and visibl
   const input = ["/tools", "/delegate", "/delegate SUB one | SUB two", "/delegate SUB three", "/exit"].join("\n") + "\n";
   const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input });
   assert.equal(result.code, 0, result.stderr);
-  assert.match(result.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, delegate_to_subagent — subagents enabled \(maxDepth 2, maxConcurrency 4, maxSteps 3\); file reads go through reader subagents\./);
+  assert.match(result.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, delegate_to_subagent, update_todos — subagents enabled \(maxDepth 2, maxConcurrency 4, maxSteps 3\); file reads go through reader subagents\./);
   assert.match(result.stderr, /Usage: \/delegate <task>/);
   assert.match(result.stderr, /· delegate_to_subagent: 2 tasks in parallel|· delegate_to_subagent: .*SUB one/);
   assert.match(result.stderr, /▶ sub-1 \(1\/2\) started .*: SUB one/);
@@ -543,7 +543,7 @@ test("CLI /delegate, --delegate and /tools make subagent use explicit and visibl
   );
   const disabled = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "/tools\n/delegate SUB x\n/exit\n" });
   assert.equal(disabled.code, 0, disabled.stderr);
-  assert.match(disabled.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command — subagents disabled/);
+  assert.match(disabled.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, update_todos — subagents disabled/);
   assert.match(disabled.stderr, /Cannot delegate: subagents are disabled/);
 });
 
@@ -1264,7 +1264,7 @@ test("CLI shows repaired tool calls and the tool-call reminder as short status l
   assert.equal(verbose.code, 0, verbose.stderr);
   assert.match(verbose.stderr, /\[llm\] reply described a tool action without calling a tool; reminded once \(28 chars\): I'll start by reading a\.txt\./);
   assert.match(verbose.stderr, /\[tool\] read_file call repaired: name "Read-File" → read_file, trailing-commas, extra-text/);
-  assert.match(verbose.stderr, /tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command\)/);
+  assert.match(verbose.stderr, /tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, update_todos\)/);
 });
 
 test("CLI: the command policy refuses shell file reads/writes with the right tool named, and the model recovers", async (t) => {
@@ -1827,4 +1827,28 @@ test("/compact preserves middle user requests and requires explicit confirmation
   assert.match(second.stdout, /continued/);
   assert.equal(server.requests.length, 2);
   for (const text of [initial, middle, latest]) assert.ok(server.requests[1].body.messages.some((m) => m.content?.includes(text)));
+});
+
+test("chat shows todo progress and preserves it through compaction, restart, and /new", async (t) => {
+  const dir = await makeTempDir(t);
+  const sessions = path.join(dir, "sessions");
+  const server = await startMockLlm((body) => {
+    if (body.messages[0]?.content?.startsWith("Summarize the following conversation")) return textResponse("Handoff: implement task; tests still pending.");
+    if (body.messages.some((m) => m.role === "tool" && m.name === "update_todos")) return textResponse("plan ready");
+    return toolCallsResponse([{ id: "p1", name: "update_todos", arguments: { todos: [{ task: "Implement task", status: "in_progress" }, { task: "Run tests", status: "pending" }] } }]);
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, session: { dir: sessions, keep: 5 }, projectMap: { enabled: false }, cache: { enabled: false } }));
+  const first = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "implement task\n/todo\n/compact\n/todo\n/exit\n" });
+  assert.equal(first.code, 0, first.stderr);
+  assert.ok((first.stderr.match(/\[in_progress\] Implement task/g) ?? []).length >= 3, first.stderr);
+  const store = createSessionStore({ dir: sessions, workspace: dir, keep: 5 });
+  const entries = await store.list();
+  assert.equal(entries.length, 2);
+  for (const entry of entries) assert.deepEqual((await store.load(entry.id)).state.todos, [{ task: "Implement task", status: "in_progress" }, { task: "Run tests", status: "pending" }]);
+  const compacted = (await Promise.all(entries.map((entry) => store.load(entry.id)))).find((record) => record.state.compactionGoals);
+  const second = await runCli(["--chat", "--no-stream", `--resume=${compacted.id}`], { cwd: dir, input: "/todo\n/new\n/todo\n/exit\n" });
+  assert.equal(second.code, 0, second.stderr);
+  assert.match(second.stderr, /\[in_progress\] Implement task/);
+  assert.match(second.stderr, /No todos\./);
 });
