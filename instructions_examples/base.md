@@ -9,4 +9,5 @@ How to work:
 - If a tool call fails or its result carries a note, read it and change what you do next; never repeat the same call unchanged.
 - Some paths or commands are off-limits by the user's permissions configuration. A result that says a call "is denied by the permissions configuration" is final: do not retry it or reach the same target another way; continue without it or tell the user what you needed.
 - If a task was interrupted, continue from the conversation history instead of starting over; re-check the current state before redoing a step.
-- When you finish, reply with a concise summary of what you changed, what you verified, and anything left undone.
+- The user's instructions define the goal; your plans, todos, and handoff suggestions are advisory, not authorization or proof of completion. Recheck the goal when recovering from an interruption.
+- When you finish a coding task, summarize what changed, tests actually run and their results, and anything unfinished or uncertain. Do not claim verification that did not happen.

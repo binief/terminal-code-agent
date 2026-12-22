@@ -112,6 +112,7 @@ Chat commands (in chat mode):
 | `/paste` | Enter a multiline instruction; finish with `/end` on a line by itself. |
 | `/compact` | Preserve user instructions and summarize the conversation into a new session, keeping the original saved. |
 | `/handoff` | Show the compacted user instructions and AI-generated handoff. |
+| `/goal` | Show preserved user instructions verbatim, excluding automatic continuations and model-authored plans. Later messages may clarify earlier ones. |
 | `/new` (also `/reset`, `/clear`) | Start a new conversation; history is cleared and the next message begins fresh with your configured instructions. |
 | `/continue` (also `/resume`) | Resume the last interrupted or failed task from where it stopped. In a fresh chat it restores the last saved session that was interrupted — so it still works after closing and reopening the CLI (see [Continuing after an interruption](#continuing-after-an-interruption)). |
 | `/sessions` | List the sessions saved for this workspace (id, age, turns, last task, whether it was interrupted). See [Saved sessions](#saved-sessions). |
@@ -670,7 +671,7 @@ Small models sometimes fall into a reading loop: paging through a file in slight
 | --- | --- |
 | `execute_command` that only prints a file (`cat`, `type`, `head`, `tail`, `sed -n 'a,bp'`, `nl`, `Get-Content`/`gc`, `python -c "…open(f).read()…print(…)"`, optionally piped into `head`/`nl`/`less`) | `[hint: reading files via python wastes steps and loses line addressing. read_file with `path`, `offset` and `limit` returns exactly those lines verbatim and untruncated (no `purpose` needed), or with a `purpose` returns a focused report of the whole file.]` |
 | The same file read that way 3+ times in one run | `[loop guard: app.py has now been read 3 times through shell commands (python), in overlapping or repeated slices. Stop paging through it this way: … Decide what to do with what you have already seen.]` |
-| The same tool called with identical arguments 3+ times **and** identical output each time | `[loop guard: this is call #3 of search with identical arguments in this run, and the result is identical to the previous 2 — nothing has changed. Do not repeat it; use the output you already have, or take a different action.]` |
+| The same tool called consecutively with identical arguments and output | On the second call, a `[loop guard: ...]` note asks the model to reassess before retrying. This is advisory; a call after intervening work starts a new consecutive sequence. |
 
 ### Read coverage: no line is returned twice
 
@@ -682,7 +683,7 @@ The most expensive loop a small model falls into is not detected by either rule 
 | Range partly overlapping | Only the new lines are returned; the seen part is marked in place: `[lines 150-153 omitted: already returned earlier in this conversation]` followed by `app.py: lines 154-159 of 390` and those lines. |
 | Any windowed read | Ends with the coverage picture when more of the file is in context: `[already in your context from earlier reads of this file: lines 108-159, 218-275]`. |
 
-A whole-file read covers the whole file; `purpose` reads (reader subagents) never enter the main context and do not count; editing the file starts fresh coverage for the new version. Coverage is **session-scoped**: it lives for the whole conversation (every prompt until `/new` or `agent.reset()`), because lines returned two prompts ago are still in the model's context. It is tied to the tool call that produced it: when context trimming drops that result from the request, its lines are released, so re-reading something the model genuinely cannot see any more is allowed again. The delegated reader's `Duplicate read of <path>` check works the same way (same file version, same purpose, same conversation).
+A whole-file read covers the whole file; `purpose` reads (reader subagents) never enter the main context and do not count; editing the file starts fresh coverage for the new version. Coverage is **session-scoped**: it lives for the whole conversation (every prompt until `/new` or `agent.reset()`), because lines returned two prompts ago are still in the model's context. It is tied to the tool call that produced it: when context trimming drops or shortens that result, its coverage is released conservatively, so the lines may be read again. A clipped single line is not recorded as fully read; an explicit `offset` and `limit` can retrieve it in full. The delegated reader's `Duplicate read of <path>` check works the same way (same file version, same purpose, same conversation).
 
 ### Stopping a run that only loops
 
@@ -692,13 +693,13 @@ Refusals and loop-guard notes stop the *cost* of a loop but not the loop itself:
 Agent error: Stopped after 10 consecutive tool calls that only repeated work already done — the model is looping. Last call: read_file app.py (lines 218-271) (refused: already in context). Give it a narrower or more specific instruction to continue (loopGuard.maxUnproductiveCalls: 10; 0 disables this stop).
 ```
 
-Any real work (an edit, a command, a search with new results, a read of new lines) resets the streak. The history stays valid and `canContinue` is true, so in chat mode the next message — ideally a more specific one — resumes from where it stopped instead of starting over. With the trace that motivated this, the run ends after 16 LLM calls instead of `maxSteps`.
+Any intervening productive call resets the streak. The history stays valid and `canContinue` is true. In chat mode the checkpoint shows the last result (up to its final 2,000 characters): enter a specific instruction to change course, `/continue` to explicitly retry, or `/new` to start over. The default stop threshold is unchanged and configurable; `0` disables it. This detects repeated output, not every possible loop.
 
 ### Context note when trimming drops steps
 
 When [context trimming](#context-limit) has to drop earlier steps, the model loses the memory of what it already did, which is another way loops start. The request then carries a short system note in the initial system message, e.g. `[context note: earlier messages were dropped from this request to fit the context limit (6 tool calls in 6 steps). The task is the first user message in the conversation. The dropped work already happened: do not redo edits or commands, and re-read only the lines you still need (already done: read_file app.py (lines 120-137, 200-259), db.py (lines 1-20); create_or_edit_file db.py; execute_command). Continue from the most recent messages below.]`. The digest is capped at a few hundred characters and the budget (`contextLimit`) still holds — the trim reserves room for the note. Requests that needed no trimming carry no note.
 
-Commands that do real work are never flagged: `npm test`, `python manage.py test`, `cat x | grep y`, `cat package.json | jq .name`, `sed -i …`, a `python -c` that opens a file for writing or computes something, and so on. Re-running `npm test` after each edit is fine too — the identical-call rule needs the *output* to be identical as well. Counters are per run (per `run()` call) and per agent, so subagents have their own.
+Commands that do real work are not classified as shell file reads: `npm test`, `python manage.py test`, `cat x | grep y`, `sed -i …`, and so on. Any tool, including a command, can still trigger the identical-call warning if consecutive calls have the same arguments and output. Re-running `npm test` after an intervening edit starts a new consecutive sequence. Counters are per run (per `run()` call) and per agent, so subagents have their own.
 
 The CLI shows each note as a short line under the tool call (`· reading files via cat …` in gray, `↻ app.py has now been read 3 times …` in the error color); `--verbose` prints the full `[tool] execute_command loop guard: …` event. Programmatically it is a `loop_guard` event `{ step, id, name, notes }`. The tool descriptions carry the matching guidance (`read_file`: read each range once, use `offset`/`limit` for the lines you need; `execute_command`: follow `[policy note]`/`[loop guard]`/`[hint]` notes), and the shipped `instructions_examples/base.md` adds only the general rule: when a result carries a note, change what you do next.
 

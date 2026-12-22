@@ -42,12 +42,16 @@ test("call ledger flags identical repeated calls with identical output, but not 
   const ledger = createCallLedger();
   const call = { name: "search", arguments: { pattern: "foo", path: "src" }, ok: true, output: "no matches" };
   assert.deepEqual(ledger.record(call), []);
-  assert.deepEqual(ledger.record(call), []);
+  const second = ledger.record(call);
+  assert.match(second[0], /^\[loop guard: this is call #2 of search with identical arguments in this run, and the result is identical to the previous 1/);
   const third = ledger.record({ ...call, arguments: { path: "src", pattern: "foo" } }); // key order does not matter
   assert.equal(third.length, 1);
-  assert.match(third[0], /^\[loop guard: this is call #3 of search with identical arguments in this run, and the result is identical to the previous 2/);
-  assert.match(third[0], /Do not repeat it/);
-  assert.equal(IDENTICAL_CALL_THRESHOLD, 2);
+  assert.match(third[0], /Reassess before retrying/);
+  assert.equal(IDENTICAL_CALL_THRESHOLD, 1);
+
+  // Intervening work can make a repeat legitimate even if the output matches.
+  ledger.record({ name: "create_or_edit_file", arguments: { path: "x" }, ok: true, output: "changed" });
+  assert.deepEqual(ledger.record(call), []);
 
   // Re-running a command whose output changes (tests after an edit) is fine.
   const fresh = createCallLedger();

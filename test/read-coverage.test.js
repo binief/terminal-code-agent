@@ -278,3 +278,76 @@ test("loopGuard configuration is validated", async (t) => {
   await assert.rejects(load({ maxUnproductiveCalls: -1 }), /loopGuard\.maxUnproductiveCalls must be an integer between 0 and 10000/);
   await assert.rejects(load({ maxUnproductiveCalls: "5" }), /loopGuard\.maxUnproductiveCalls must be an integer/);
 });
+
+test("a context-shortened read releases coverage even when no messages are dropped", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "long.txt"), `first ${"x".repeat(5000)}\nsecond ${"y".repeat(5000)}\n`, "utf8");
+  const steps = [
+    [{ id: "read", name: "read_file", arguments: { path: "long.txt", offset: 1, limit: 2 } }],
+    [{ id: "again", name: "read_file", arguments: { path: "long.txt", offset: 2, limit: 1 } }],
+  ];
+  const server = await startMockLlm((body, i) => i < steps.length ? toolCallsResponse(steps[i]) : textResponse("done"));
+  t.after(() => server.close());
+  const config = await resolveConfig(
+    { llm: { url: server.url, model: "m", stream: false }, workspace: dir, contextLimit: 500, instructions: [], projectMap: { enabled: false }, cache: { enabled: false } },
+    { baseDir: dir },
+  );
+  const results = [];
+  const trims = [];
+  const agent = createAgent({ config, onEvent: (e) => { if (e.type === "tool_result") results.push(e); if (e.type === "context_trimmed") trims.push(e); } });
+  assert.equal(await agent.run("inspect long.txt"), "done");
+  assert.ok(trims.some((e) => e.truncated && e.dropped === 0));
+  assert.ok(results[1].ok, results[1].output);
+  assert.match(results[1].output, /second y+/);
+  const visible = server.requests[1].body.messages.find((m) => m.role === "tool" && m.tool_call_id === "read");
+  assert.ok(visible && !visible.content.includes("second y"));
+});
+
+test("coverage retains complete results and distinguishes reused tool call ids", async (t) => {
+  const dir = await makeTempDir(t);
+  const config = await resolveConfig({ llm: { url: "http://127.0.0.1:1/v1", model: "m" }, workspace: dir, projectMap: { enabled: false }, cache: { enabled: false } }, { baseDir: dir });
+  const agent = createAgent({ config });
+  agent.messages = [
+    { role: "tool", tool_call_id: "same", content: "older complete" },
+    { role: "tool", tool_call_id: "same", content: "newer complete" },
+  ];
+  agent._toolCallKeys = [{ id: "same", key: "older" }, { id: "same", key: "newer" }];
+  assert.deepEqual([...agent._coverageKeysFor(agent.messages)], ["newer", "older"]);
+  assert.deepEqual([...agent._coverageKeysFor([{ role: "tool", tool_call_id: "same", content: "newer clipped" }])], []);
+  assert.deepEqual([...agent._coverageKeysFor([agent.messages[1]])], ["newer"]);
+});
+
+test("clipped lines remain readable as exact ranges in both reader modes", async (t) => {
+  const workspace = await makeTempDir(t);
+  const line = "x".repeat(800);
+  await fs.writeFile(path.join(workspace, "long.txt"), `${line}\nnext\n`, "utf8");
+  for (const delegated of [false, true]) {
+    const tools = createTools({
+      config: toolConfig(workspace, { maxToolOutputChars: 200, contextLimit: 50000, instructionsText: "", subagent: { maxDepth: 1, maxSteps: 3, contextLimit: 50000, enabled: delegated, delegateReads: delegated } }),
+      ...(delegated ? { runSubagent: async () => "", readWithSubagent: async () => "report" } : {}),
+    });
+    assert.equal(Boolean(tools.find((tool) => tool.name === "read_file").delegated), delegated);
+    const coverage = createReadCoverage();
+    const open = await runTool(tools, "read_file", { path: "long.txt", offset: 1 }, { coverage, callId: "open" });
+    assert.ok(open.ok, open.output);
+    assert.match(open.output, /was clipped; use offset=1 and limit=1/);
+    const exact = await runTool(tools, "read_file", { path: "long.txt", offset: 1, limit: 1 }, { coverage, callId: "exact" });
+    assert.ok(exact.ok, exact.output);
+    assert.ok(exact.output.includes(line));
+    const repeat = await runTool(tools, "read_file", { path: "long.txt", offset: 1, limit: 1 }, { coverage, callId: "repeat" });
+    assert.equal(repeat.code, "repeat");
+  }
+});
+
+test("user instructions exclude model handoffs and automatic continuations, including after compaction", async (t) => {
+  const dir = await makeTempDir(t);
+  const config = await resolveConfig({ llm: { url: "http://127.0.0.1:1/v1", model: "m" }, workspace: dir, projectMap: { enabled: false }, cache: { enabled: false } }, { baseDir: dir });
+  const agent = createAgent({ config });
+  agent.importState({ version: 1, messages: [
+    { role: "user", content: "Preserved original instructions" },
+    { role: "assistant", content: "Unapproved suggestion: rewrite everything" },
+    { role: "user", content: "Continue the interrupted work from where it stopped." },
+    { role: "user", content: "Do not change the API" },
+  ], compactionGoals: { instructions: ["Fix cancellation", "Preserve the database"] } });
+  assert.deepEqual(agent.userInstructions, ["Fix cancellation", "Preserve the database", "Do not change the API"]);
+});

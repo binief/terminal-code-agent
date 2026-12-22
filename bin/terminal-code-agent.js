@@ -36,7 +36,8 @@ const CHAT_HELP = `Commands:
   /load [id]       Restore a saved session (default: the most recent one) and continue chatting in it
   /delegate <task> Run the task through subagents explicitly; separate parallel tasks with " | "
   /tools           List the tools offered to the model (shows whether subagents are enabled)
-  /todo            Show the current session todo list
+  /goal            Show verbatim user instructions for this conversation
+  /todo            Show the advisory session todo list
   /approve [tool]  Show which tools need your approval, or stop asking for one tool this session
   /map             Show the project map pinned for the model (workspace snapshot, rebuilt every prompt)
   /permissions     Show the permissions rules (deny / ask / allow) from the config
@@ -1371,6 +1372,14 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
       return { ok: false, aborted: true, error };
     }
     output.errorLine(`${describeError(error)}${resumeHint}`);
+    if (error?.code === "ERR_AGENT_LOOP" && session.chat) {
+      const lastResult = agent.messages.findLast((message) => message.role === "tool");
+      if (typeof lastResult?.content === "string") {
+        const tail = lastResult.content.slice(-2000);
+        output.statusLine(`Last tool result${tail.length < lastResult.content.length ? " (last 2000 characters)" : ""}:\n${tail}`);
+      }
+      output.statusLine("Stopped for review. Type a specific instruction to change course, /continue to explicitly retry, or /new to start over.");
+    }
     return { ok: false, aborted: false, error };
   } finally {
     output.waitingStop();
@@ -1490,6 +1499,13 @@ async function handleCommand(input, { agent, session, output }) {
     case "help":
       output.writeText(`${CHAT_HELP}\n`);
       return "continue";
+    case "goal": {
+      const instructions = agent.userInstructions;
+      output.writeText(instructions.length
+        ? `User instructions (verbatim; later messages may clarify earlier ones):\n\n${instructions.map((text, i) => `--- User instruction ${i + 1} ---\n${text}`).join("\n\n")}\n`
+        : "No preserved user instructions. For a legacy handoff, load the original session.\n");
+      return "continue";
+    }
     case "handoff": {
       const state = agent.exportState();
       const first = state.messages.find((message) => message.role === "user");
