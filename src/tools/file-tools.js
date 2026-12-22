@@ -58,11 +58,12 @@ export function formatReadOutput(contentLines, { firstLineNo, totalLines, maxCha
   // Even the first line plus the marker does not fit: clip the first line and say so.
   const lineNo = firstLineNo;
   const line = contentLines[0] ?? "";
-  const clippedMarker = `\n\n[read_file: line ${lineNo} of ${totalLines} is ${line.length} chars and was clipped; ${nextHint(lineNo)}]`;
+  const clippedMarker = `\n\n[read_file: line ${lineNo} of ${totalLines} is ${line.length} chars and was clipped; use offset=${lineNo} and limit=1 to read it in full${lineNo < totalLines ? `; then continue with offset=${lineNo + 1}` : ""}]`;
   const room = Math.max(0, maxChars - clippedMarker.length);
   return {
     text: line.slice(0, room) + clippedMarker,
     truncated: true,
+    clipped: true,
     lines: 1,
     nextOffset: lineNo < totalLines ? lineNo + 1 : null,
   };
@@ -205,7 +206,7 @@ export function createReadFileTool({ config }) {
           });
         }
       }
-      if (hasWindow && state.last && !coverage) {
+      if (hasWindow && state.last && !coverage && !(state.last.clipped && limitRaw !== undefined)) {
         const reqFirst = start + 1;
         const reqLast = limitRaw !== undefined ? Math.min(start + limitRaw, totalLines) : totalLines;
         const { first, last, next, truncated } = state.last;
@@ -263,11 +264,11 @@ export function createReadFileTool({ config }) {
         // not an overlap error (it may re-check a region). A truncated
         // whole-file read leaves a continuation point.
         state.last = formatted.truncated && formatted.nextOffset !== null
-          ? { first: shownFirst, last: shownLast, next: formatted.nextOffset, truncated: true }
+          ? { first: shownFirst, last: shownLast, next: formatted.nextOffset, truncated: true, clipped: formatted.clipped === true }
           : null;
       } else {
         state.last = shownLines > 0
-          ? { first: shownFirst, last: shownLast, next: formatted.nextOffset, truncated: formatted.truncated }
+          ? { first: shownFirst, last: shownLast, next: formatted.nextOffset, truncated: formatted.truncated, clipped: formatted.clipped === true }
           : null;
       }
 
@@ -289,8 +290,8 @@ export function createReadFileTool({ config }) {
           }
           return pieces.join("\n") + coverageNote(coverage.ranges(fileKey), all[0].r[0], all.at(-1).r[1]);
         }
-        if (shownLines > 0) coverage.record({ fileKey, first: shownFirst, last: shownLast, callId: options?.callId });
-        const note = hasWindow && shownLines > 0 ? coverageNote(coverage.ranges(fileKey), shownFirst, shownLast) : "";
+        if (shownLines > 0 && !formatted.clipped) coverage.record({ fileKey, first: shownFirst, last: shownLast, callId: options?.callId });
+        const note = hasWindow && shownLines > 0 && !formatted.clipped ? coverageNote(coverage.ranges(fileKey), shownFirst, shownLast) : "";
         if (!formatted.truncated && !hasWindow) return text;
         return formatted.text + note;
       }

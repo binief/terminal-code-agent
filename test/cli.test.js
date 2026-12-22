@@ -1852,3 +1852,22 @@ test("chat shows todo progress and preserves it through compaction, restart, and
   assert.match(second.stderr, /\[in_progress\] Implement task/);
   assert.match(second.stderr, /No todos\./);
 });
+
+test("CLI loop checkpoint shows the last result and permits explicit retry; goal shows user requests only", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body, index) => index < 3
+    ? toolCallsResponse([{ id: `cmd${index}`, name: "execute_command", arguments: { command: "echo failing-check && exit 1" } }])
+    : textResponse("reviewed"));
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ projectMap: { enabled: false }, loopGuard: { maxUnproductiveCalls: 2 }, llm: { url: server.url, model: "m", stream: false } }));
+  const result = await runCli(["--chat", "--no-stream", "--no-session"], { cwd: dir, input: "fix cancellation\n/goal\n/continue\n/goal\n/exit\n" });
+  assert.equal(result.code, 0, result.stderr);
+  const all = result.stdout + result.stderr;
+  assert.match(all, /Stopped for review/);
+  assert.match(all, /Last tool result[\s\S]*failing-check/);
+  assert.match(all, /\/continue to explicitly retry/);
+  assert.match(all, /--- User instruction 1 ---\nfix cancellation/);
+  assert.doesNotMatch(all, /--- User instruction 2 ---/);
+  assert.match(result.stdout, /reviewed/);
+  assert.equal(server.requests.length, 4);
+});

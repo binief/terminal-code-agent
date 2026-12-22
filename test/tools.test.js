@@ -120,6 +120,7 @@ test("read_file returns whole files and truncates on line boundaries with a cont
   const clipped = await read.execute({ path: "oneline.txt" });
   assert.match(clipped, /line 1 of 1 is 500 chars and was clipped/);
   assert.ok(clipped.startsWith("a".repeat(50)));
+  assert.equal(await read.execute({ path: "oneline.txt", offset: 1, limit: 1 }), "a".repeat(500));
 
   // Offset past the end of the file is a clear error.
   await assert.rejects(() => read.execute({ path: "big.txt", offset: 200 }), /past the end of file: big.txt has 50 lines/);

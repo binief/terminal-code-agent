@@ -303,7 +303,7 @@ export function createDelegatedReadFileTool({ config, readWithSubagent, reportCa
     });
     const last = start + formatted.lines;
     let note = "";
-    if (coverage && formatted.lines > 0) {
+    if (coverage && formatted.lines > 0 && !formatted.clipped) {
       coverage.record({ fileKey, first: start + 1, last, callId });
       note = coverageNote(coverage.ranges(fileKey), start + 1, last);
     }

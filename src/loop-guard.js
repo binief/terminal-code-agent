@@ -21,9 +21,8 @@
 import { createReadCoverage } from "./read-coverage.js";
 import { summarizeToolCall } from "./format.js";
 
-// Repeats of an identical call *and* identical output needed before a note
-// is attached (the third identical call gets the first note).
-export const IDENTICAL_CALL_THRESHOLD = 2;
+// Warn on the second consecutive identical call with the same result.
+export const IDENTICAL_CALL_THRESHOLD = 1;
 // Shell reads of the same file before the hint becomes an explicit warning.
 export const SHELL_READ_WARN_THRESHOLD = 3;
 
@@ -141,6 +140,7 @@ export function createCallLedger({ delegatedReads = false, coverage = createRead
   const calls = new Map(); // name + canonical args -> { count, lastOutput, sameOutput }
   const shellReads = new Map(); // normalized path -> count
   let unproductiveStreak = 0;
+  let lastKey = null;
   let lastUnproductive = null; // { name, summary, reason }
 
   const readFileHint = delegatedReads
@@ -153,16 +153,17 @@ export function createCallLedger({ delegatedReads = false, coverage = createRead
      * @param {{ name: string, arguments: object, ok: boolean, output: string }} call
      * @returns {string[]} notes (each a bracketed one-liner)
      */
-    record({ name, arguments: args, ok, output, code }) {
+    record({ name, arguments: args, ok, output, code, parallel = false }) {
       const notes = [];
 
       const key = `${name}\u0000${canonicalArguments(args)}`;
       const entry = calls.get(key) ?? { count: 0, lastOutput: null, sameOutput: 0 };
       entry.count += 1;
-      if (entry.lastOutput !== null && entry.lastOutput === output) entry.sameOutput += 1;
+      if (!parallel && lastKey === key && entry.lastOutput !== null && entry.lastOutput === output) entry.sameOutput += 1;
       else entry.sameOutput = 0;
       entry.lastOutput = output;
       calls.set(key, entry);
+      lastKey = parallel ? null : key;
 
       // Unproductive = a repeat of work already done: an identical call with
       // an identical result, or a read refused because its lines (or its
@@ -184,7 +185,7 @@ export function createCallLedger({ delegatedReads = false, coverage = createRead
       if (entry.sameOutput >= IDENTICAL_CALL_THRESHOLD) {
         notes.push(
           `[loop guard: this is call #${entry.count} of ${name} with identical arguments in this run, and the result is identical to the previous ${entry.sameOutput} — ` +
-            "nothing has changed. Do not repeat it; use the output you already have, or take a different action.]",
+            "the result has not changed. Reassess before retrying; use the output you already have or take a different action.]",
         );
       }
 

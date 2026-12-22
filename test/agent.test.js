@@ -1322,16 +1322,16 @@ test("agent appends loop-guard notes to tool results: shell file reads and ident
   assert.match(toolMessages[1], /\[hint: reading files via head/);
   // 3rd read of the same file: explicit warning.
   assert.match(toolMessages[2], /\[loop guard: app\.py has now been read 3 times through shell commands \(cat\)[^\]]*Stop paging through it this way/);
-  // Identical searches with identical results: the third one is flagged.
+  // Identical consecutive searches with identical results: the second is flagged.
   assert.ok(!toolMessages[3].includes("[loop guard"));
-  assert.ok(!toolMessages[4].includes("[loop guard"));
+  assert.match(toolMessages[4], /\[loop guard: this is call #2 of search/);
   assert.match(toolMessages[5], /\[loop guard: this is call #3 of search with identical arguments in this run, and the result is identical to the previous 2/);
   // The model sees the notes in its next request.
   const lastRequest = requests.at(-1);
   assert.ok(lastRequest.messages.some((m) => m.role === "tool" && /loop guard: this is call #3 of search/.test(m.content)));
   // Events let the CLI show what happened.
   const guard = events.filter((e) => e.type === "loop_guard");
-  assert.deepEqual(guard.map((e) => e.name), ["execute_command", "execute_command", "execute_command", "search"]);
+  assert.deepEqual(guard.map((e) => e.name), ["execute_command", "execute_command", "execute_command", "search", "search"]);
   assert.equal(guard.at(-1).step, 6);
 
   // The ledger is per run: a new run starts counting afresh.
