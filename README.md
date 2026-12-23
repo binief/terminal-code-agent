@@ -741,6 +741,34 @@ Reader subagents (see [Reads through subagents](#reads-through-subagents)) answe
 - **Outside the workspace.** Nothing is written into the project. Reports live under `cache.dir` (default `~/.config/terminal-code-agent/cache`, or `%APPDATA%\\terminal-code-agent\\cache` on Windows; `TERMINAL_CODE_AGENT_CONFIG_DIR` moves the whole config dir), one sub-directory per workspace (`<basename>-<hash of the absolute path>/index.json` + one JSON file per report). Entries are evicted least-recently-used beyond `cache.maxBytes` (50 MB) or after `cache.maxAgeDays` (30) without a hit; a directory that cannot be read or written disables the cache for the session with one `report_cache { action: "disabled" }` event — never an error.
 - **Managing it.** `terminal-code-agent cache status` shows the location, size, and per-workspace counts; `terminal-code-agent cache clear` deletes everything (reports are rebuilt on demand). `--no-cache` skips reading and writing for one run; `cache.enabled: false` turns it off; `--verbose` shows `[cache] hit|store|stale <path> (<purpose>)` lines. Events: `report_cache { action: "hit" | "store" | "stale" | "disabled", path, purpose, revalidated? }`.
 
+## Persistent task status
+
+For multi-day work, the root agent can use `update_task_status` to save a concise Markdown handoff after meaningful progress. A fresh prompt reads the saved status automatically and sends it as **untrusted, potentially stale data**, not as instructions; the model should use it only when relevant and verify the current branch, working tree, and relevant files. The tool description asks the model to update it, but model tool use is not guaranteed: ask it to save a handoff before ending a session and verify it with `/status`. Interruptions, failures, or models that do not call the tool may leave an older handoff. The model is instructed not to overwrite an unrelated task without direction, but this is not enforced; review and explicitly direct replacement when changing tasks.
+
+The file lives at `~/.config/terminal-code-agent/task-status/<workspace-id>/TASK_STATUS.md` (under the user config directory, respecting `TERMINAL_CODE_AGENT_CONFIG_DIR` and platform conventions). This is a **separate sibling** of the default report cache: disabling or clearing report cache does not disable or remove handoffs. If a custom `cache.dir` overlaps the status directory, `cache clear` refuses to run. There is one handoff per absolute workspace path, shared across branches and sessions; `/new` does not clear it. The file is local, not committed or synchronized, and may contain sensitive project information: do not save secrets. Remove or edit it manually when it is no longer needed. Writes replace the complete file atomically; concurrent sessions can overwrite each other (last writer wins).
+
+The maximum is 12,000 UTF-8 bytes. If a status is too large for the current context, the CLI warns and does not inject it; shorten it and retry. Read/write errors are reported rather than silently claiming a saved handoff. A suggested template:
+
+```markdown
+# Task status
+Updated: <UTC date/time>    Branch / baseline: <branch and commit>
+Task: <goal>
+## Current state
+<Where work stopped; uncommitted changes if any.>
+## Completed and verified
+- <Work or analysis and evidence.>
+## Next steps
+- [ ] <Specific next action and validation.>
+## Relevant files
+- `path`: <why it matters>
+## Decisions and constraints
+- <User requirements and decisions.>
+## Blockers and open questions
+- <Blocker or None.>
+## Verification
+- `<command>` — <result and date>; not yet verified: <checks>.
+```
+
 ## Small models
 
 Local 7B–14B models (`qwen2.5-coder:7b`, …) lose the thread in long contexts, mis-format tool calls and follow a few concrete rules far better than many abstract ones. The agent has four aids for them, all usable with any model, plus a ready-made profile:

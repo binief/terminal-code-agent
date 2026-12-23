@@ -9,6 +9,7 @@ import { createDelegatedReadFileTool } from "./read-delegated.js";
 import { compactTool } from "./compact.js";
 import { createTodoTool } from "./todo.js";
 import { createProcessManager, createManageProcessTool } from "./process-manager.js";
+import { createTaskStatusTool } from "../task-status.js";
 
 export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./paths.js";
 
@@ -23,12 +24,12 @@ export const TOOL_NAMES = Object.freeze([
   "delegate_to_subagent",
   "update_todos",
   "manage_process",
+  "update_task_status",
 ]);
 
 /**
- * Create the agent's tool set. The root has nine tools, grouped into
- * the categories: read files, create/edit files, delete files/directories,
- * search, list files, execute commands, delegate, track todos, and manage processes.
+ * Create the agent's tool set: file operations, search, commands, delegation,
+ * todos, process management, and (when a store is supplied) task handoffs.
  *
  * `delegate_to_subagent` is only registered when `config.subagent.enabled` is
  * not `false`; with subagents disabled the root agent exposes the eight remaining
@@ -65,7 +66,7 @@ export const TOOL_NAMES = Object.freeze([
  * }} options  `reportCache`: persistent cache of reader reports (see
  *   src/report-cache.js), used by the delegated read_file only.
  */
-export function createTools({ config, depth = 0, runSubagent, runSubagents, readWithSubagent, reportCache = null, permissions = null, getTodos, setTodos, processManager }) {
+export function createTools({ config, depth = 0, runSubagent, runSubagents, readWithSubagent, reportCache = null, permissions = null, getTodos, setTodos, processManager, taskStatus }) {
   const managed = depth === 0 ? (processManager ?? createProcessManager({ workspace: config.workspace })) : null;
   const subagentsEnabled = config.subagent?.enabled !== false;
   const delegateReads =
@@ -88,6 +89,7 @@ export function createTools({ config, depth = 0, runSubagent, runSubagents, read
   if (depth === 0) {
     tools.push(createTodoTool({ getTodos, setTodos }));
     tools.push(createManageProcessTool(managed));
+    if (taskStatus) tools.push(createTaskStatusTool(taskStatus));
   }
   return config.toolDescriptions === "compact" ? tools.map((tool) => compactTool(tool, config)) : tools;
 }

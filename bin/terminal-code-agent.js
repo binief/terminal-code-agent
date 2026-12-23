@@ -11,6 +11,7 @@ import { ConfigError, LlmError, AgentError, ApprovalInterruptedError } from "../
 import { summarizeToolCall, summarizeToolError } from "../src/format.js";
 import { createMarkdownStream, renderMarkdown } from "../src/markdown.js";
 import { clearCacheDir, inspectCacheDir } from "../src/report-cache.js";
+import { assertCacheSeparate } from "../src/task-status.js";
 import {
   createCopilotAuth,
   createCredentialStore,
@@ -30,6 +31,7 @@ const CHAT_HELP = `Commands:
   /paste           Enter multiline text; finish with /end on its own line
   /compact         Summarize this conversation into a new saved session
   /handoff         Show the compacted instructions and handoff for review
+  /status          Show the persistent workspace task status and its path
   /new             Start a new conversation (clears history; also /reset, /clear)
   /continue [confirm] Resume interrupted work (confirm after reviewing an incomplete compaction)
   /sessions        List the saved sessions of this workspace (chats are saved after every turn)
@@ -737,6 +739,7 @@ function formatEvent(event) {
 
 function handleEvent(event, { verbose, output, session }) {
   const topLevel = event.agentDepth === undefined;
+  if (event.type === "task_status_error") output.errorLine(`Task status: ${event.error}`);
   // Waiting indicator: from the moment a request is sent until the first
   // byte of its answer (delta, reasoning, response, or retry notice).
   if (event.type === "llm_request") {
@@ -1089,6 +1092,7 @@ async function runCacheCommand(action, options, output) {
   const dir = config.cache.dir;
   const size = (bytes) => (bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`);
   if (action === "clear") {
+    await assertCacheSeparate(dir);
     const removed = await clearCacheDir(dir);
     output.writeText(`Cleared ${removed.entries} cached report${removed.entries === 1 ? "" : "s"} (${size(removed.bytes)}) for ${removed.workspaces.length} workspace${removed.workspaces.length === 1 ? "" : "s"} from ${tildify(dir)}.\n`);
     return 0;
@@ -1532,6 +1536,13 @@ async function handleCommand(input, { agent, session, output }) {
       output.writeText(instructions.length
         ? `User instructions (verbatim; later messages may clarify earlier ones):\n\n${instructions.map((text, i) => `--- User instruction ${i + 1} ---\n${text}`).join("\n\n")}\n`
         : "No preserved user instructions. For a legacy handoff, load the original session.\n");
+      return "continue";
+    }
+    case "status": {
+      try {
+        const status = await agent.taskStatus.read();
+        output.writeText(`Task status: ${agent.taskStatus.file}\n${status ? `\n${status}\n` : "No saved task status for this workspace.\n"}`);
+      } catch (error) { output.errorLine(`Cannot read task status: ${error.message}`); }
       return "continue";
     }
     case "handoff": {
