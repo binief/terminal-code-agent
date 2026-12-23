@@ -515,7 +515,7 @@ test("CLI /delegate, --delegate and /tools make subagent use explicit and visibl
   const input = ["/tools", "/delegate", "/delegate SUB one | SUB two", "/delegate SUB three", "/exit"].join("\n") + "\n";
   const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input });
   assert.equal(result.code, 0, result.stderr);
-  assert.match(result.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, delegate_to_subagent, update_todos — subagents enabled \(maxDepth 2, maxConcurrency 4, maxSteps 3\); file reads go through reader subagents\./);
+  assert.match(result.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, delegate_to_subagent, update_todos, manage_process — subagents enabled \(maxDepth 2, maxConcurrency 4, maxSteps 3\); file reads go through reader subagents\./);
   assert.match(result.stderr, /Usage: \/delegate <task>/);
   assert.match(result.stderr, /· delegate_to_subagent: 2 tasks in parallel|· delegate_to_subagent: .*SUB one/);
   assert.match(result.stderr, /▶ sub-1 \(1\/2\) started .*: SUB one/);
@@ -543,7 +543,7 @@ test("CLI /delegate, --delegate and /tools make subagent use explicit and visibl
   );
   const disabled = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "/tools\n/delegate SUB x\n/exit\n" });
   assert.equal(disabled.code, 0, disabled.stderr);
-  assert.match(disabled.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, update_todos — subagents disabled/);
+  assert.match(disabled.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, update_todos, manage_process — subagents disabled/);
   assert.match(disabled.stderr, /Cannot delegate: subagents are disabled/);
 });
 
@@ -1264,7 +1264,7 @@ test("CLI shows repaired tool calls and the tool-call reminder as short status l
   assert.equal(verbose.code, 0, verbose.stderr);
   assert.match(verbose.stderr, /\[llm\] reply described a tool action without calling a tool; reminded once \(28 chars\): I'll start by reading a\.txt\./);
   assert.match(verbose.stderr, /\[tool\] read_file call repaired: name "Read-File" → read_file, trailing-commas, extra-text/);
-  assert.match(verbose.stderr, /tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, update_todos\)/);
+  assert.match(verbose.stderr, /tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, update_todos, manage_process\)/);
 });
 
 test("CLI: the command policy refuses shell file reads/writes with the right tool named, and the model recovers", async (t) => {
@@ -1870,4 +1870,35 @@ test("CLI loop checkpoint shows the last result and permits explicit retry; goal
   assert.doesNotMatch(all, /--- User instruction 2 ---/);
   assert.match(result.stdout, /reviewed/);
   assert.equal(server.requests.length, 4);
+});
+
+test("CLI stops managed background processes when a one-shot run ends", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "server.cjs"), "setInterval(() => {}, 1000);\n");
+  const server = await startMockLlm((body, index) => index === 0
+    ? toolCallsResponse([{ id: "start", name: "execute_command", arguments: { command: "node server.cjs", background: true } }])
+    : textResponse("done"));
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, projectMap: { enabled: false }, cache: { enabled: false } }));
+  const result = await runCli(["--once", "start a server"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  const toolResult = server.requests[1].body.messages.find((m) => m.role === "tool");
+  const started = JSON.parse(toolResult.content);
+  assert.ok(started.pid > 0);
+  assert.throws(() => process.kill(started.pid, 0), (error) => error.code === "ESRCH");
+});
+
+test("CLI lists and stops managed processes without a model call", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "server.cjs"), "setInterval(() => {}, 1000);\n");
+  const server = await startMockLlm((body, index) => index === 0
+    ? toolCallsResponse([{ id: "start", name: "execute_command", arguments: { command: "node server.cjs", background: true } }])
+    : textResponse("started"));
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, projectMap: { enabled: false }, cache: { enabled: false } }));
+  const result = await runCli(["--chat", "--no-stream", "--no-session"], { cwd: dir, input: "start a server\n/processes\n/stop_process process-1\n/processes\n/exit\n" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /process-1: running — node server\.cjs/);
+  assert.match(result.stderr, /process-1: exited/);
+  assert.equal(server.requests.length, 2);
 });

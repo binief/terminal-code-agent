@@ -354,6 +354,7 @@ test("agent passes tool definitions with the available tools on every request", 
     "delete_path",
     "execute_command",
     "list_files",
+    "manage_process",
     "read_file",
     "search",
     "update_todos",
@@ -892,12 +893,12 @@ test("subagent.enabled: false removes the delegation tool and disables runSubage
   const agent = createAgent({ config });
   assert.deepEqual(
     agent.tools.map((tool) => tool.name),
-    ["read_file", "create_or_edit_file", "delete_path", "search", "list_files", "execute_command", "update_todos"],
+    ["read_file", "create_or_edit_file", "delete_path", "search", "list_files", "execute_command", "update_todos", "manage_process"],
   );
   await agent.run("hello");
   assert.deepEqual(
     server.requests[0].body.tools.map((tool) => tool.function.name).sort(),
-    ["create_or_edit_file", "delete_path", "execute_command", "list_files", "read_file", "search", "update_todos"],
+    ["create_or_edit_file", "delete_path", "execute_command", "list_files", "manage_process", "read_file", "search", "update_todos"],
   );
   await assert.rejects(() => agent.runSubagent("task", 1), /Subagents are disabled/);
   await assert.rejects(() => agent.runSubagents(["a"], 1), /Subagents are disabled/);

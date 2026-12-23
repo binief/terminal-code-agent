@@ -66,7 +66,9 @@ export function summarizeToolCall(name, args = {}) {
       return `list files${glob}${scope}`;
     }
     case "execute_command":
-      return clip(a.command, 100);
+      return `${clip(a.command, 100)}${a.background === true ? " (background)" : ""}`;
+    case "manage_process":
+      return `${clip(a.action, 20)}${a.process_id ? ` ${clip(a.process_id, 40)}` : ""}`;
     case "delegate_to_subagent": {
       if (Array.isArray(a.tasks) && a.tasks.length > 0) {
         const labels = a.tasks.map((t) => clip(t, 40)).join(" | ");

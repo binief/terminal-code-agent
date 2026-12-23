@@ -41,7 +41,7 @@ function killTree(child) {
   }
 }
 
-export function createExecuteCommandTool({ config, delegatedReads = false }) {
+export function createExecuteCommandTool({ config, delegatedReads = false, processManager = null }) {
   const policy = config.commandPolicy ?? {};
   const excluded = [];
   if (policy.fileReads !== "allow") excluded.push("reading files (cat, type, head, tail, sed -n, Get-Content, python -c \"print(open(f).read())\" …) — use read_file");
@@ -57,6 +57,7 @@ export function createExecuteCommandTool({ config, delegatedReads = false }) {
       "Execute a shell command in the workspace directory: run tests, builds, linters, formatters, git, package managers, " +
       "scripts, and other programs. Returns exit code, stdout, and stderr. Commands are non-interactive and time out after " +
       "the configured limit." +
+      (processManager ? " For a long-running server, set background=true and use manage_process to inspect logs or stop it; do not use shell background operators. A running process is not necessarily ready: check its API separately." : "") +
       (excluded.length > 0
         ? ` NOT for: ${excluded.join("; ")}.${blocked.length > 0 ? " Such commands are refused; when that happens, do the same thing with the named tool instead of rephrasing the command." : ""}` +
           " If a result ends with a [policy note: …], [loop guard: …] or [hint: …], follow it."
@@ -65,6 +66,7 @@ export function createExecuteCommandTool({ config, delegatedReads = false }) {
       type: "object",
       properties: {
         command: { type: "string", description: "Shell command to execute." },
+        ...(processManager ? { background: { type: "boolean", description: "Start a managed long-running process; returns an ID immediately. Use manage_process to inspect or stop it. timeoutMs does not apply." } } : {}),
         timeoutMs: {
           type: "integer",
           minimum: 1,
@@ -86,6 +88,13 @@ export function createExecuteCommandTool({ config, delegatedReads = false }) {
       const decision = applyCommandPolicy(args.command, policy, { delegatedReads });
       if (decision.action === "block") {
         throw new ToolError(decision.message);
+      }
+      if (args.background !== undefined && typeof args.background !== "boolean") throw new ToolError("background must be a boolean.");
+      if (args.background === true) {
+        if (!processManager) throw new ToolError("Managed background processes are only available to the root agent.");
+        if (args.timeoutMs !== undefined) throw new ToolError("timeoutMs does not apply to background processes; use manage_process to stop them.");
+        const started = await processManager.start(args.command, signal);
+        return JSON.stringify(started) + (decision.action === "warn" ? `\n\n${decision.message}` : "");
       }
       let timeoutMs = config.commandTimeoutMs;
       if (args.timeoutMs !== undefined) {

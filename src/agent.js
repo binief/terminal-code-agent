@@ -3,6 +3,7 @@ import { chatCompletion, streamChatCompletion } from "./llm.js";
 import { createCopilotAuth } from "./copilot.js";
 import { estimateMessagesTokens, trimMessages, truncateUtf8 } from "./context.js";
 import { createTools, runTool, toOpenAiTools } from "./tools/index.js";
+import { createProcessManager } from "./tools/process-manager.js";
 import { validateTodos, formatTodos } from "./tools/todo.js";
 import { createCallLedger } from "./loop-guard.js";
 import { summarizeToolCall } from "./format.js";
@@ -387,8 +388,10 @@ export class Agent {
     // hard refusal, ask routes the call to the approval prompt, allow skips
     // it. Denied paths are hidden from the map, list_files and search.
     this.permissions = permissions ?? createPermissions({ rules: config.permissions, workspace: config.workspace });
+    this.processManager = depth === 0 ? createProcessManager({ workspace: config.workspace }) : null;
     this.tools = createTools({
       config,
+      processManager: this.processManager,
       permissions: this.permissions,
       getTodos: () => this._todos,
       setTodos: (todos) => {
@@ -536,6 +539,11 @@ export class Agent {
    * Clear the conversation history. The next `run()` starts a fresh
    * conversation (the configured instructions are re-added as system message).
    */
+  /** Stop managed processes when the embedding application is done with this agent. */
+  async close() {
+    await this.processManager?.close();
+  }
+
   reset() {
     this.messages = [];
     this._initialized = false;

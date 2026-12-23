@@ -112,7 +112,7 @@ test("toolDescriptions \"compact\" keeps every tool, schema and behaviour but ro
         assert.ok(typeof c.parameters.properties[key].description === "string" && c.parameters.properties[key].description.length > 0);
       }
       assert.ok(c.description.length < f.description.length * 0.6, `${f.name}: compact description is much shorter (${c.description.length} vs ${f.description.length})`);
-      assert.match(c.description, f.name === "execute_command" || f.name === "delegate_to_subagent" || f.name === "update_todos" ? /./ : /the only way to/);
+      assert.match(c.description, f.name === "execute_command" || f.name === "delegate_to_subagent" || f.name === "update_todos" || f.name === "manage_process" ? /./ : /the only way to/);
     }
     const ratio = sizeOf(compact) / sizeOf(full);
     assert.ok(ratio < 0.65, `compact tool payload is ${Math.round(ratio * 100)}% of the full one`);
