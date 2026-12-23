@@ -49,6 +49,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   // after the process ended. `dir: null` = <user config dir>/sessions; one
   // subfolder per workspace; `keep` newest sessions per workspace are kept.
   session: Object.freeze({ enabled: true, dir: null, keep: 20 }),
+  // Optional model-authored investigation notes, independent of checkpoints.
+  taskNotes: Object.freeze({ enabled: false }),
   loopGuard: Object.freeze({
     // End a run after this many consecutive tool calls that only repeated
     // work already done (identical call+result, or a read refused because
@@ -89,6 +91,7 @@ const TOP_LEVEL_KEYS = new Set([
   "projectMap",
   "cache",
   "session",
+  "taskNotes",
   "loopGuard",
   "subagent",
 ]);
@@ -645,6 +648,16 @@ export async function resolveConfig(raw, options = {}) {
       ? path.join(userConfigDir(), "cache")
       : path.resolve(baseDir, cache.dir.replace(/^~(?=$|[\\/])/, os.homedir()));
 
+  const taskNotes = { ...DEFAULT_CONFIG.taskNotes };
+  if (raw.taskNotes !== undefined) {
+    if (!isPlainObject(raw.taskNotes)) throw new ConfigError(`Invalid configuration: taskNotes must be an object. Received ${JSON.stringify(raw.taskNotes)}.`);
+    assertKnownKeys(raw.taskNotes, new Set(["enabled"]), "taskNotes");
+    if (raw.taskNotes.enabled !== undefined) {
+      if (typeof raw.taskNotes.enabled !== "boolean") throw new ConfigError(`Invalid configuration: taskNotes.enabled must be a boolean. Received ${JSON.stringify(raw.taskNotes.enabled)}.`);
+      taskNotes.enabled = raw.taskNotes.enabled;
+    }
+  }
+
   const session = { ...DEFAULT_CONFIG.session };
   if (raw.session !== undefined) {
     if (!isPlainObject(raw.session)) {
@@ -834,6 +847,7 @@ export async function resolveConfig(raw, options = {}) {
     projectMap: Object.freeze(projectMap),
     cache: Object.freeze(cache),
     session: Object.freeze(session),
+    taskNotes: Object.freeze(taskNotes),
     loopGuard,
     subagent,
     source,

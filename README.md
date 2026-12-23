@@ -125,6 +125,7 @@ Chat commands (in chat mode):
 | `/stop_process <id>` | Stop a managed process. |
 | `/approve [tool]` | Show which tools ask for your approval and which you have already allowed for this session; `/approve delete_path` stops asking for that tool until `/exit`. See [Approval](#approval). |
 | `/map` | Print the project map the model sees pinned at the top of every request (built on demand before the first message). See [Project map](#project-map). |
+| `/notes` | Show persistent task notes and their location when enabled. See [Task notes](#task-notes). |
 | `/permissions` | Print the `permissions` rules in effect (deny / ask / allow). See [Permissions](#permissions). |
 | `/stream [on\|off]` | Show or toggle streaming for subsequent requests. |
 | `/thinking [on\|off]` | Show or hide the model's thinking blocks (also `/think`). |
@@ -248,6 +249,7 @@ Configuration is a JSON object, supplied as a file (`loadConfig({ configFile })`
 | `toolCallReminder` | `boolean` | no | `true` | When a reply contains no tool call but describes one (`I'll start by reading app.js`, a tool call written as text), remind the model once per run to call the tool. See [Small models](#small-models). |
 | `projectMap` | `object` | no | `{ "enabled": false, "maxTokens": 3000, "depth": 3 }` | A compact snapshot of the workspace (manifest facts + directory tree) included in the initial system message after the instructions and rebuilt at the start of every prompt. `maxTokens` (100–100000) is the budget — the tree depth shrinks until it fits; `depth` (1–32) the maximum tree depth. See [Project map](#project-map). |
 | `session` | `object` | no | `{ "enabled": true, "dir": null, "keep": 20 }` | Saved chat sessions, stored **outside the workspace** so `/continue`, `/load` and `--resume` work after the CLI was closed. `dir`: `null` = `<user config dir>/sessions` (resolved like `cache.dir`); `keep` (1–10000) is the number of sessions kept per workspace. See [Saved sessions](#saved-sessions). |
+| `taskNotes` | `object` | no | `{ "enabled": false }` | When enabled, offer the model a tool to save incremental task findings and load them on later prompts. Independent of the existing automatic checkpoint. See [Task notes](#task-notes). |
 | `cache` | `object` | no | `{ "enabled": false, "dir": null, "maxBytes": 52428800, "maxAgeDays": 30 }` | Persistent cache of reader-subagent reports, stored **outside the workspace**. `dir`: `null` = `<user config dir>/cache` (`~/.config/terminal-code-agent/cache`, `%APPDATA%\\terminal-code-agent\\cache` on Windows, or `$TERMINAL_CODE_AGENT_CONFIG_DIR/cache`); a relative path resolves against the config file's directory and `~/` against the home directory. `maxBytes` (≥ 1024) and `maxAgeDays` (1–36500) bound the cache; the least recently used reports are evicted first. See [Report cache](#report-cache). |
 | `loopGuard` | `object` | no | `{ "maxUnproductiveCalls": 10 }` | `maxUnproductiveCalls`: end a run (with a resumable error) after this many consecutive tool calls that only repeated work already done — identical call and result, or a read refused because its lines were already in context. `0` disables the stop. See [Loop guard](#loop-guard). |
 | `approval` | `object` | no | `{ "delete_path": "ask" }` | Which tools must be confirmed by you before each call. Keys are tool names (`read_file`, `create_or_edit_file`, `delete_path`, `search`, `list_files`, `execute_command`, `delegate_to_subagent`, `update_todos`, `manage_process`), values `"ask"` (every call is shown and waits for y/n) or `"never"`. Unknown tool names are rejected. See [Approval](#approval). |
@@ -770,6 +772,22 @@ Task: <goal>
 ## Verification
 - `<command>` — <result and date>; not yet verified: <checks>.
 ```
+
+## Task notes
+
+To enable model-authored investigation notes, set this in `config.json` (or the active `config.local.json`):
+
+```json
+"taskNotes": { "enabled": true }
+```
+
+The default is `false`. When disabled, no notes tool or notes prompt is sent and existing task-status checkpoints continue unchanged. Disabling does not delete existing notes; re-enable to use them again.
+
+When enabled, the root model is instructed to call `update_task_notes` **during** multi-step work when it identifies useful findings, rather than waiting for the end. Notes can include why a file is irrelevant to the current task, file paths and line numbers to revisit, decisions, uncertainty, or other useful context. The tool supports `append`, `replace`, and `clear`; each successful update is written atomically before execution continues. `/notes` displays the saved notes. The harness loads them on later prompts, labels them untrusted and potentially stale, and asks the model to use them only if relevant, avoid redundant investigation, and recheck when files or requirements may have changed. Line numbers can shift; verify them before editing.
+
+Notes live in `task-status/<workspace-id>/TASK_NOTES.md` under the user configuration directory, alongside but separate from `TASK_STATUS.md`. They are local to the absolute workspace path, shared across sessions and branches, and survive report-cache clearing. They are not a task-specific database: unrelated tasks in the same workspace may see the notes, so review and replace or clear them when appropriate. Concurrent processes use atomic replacement but are not coordinated; last writer wins. The file is limited to 6,000 UTF-8 bytes; if full, the model must consolidate it with `replace`. If notes cannot be read or fit in the available context, the CLI warns and skips them rather than silently claiming they were used. Writes that fail return a tool error.
+
+**Limitations:** notes are model-authored. The harness does not inspect hidden reasoning or automatically derive findings from file reads, so a model that does not call the tool can leave findings unsaved. A stop before the tool's successful write loses those findings, and an older checkpoint may not reflect in-flight work. No extra summarization model request is made, but notes and their instruction consume context and tool calls. Saved notes may be inaccurate, incomplete, or stale, and must not override the user's request. Do not put secrets or sensitive file excerpts in notes; the file is stored locally and sent to the configured model when enabled. Restored conversation history may itself contain earlier tool calls even if notes are subsequently disabled.
 
 ## Small models
 

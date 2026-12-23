@@ -448,6 +448,7 @@ test("approval config: defaults to asking only for delete_path, validates tool n
     update_todos: "never",
     manage_process: "never",
     update_task_status: "never",
+    update_task_notes: "never",
   });
   assert.ok(Object.isFrozen(resolved.approval));
 
@@ -468,4 +469,17 @@ test("approval config: defaults to asking only for delete_path, validates tool n
     () => resolveConfig({ ...validConfig(), approval: { delete_path: true } }, { baseDir: dir }),
     (e) => e instanceof ConfigError && /approval\.delete_path must be "ask" or "never"\. Received true/.test(e.message),
   );
+});
+
+test("taskNotes configuration is optional, boolean and disabled by default", async (t) => {
+  const dir = await makeTempDir(t);
+  const basic = await resolveConfig(validConfig(), { baseDir: dir });
+  assert.deepEqual(basic.taskNotes, { enabled: false });
+  const file = await writeJson(dir, "notes.json", { ...validConfig(), taskNotes: { enabled: true } });
+  const enabled = await loadConfig({ configFile: file });
+  assert.deepEqual(enabled.taskNotes, { enabled: true });
+  assert.ok(Object.isFrozen(enabled.taskNotes));
+  await assert.rejects(() => resolveConfig({ ...validConfig(), taskNotes: { enabled: "true" } }, { baseDir: dir }), /taskNotes.enabled must be a boolean/);
+  await assert.rejects(() => resolveConfig({ ...validConfig(), taskNotes: { unknown: true } }, { baseDir: dir }), /taskNotes/);
+  await assert.rejects(() => resolveConfig({ ...validConfig(), taskNotes: true }, { baseDir: dir }), /taskNotes must be an object/);
 });

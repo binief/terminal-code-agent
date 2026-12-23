@@ -1,0 +1,57 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createTaskNotesStore, createTaskNotesTool, MAX_TASK_NOTES_BYTES } from "../src/task-notes.js";
+import { createTaskStatusStore } from "../src/task-status.js";
+import { clearCacheDir } from "../src/report-cache.js";
+
+async function fixture(t) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "tca-notes-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const env = { TERMINAL_CODE_AGENT_CONFIG_DIR: root };
+  return { root, env, workspace: path.join(root, "workspace") };
+}
+
+test("notes persist and allow append, replace and clear without touching checkpoints or cache", async (t) => {
+  const { root, env, workspace } = await fixture(t);
+  const notes = createTaskNotesStore(workspace, env);
+  const status = createTaskStatusStore(workspace, env);
+  await status.checkpoint("checkpoint stays");
+  const tool = createTaskNotesTool(notes);
+  await tool.execute({ action: "append", content: "llm.py: unrelated to FAQ routing for this task." });
+  await tool.execute({ action: "append", content: "Revisit app.py:42 after inspecting the FAQ handler." });
+  assert.match(await notes.read(), /llm\.py.*unrelated/);
+  assert.match(await createTaskNotesStore(workspace, env).read(), /app\.py:42/);
+  const other = createTaskNotesStore(path.join(root, "other"), env);
+  assert.equal(await other.read(), "");
+  await clearCacheDir(path.join(root, "cache"));
+  assert.match(await notes.read(), /app\.py:42/);
+  await tool.execute({ action: "replace", content: "Recheck app.py:50; lines may have shifted." });
+  assert.doesNotMatch(await notes.read(), /llm\.py/);
+  await tool.execute({ action: "clear" });
+  assert.equal(await notes.read(), "");
+  assert.match(await status.read(), /checkpoint stays/);
+});
+
+test("invalid or oversized notes fail without changing the existing file", async (t) => {
+  const { env, workspace } = await fixture(t);
+  const store = createTaskNotesStore(workspace, env);
+  await store.update({ action: "append", content: "First finding" });
+  const original = await store.read();
+  await assert.rejects(() => store.update({ action: "append", content: "x".repeat(MAX_TASK_NOTES_BYTES) }), /exceed/);
+  await assert.rejects(() => store.update({ action: "replace", content: " " }), /non-empty/);
+  await assert.rejects(() => store.update({ action: "clear", content: "unexpected" }), /Do not provide/);
+  assert.equal(await store.read(), original);
+  await fs.writeFile(store.file, "x".repeat(MAX_TASK_NOTES_BYTES + 1));
+  await assert.rejects(() => store.read(), /shorten/);
+});
+
+test("notes report filesystem write failures", async (t) => {
+  const { root, workspace } = await fixture(t);
+  const notDirectory = path.join(root, "file");
+  await fs.writeFile(notDirectory, "x");
+  const store = createTaskNotesStore(workspace, { TERMINAL_CODE_AGENT_CONFIG_DIR: notDirectory });
+  await assert.rejects(() => store.update({ action: "append", content: "not saved" }), (error) => error.code === "ENOTDIR");
+});

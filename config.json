@@ -39,6 +39,9 @@
   "loopGuard": {
     "maxUnproductiveCalls": 10
   },
+  "taskNotes": {
+    "enabled": false
+  },
   "projectMap": {
     "enabled": false,
     "maxTokens": 3000,
