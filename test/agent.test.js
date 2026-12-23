@@ -1912,3 +1912,83 @@ test("todo list respects the context budget without modifying existing todos", a
   await assert.rejects(() => todo.execute({ todos: Array.from({ length: 20 }, (_, i) => ({ task: `${i} ${"x".repeat(150)}`, status: "pending" })) }), /too large/);
   assert.deepEqual(agent.todos, [{ task: "real goal", status: "pending" }]);
 });
+
+test("agent keeps middle user corrections through trimming and stops safely if instructions do not fit", async (t) => {
+  const server = await startMockLlm(() => textResponse("done"));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { contextLimit: 700 });
+  const agent = createAgent({ config });
+  agent.importState({ version: 1, messages: [
+    { role: "user", content: "Implement cancellation" },
+    { role: "assistant", content: "old ".repeat(1200) },
+    { role: "user", content: "Do not change the database" },
+    { role: "assistant", content: "old ".repeat(1200) },
+  ] });
+  assert.equal(await agent.run("Preserve the API"), "done");
+  const sent = server.requests[0].body.messages;
+  assert.deepEqual(sent.filter((m) => m.role === "user").map((m) => m.content), ["Implement cancellation", "Do not change the database", "Preserve the API"]);
+  assert.ok(sent.some((m) => m.role === "system" && /later instructions may supersede earlier ones/.test(m.content)));
+
+  const oversized = createAgent({ config });
+  await assert.rejects(() => oversized.run("Important detail ".repeat(1000)), (e) => e.code === "ERR_CONTEXT_INSTRUCTIONS");
+  assert.equal(server.requests.length, 1, "oversized task is not sent partially");
+});
+
+test("agent rejects length-truncated responses without executing partial tool calls", async (t) => {
+  let mode = "text";
+  const server = await startMockLlm(() => {
+    if (mode === "tool") {
+      const response = toolCallsResponse([{ id: "c", name: "create_or_edit_file", arguments: { path: "unsafe.txt", content: "partial" } }]);
+      response.body.choices[0].finish_reason = "length";
+      return response;
+    }
+    if (mode === "stream") return { sse: [
+      { choices: [{ index: 0, delta: { content: "partial answer" }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: "length" }] },
+    ] };
+    return { body: { choices: [{ message: { role: "assistant", content: "partial answer" }, finish_reason: "length" }] } };
+  });
+  t.after(() => server.close());
+  const dir = await makeTempDir(t);
+  const config = await makeConfig(t, server.url, {}, dir);
+  for (mode of ["text", "tool", "stream"]) {
+    const agent = createAgent({ config });
+    await assert.rejects(() => agent.run("do work", { stream: mode === "stream" }), (e) => e.code === "ERR_LLM_TRUNCATED");
+    assert.equal(agent.messages.some((m) => m.role === "assistant"), false);
+  }
+  await assert.rejects(() => fs.access(path.join(dir, "unsafe.txt")), /ENOENT/);
+});
+
+test("dropped-work note reports definite failed commands and edits without claiming success", async (t) => {
+  const config = await makeConfig(t, "http://127.0.0.1:1/v1");
+  const agent = createAgent({ config });
+  agent.messages = [
+    { role: "user", content: "fix the bug" },
+    { role: "assistant", content: "", tool_calls: [{ id: "a", function: { name: "execute_command", arguments: JSON.stringify({ command: "npm test" }) } }] },
+    { role: "tool", tool_call_id: "a", name: "execute_command", content: "exit_code: 1\nstdout:\nfailed" },
+    { role: "assistant", content: "", tool_calls: [{ id: "b", function: { name: "create_or_edit_file", arguments: JSON.stringify({ path: "app.js" }) } }] },
+    { role: "tool", tool_call_id: "b", name: "create_or_edit_file", content: "Error: could not find match" },
+    { role: "assistant", content: "", tool_calls: [{ id: "c", function: { name: "execute_command", arguments: JSON.stringify({ command: "npm test" }) } }] },
+    { role: "tool", tool_call_id: "c", name: "execute_command", content: "exit_code: 0\nstdout:\nok" },
+  ];
+  const note = agent._contextNote([agent.messages[0]]).message.content;
+  assert.match(note, /Prior calls were attempted/);
+  assert.match(note, /Known failures: create_or_edit_file app.js; execute_command/);
+  assert.match(note, /Other outcomes are unknown here/);
+  assert.doesNotMatch(note, /already done|do not redo/);
+});
+
+test("truncated response after a tool result leaves completed steps resumable", async (t) => {
+  const server = await startMockLlm((body, i) => {
+    if (i === 0) return toolCallsResponse([{ id: "c1", name: "search", arguments: { pattern: "notfound" } }]);
+    if (i === 1) return { body: { choices: [{ message: { role: "assistant", content: "incomplete" }, finish_reason: "length" }] } };
+    return textResponse("continued");
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url);
+  const agent = createAgent({ config });
+  await assert.rejects(() => agent.run("inspect"), (e) => e.code === "ERR_LLM_TRUNCATED");
+  assert.equal(agent.canContinue, true);
+  assert.equal(await agent.continueRun(), "continued");
+  assert.ok(!server.requests[2].body.messages.some((m) => m.role === "assistant" && m.content === "incomplete"));
+});

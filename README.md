@@ -496,14 +496,15 @@ The palette is deliberately light and low-saturation — pastel tones from the 2
 
 `contextLimit` is the total conversation budget in **tokens**, covering the system message (your instruction files), user messages, assistant messages, and tool results sent to the LLM.
 
-- **Unit:** tokens. There is no tokenizer dependency, so counts are deterministic estimates: `ceil(UTF-8 bytes / 4)` (`CHARS_PER_TOKEN = 4`) per string / JSON payload, plus `4` tokens overhead per message. This is the usual rule of thumb and errs on the safe side for English prose and source code.
+- **Unit:** estimated tokens. There is no tokenizer dependency, so counts use `ceil(UTF-8 bytes / 4)` per string / JSON payload plus `4` tokens overhead per message. Actual token counts vary by model and can exceed this estimate. The message budget does not include tool schemas or reserve space for generated output; set it below the server's actual context capacity and allow headroom for both.
 - **Behavior:** before every LLM request (including every turn of a multi-turn chat, whose full history is sent), messages are trimmed to fit `contextLimit`:
   1. Leading `system` message(s) (your instruction files) are always kept intact.
-  2. The first user message (the task prompt) is pinned when it fits alongside the system message, so a large tool result can never push the original task out of context.
+  2. User messages are retained verbatim in chronological order, including later corrections and automatic continuation messages. This includes previous turns in the same conversation; use `/new` for an unrelated task.
   3. Assistant tool-call messages and their matching `tool` results are kept or dropped as an atomic group, so an orphaned tool result is never sent.
-  4. Starting from the newest group, earlier groups are added while the estimate fits; the oldest un-pinned groups are dropped first.
-  5. If even the newest kept group exceeds the budget, the largest text content among kept non-system messages is truncated (UTF-8-safe, with a `[truncated to fit context limit]` marker) until the estimate fits. If only overhead remains, non-system messages are dropped and the system message alone is sent.
+  4. Starting from the newest group, earlier groups are added while the estimate fits; older unpinned groups are dropped first.
+  5. If the kept messages exceed the budget, non-user text may be truncated (UTF-8-safe). If user instructions and the current step still cannot fit, the agent stops with `ERR_CONTEXT_INSTRUCTIONS` instead of sending incomplete instructions. Start a new conversation with a concise task or increase the available context.
 - **Visibility:** each trim emits a `context_trimmed` event; run with `--verbose` to see `dropped`/`truncated` counts and the estimated `tokens` against `contextLimit`.
+- A model response ending with `finish_reason: length` is treated as incomplete (`ERR_LLM_TRUNCATED`), not a successful answer; partial tool calls are not executed. In streaming mode, partial text may already have been displayed. Earlier completed steps remain resumable.
 - If the instructions alone exceed `contextLimit`, configuration loading fails rather than silently truncating your system prompt.
 
 ## Tools
@@ -697,7 +698,7 @@ Any intervening productive call resets the streak. The history stays valid and `
 
 ### Context note when trimming drops steps
 
-When [context trimming](#context-limit) has to drop earlier steps, the model loses the memory of what it already did, which is another way loops start. The request then carries a short system note in the initial system message, e.g. `[context note: earlier messages were dropped from this request to fit the context limit (6 tool calls in 6 steps). The task is the first user message in the conversation. The dropped work already happened: do not redo edits or commands, and re-read only the lines you still need (already done: read_file app.py (lines 120-137, 200-259), db.py (lines 1-20); create_or_edit_file db.py; execute_command). Continue from the most recent messages below.]`. The digest is capped at a few hundred characters and the budget (`contextLimit`) still holds — the trim reserves room for the note. Requests that needed no trimming carry no note.
+When [context trimming](#context-limit) drops earlier steps, the model loses access to their results. A short system note lists prior tool calls as **attempted**, not completed. It flags definite failed edits, deletes and commands when their saved output exposes an error or nonzero exit code; other outcomes remain unknown. The model is told to verify state before retrying or claiming completion. The digest is bounded and may omit details, so it is not a substitute for the original results. Requests that dropped no messages carry no note.
 
 Commands that do real work are not classified as shell file reads: `npm test`, `python manage.py test`, `cat x | grep y`, `sed -i …`, and so on. Any tool, including a command, can still trigger the identical-call warning if consecutive calls have the same arguments and output. Re-running `npm test` after an intervening edit starts a new consecutive sequence. Counters are per run (per `run()` call) and per agent, so subagents have their own.
 
