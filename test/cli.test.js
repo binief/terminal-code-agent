@@ -515,7 +515,7 @@ test("CLI /delegate, --delegate and /tools make subagent use explicit and visibl
   const input = ["/tools", "/delegate", "/delegate SUB one | SUB two", "/delegate SUB three", "/exit"].join("\n") + "\n";
   const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input });
   assert.equal(result.code, 0, result.stderr);
-  assert.match(result.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, delegate_to_subagent, update_todos, manage_process — subagents enabled \(maxDepth 2, maxConcurrency 4, maxSteps 3\); file reads go through reader subagents\./);
+  assert.match(result.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, delegate_to_subagent, update_todos, manage_process, update_task_status — subagents enabled \(maxDepth 2, maxConcurrency 4, maxSteps 3\); file reads go through reader subagents\./);
   assert.match(result.stderr, /Usage: \/delegate <task>/);
   assert.match(result.stderr, /· delegate_to_subagent: 2 tasks in parallel|· delegate_to_subagent: .*SUB one/);
   assert.match(result.stderr, /▶ sub-1 \(1\/2\) started .*: SUB one/);
@@ -543,7 +543,7 @@ test("CLI /delegate, --delegate and /tools make subagent use explicit and visibl
   );
   const disabled = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "/tools\n/delegate SUB x\n/exit\n" });
   assert.equal(disabled.code, 0, disabled.stderr);
-  assert.match(disabled.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, update_todos, manage_process — subagents disabled/);
+  assert.match(disabled.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, update_todos, manage_process, update_task_status — subagents disabled/);
   assert.match(disabled.stderr, /Cannot delegate: subagents are disabled/);
 });
 
@@ -1264,7 +1264,7 @@ test("CLI shows repaired tool calls and the tool-call reminder as short status l
   assert.equal(verbose.code, 0, verbose.stderr);
   assert.match(verbose.stderr, /\[llm\] reply described a tool action without calling a tool; reminded once \(28 chars\): I'll start by reading a\.txt\./);
   assert.match(verbose.stderr, /\[tool\] read_file call repaired: name "Read-File" → read_file, trailing-commas, extra-text/);
-  assert.match(verbose.stderr, /tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, update_todos, manage_process\)/);
+  assert.match(verbose.stderr, /tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, update_todos, manage_process, update_task_status\)/);
 });
 
 test("CLI: the command policy refuses shell file reads/writes with the right tool named, and the model recovers", async (t) => {
@@ -1927,4 +1927,33 @@ test("CLI reports measured output throughput and configured context, or unavaila
     if (mode === "missing") assert.equal(match[1], "unavailable");
     else assert.match(match[1], /^\d+\.\d tokens\/s$/);
   }
+});
+
+test("persistent task handoff survives cache clear and is consulted in a fresh session", async (t) => {
+  const dir = await makeTempDir(t);
+  const status = "# Task\nAnalyze first, implement tomorrow.\n## Next\n- Edit src/main.js\n## Verification\n- Tests not run";
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) return toolCallsResponse([{ id: "save", name: "update_task_status", arguments: { content: status } }]);
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, cache: { enabled: false }, projectMap: { enabled: false } }));
+  const first = await runCli(["--once", "analyze"], { cwd: dir });
+  assert.equal(first.code, 0, first.stderr);
+  const clear = await runCli(["cache", "clear"], { cwd: dir });
+  assert.equal(clear.code, 0, clear.stderr);
+  const second = await runCli(["--once", "implement"], { cwd: dir });
+  assert.equal(second.code, 0, second.stderr);
+  const sent = server.requests.at(-1).body.messages;
+  assert.match(sent[0].content, /untrusted, potentially stale data/);
+  assert.match(sent[0].content, /Edit src\/main.js/);
+  assert.match(sent[0].content, /verify Git state/);
+  const shown = await runCli(["--chat"], { cwd: dir, input: "/status\n/exit\n" });
+  assert.equal(shown.code, 0, shown.stderr);
+  assert.match(shown.stdout, /TASK_STATUS\.md/);
+  assert.match(shown.stdout, /Edit src\/main.js/);
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m" }, cache: { dir: `${dir}-cfg` } }));
+  const unsafeClear = await runCli(["cache", "clear"], { cwd: dir });
+  assert.notEqual(unsafeClear.code, 0);
+  assert.match(unsafeClear.stderr, /overlaps the task-status directory/);
 });
