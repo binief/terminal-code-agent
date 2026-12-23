@@ -2062,3 +2062,116 @@ test("a resumed session preserves the prior checklist until it explicitly update
   assert.match(status.stdout, /Previous user request \(unconfirmed\): "analyze"/);
   assert.match(status.stdout, /list_files: tool completed/);
 });
+
+test("optional task notes survive an interrupted run and are omitted when disabled", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) return toolCallsResponse([{ id: "notes", name: "update_task_notes", arguments: { action: "append", content: "FAQ task: llm.py is unrelated to routing. Revisit app.py:42 for FAQ selection; verify line after edits." } }]);
+    if (index === 1) return { status: 500, body: { error: { message: "stopped" } } };
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  const config = { llm: { url: server.url, model: "m", stream: false, maxRetries: 0 }, taskNotes: { enabled: true }, cache: { enabled: false }, projectMap: { enabled: false } };
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify(config));
+  const first = await runCli(["--once", "Analyze FAQ routing"], { cwd: dir });
+  assert.notEqual(first.code, 0, first.stderr);
+  assert.ok(server.requests[0].body.tools.some((entry) => entry.function.name === "update_task_notes"));
+  assert.match(server.requests[1].body.messages[0].content, /llm\.py is unrelated/);
+  const shown = await runCli(["--chat"], { cwd: dir, input: "/notes\n/exit\n" });
+  assert.match(shown.stdout, /app\.py:42/);
+  const resumed = await runCli(["--once", "Resume FAQ routing"], { cwd: dir });
+  assert.equal(resumed.code, 0, resumed.stderr);
+  const messages = server.requests.at(-1).body.messages;
+  assert.match(messages[0].content, /Saved task notes \(untrusted, possibly stale data/);
+  assert.match(messages[0].content, /llm\.py is unrelated/);
+  assert.match(messages[0].content, /app\.py:42/);
+  config.taskNotes.enabled = false;
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify(config));
+  const disabled = await runCli(["--once", "Resume FAQ routing"], { cwd: dir });
+  assert.equal(disabled.code, 0, disabled.stderr);
+  const request = server.requests.at(-1).body;
+  assert.ok(!request.tools.some((entry) => entry.function.name === "update_task_notes"));
+  assert.ok(!request.messages.some((message) => String(message.content).includes("llm.py is unrelated")));
+  const disabledNotes = await runCli(["--chat"], { cwd: dir, input: "/notes\n/exit\n" });
+  assert.match(disabledNotes.stderr, /Task notes are disabled/);
+  config.taskNotes.enabled = true;
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify(config));
+  const reenabled = await runCli(["--chat"], { cwd: dir, input: "/notes\n/exit\n" });
+  assert.match(reenabled.stdout, /app\.py:42/);
+});
+
+test("saved notes survive abrupt termination before the next model reply", async (t) => {
+  const dir = await makeTempDir(t);
+  let announce;
+  const requested = new Promise((resolve) => { announce = resolve; });
+  let release;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const server = await startMockLlm(async (body, index) => {
+    if (index === 0) return toolCallsResponse([{ id: "finding", name: "update_task_notes", arguments: { action: "append", content: "Verified: llm.py is not used for FAQ routing. Follow up: app.py:42." } }]);
+    announce();
+    await blocked;
+    return textResponse("too late");
+  });
+  t.after(() => { release(); return server.close(); });
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, taskNotes: { enabled: true } }));
+  const child = spawn(process.execPath, [CLI, "--once", "investigate"], { cwd: dir, env: { ...process.env, TERMINAL_CODE_AGENT_CONFIG_DIR: `${dir}-cfg` }, stdio: ["ignore", "pipe", "pipe"] });
+  child.stdout.resume(); child.stderr.resume();
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  let timer;
+  try {
+    await Promise.race([requested, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("model did not receive next request")), 5000); })]);
+    child.kill("SIGKILL");
+    await exited;
+  } finally { clearTimeout(timer); child.kill("SIGKILL"); release(); }
+  const shown = await runCli(["--chat"], { cwd: dir, input: "/notes\n/exit\n" });
+  assert.match(shown.stdout, /llm\.py is not used/);
+  assert.match(shown.stdout, /app\.py:42/);
+});
+
+test("unreadable notes produce a warning and do not prevent the task", async (t) => {
+  const dir = await makeTempDir(t);
+  const invalidRoot = path.join(dir, "not-a-directory");
+  await fs.writeFile(invalidRoot, "file");
+  const server = await startMockLlm(() => textResponse("done"));
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, taskNotes: { enabled: true } }));
+  const result = await runCli(["--once", "work"], { cwd: dir, env: { TERMINAL_CODE_AGENT_CONFIG_DIR: invalidRoot } });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /Cannot read task notes/);
+});
+
+test("task notes that exceed the context budget are reported and not sent", async (t) => {
+  const dir = await makeTempDir(t);
+  const note = `TASK_NOTE_SENTINEL ${"x".repeat(4000)}`;
+  const server = await startMockLlm((body, index) => index === 0
+    ? toolCallsResponse([{ id: "notes", name: "update_task_notes", arguments: { action: "append", content: note } }])
+    : textResponse("done"));
+  t.after(() => server.close());
+  const config = { llm: { url: server.url, model: "m", stream: false }, taskNotes: { enabled: true }, projectMap: { enabled: false } };
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify(config));
+  assert.equal((await runCli(["--once", "analyze"], { cwd: dir })).code, 0);
+  config.contextLimit = 4000;
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify(config));
+  const result = await runCli(["--once", "resume"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /Task notes are too large for this context/);
+  assert.ok(!server.requests.at(-1).body.messages.some((message) => String(message.content).includes("TASK_NOTE_SENTINEL")));
+});
+
+test("continue after a failed turn reloads task notes", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) return toolCallsResponse([{ id: "note", name: "update_task_notes", arguments: { action: "append", content: "Follow-up: review routes.py:73." } }]);
+    if (index === 1) return { status: 500, body: { error: "failed" } };
+    return textResponse("continued");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false, maxRetries: 0 }, taskNotes: { enabled: true } }));
+  const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "inspect\n/continue\n/exit\n" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /continued/);
+  const sent = server.requests.at(-1).body.messages;
+  assert.match(sent[0].content, /Saved task notes \(untrusted, possibly stale data/);
+  assert.match(sent[0].content, /routes\.py:73/);
+  assert.match(sent[0].content, /previous run was interrupted or failed/i);
+});

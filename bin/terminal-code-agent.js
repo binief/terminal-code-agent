@@ -32,6 +32,7 @@ const CHAT_HELP = `Commands:
   /compact         Summarize this conversation into a new saved session
   /handoff         Show the compacted instructions and handoff for review
   /status          Show the persistent workspace task status and its path
+  /notes           Show saved task notes (when taskNotes.enabled is true)
   /new             Start a new conversation (clears history; also /reset, /clear)
   /continue [confirm] Resume interrupted work (confirm after reviewing an incomplete compaction)
   /sessions        List the saved sessions of this workspace (chats are saved after every turn)
@@ -1538,6 +1539,14 @@ async function handleCommand(input, { agent, session, output }) {
       output.writeText(instructions.length
         ? `User instructions (verbatim; later messages may clarify earlier ones):\n\n${instructions.map((text, i) => `--- User instruction ${i + 1} ---\n${text}`).join("\n\n")}\n`
         : "No preserved user instructions. For a legacy handoff, load the original session.\n");
+      return "continue";
+    }
+    case "notes": {
+      if (!agent.taskNotes) { output.statusLine("Task notes are disabled (set taskNotes.enabled: true in config)."); return "continue"; }
+      try {
+        const notes = await agent.taskNotes.read();
+        output.writeText(`Task notes: ${agent.taskNotes.file}\n${notes ? `\n${notes}\n` : "No saved task notes for this workspace.\n"}`);
+      } catch (error) { output.errorLine(`Cannot read task notes: ${error.message}`); }
       return "continue";
     }
     case "status": {

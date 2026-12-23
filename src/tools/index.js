@@ -10,6 +10,7 @@ import { compactTool } from "./compact.js";
 import { createTodoTool } from "./todo.js";
 import { createProcessManager, createManageProcessTool } from "./process-manager.js";
 import { createTaskStatusTool } from "../task-status.js";
+import { createTaskNotesTool } from "../task-notes.js";
 
 export { resolveWorkspacePath, relativeToWorkspace, truncateOutput } from "./paths.js";
 
@@ -25,6 +26,7 @@ export const TOOL_NAMES = Object.freeze([
   "update_todos",
   "manage_process",
   "update_task_status",
+  "update_task_notes",
 ]);
 
 /**
@@ -66,7 +68,7 @@ export const TOOL_NAMES = Object.freeze([
  * }} options  `reportCache`: persistent cache of reader reports (see
  *   src/report-cache.js), used by the delegated read_file only.
  */
-export function createTools({ config, depth = 0, runSubagent, runSubagents, readWithSubagent, reportCache = null, permissions = null, getTodos, setTodos, processManager, taskStatus }) {
+export function createTools({ config, depth = 0, runSubagent, runSubagents, readWithSubagent, reportCache = null, permissions = null, getTodos, setTodos, processManager, taskStatus, taskNotes, onTaskNotesUpdate }) {
   const managed = depth === 0 ? (processManager ?? createProcessManager({ workspace: config.workspace })) : null;
   const subagentsEnabled = config.subagent?.enabled !== false;
   const delegateReads =
@@ -90,6 +92,7 @@ export function createTools({ config, depth = 0, runSubagent, runSubagents, read
     tools.push(createTodoTool({ getTodos, setTodos }));
     tools.push(createManageProcessTool(managed));
     if (taskStatus) tools.push(createTaskStatusTool(taskStatus));
+    if (taskNotes) tools.push(createTaskNotesTool(taskNotes, onTaskNotesUpdate));
   }
   return config.toolDescriptions === "compact" ? tools.map((tool) => compactTool(tool, config)) : tools;
 }
