@@ -354,6 +354,7 @@ test("agent passes tool definitions with the available tools on every request", 
     "delete_path",
     "execute_command",
     "list_files",
+    "manage_process",
     "read_file",
     "search",
     "update_todos",
@@ -892,12 +893,12 @@ test("subagent.enabled: false removes the delegation tool and disables runSubage
   const agent = createAgent({ config });
   assert.deepEqual(
     agent.tools.map((tool) => tool.name),
-    ["read_file", "create_or_edit_file", "delete_path", "search", "list_files", "execute_command", "update_todos"],
+    ["read_file", "create_or_edit_file", "delete_path", "search", "list_files", "execute_command", "update_todos", "manage_process"],
   );
   await agent.run("hello");
   assert.deepEqual(
     server.requests[0].body.tools.map((tool) => tool.function.name).sort(),
-    ["create_or_edit_file", "delete_path", "execute_command", "list_files", "read_file", "search", "update_todos"],
+    ["create_or_edit_file", "delete_path", "execute_command", "list_files", "manage_process", "read_file", "search", "update_todos"],
   );
   await assert.rejects(() => agent.runSubagent("task", 1), /Subagents are disabled/);
   await assert.rejects(() => agent.runSubagents(["a"], 1), /Subagents are disabled/);
@@ -1991,4 +1992,16 @@ test("truncated response after a tool result leaves completed steps resumable", 
   assert.equal(agent.canContinue, true);
   assert.equal(await agent.continueRun(), "continued");
   assert.ok(!server.requests[2].body.messages.some((m) => m.role === "assistant" && m.content === "incomplete"));
+});
+
+test("llm_response includes elapsed request time alongside provider token usage", async (t) => {
+  const server = await startMockLlm(() => textResponse("done", { usage: { completion_tokens: 12 } }));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url);
+  const events = [];
+  const agent = createAgent({ config, onEvent: (event) => events.push(event) });
+  assert.equal(await agent.run("go", { stream: false }), "done");
+  const response = events.find((event) => event.type === "llm_response");
+  assert.equal(response.usage.completion_tokens, 12);
+  assert.ok(Number.isFinite(response.durationMs) && response.durationMs > 0);
 });

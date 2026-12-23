@@ -446,6 +446,7 @@ test("approval config: defaults to asking only for delete_path, validates tool n
     execute_command: "never",
     delegate_to_subagent: "never",
     update_todos: "never",
+    manage_process: "never",
   });
   assert.ok(Object.isFrozen(resolved.approval));
 

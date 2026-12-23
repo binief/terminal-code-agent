@@ -3,6 +3,7 @@ import { chatCompletion, streamChatCompletion } from "./llm.js";
 import { createCopilotAuth } from "./copilot.js";
 import { estimateMessagesTokens, trimMessages, truncateUtf8 } from "./context.js";
 import { createTools, runTool, toOpenAiTools } from "./tools/index.js";
+import { createProcessManager } from "./tools/process-manager.js";
 import { validateTodos, formatTodos } from "./tools/todo.js";
 import { createCallLedger } from "./loop-guard.js";
 import { summarizeToolCall } from "./format.js";
@@ -387,8 +388,10 @@ export class Agent {
     // hard refusal, ask routes the call to the approval prompt, allow skips
     // it. Denied paths are hidden from the map, list_files and search.
     this.permissions = permissions ?? createPermissions({ rules: config.permissions, workspace: config.workspace });
+    this.processManager = depth === 0 ? createProcessManager({ workspace: config.workspace }) : null;
     this.tools = createTools({
       config,
+      processManager: this.processManager,
       permissions: this.permissions,
       getTodos: () => this._todos,
       setTodos: (todos) => {
@@ -536,6 +539,11 @@ export class Agent {
    * Clear the conversation history. The next `run()` starts a fresh
    * conversation (the configured instructions are re-added as system message).
    */
+  /** Stop managed processes when the embedding application is done with this agent. */
+  async close() {
+    await this.processManager?.close();
+  }
+
   reset() {
     this.messages = [];
     this._initialized = false;
@@ -872,6 +880,7 @@ export class Agent {
         tools: this.openAiTools.map((tool) => tool.function.name),
       });
       const onRetry = (info) => this.emit({ type: "llm_retry", ...info });
+      const requestStarted = performance.now();
       let response;
       if (stream) {
         response = await streamChatCompletion({
@@ -895,7 +904,7 @@ export class Agent {
         });
       }
       this._pendingNudge = false;
-      this.emit({ type: "llm_response", step: step + 1, usage: response.usage, finishReason: response.finishReason });
+      this.emit({ type: "llm_response", step: step + 1, usage: response.usage, finishReason: response.finishReason, durationMs: performance.now() - requestStarted });
       if (response.finishReason === "length") {
         // Partial text may already have streamed, but incomplete tool calls must
         // never be executed or recorded as completed work.
@@ -1436,6 +1445,7 @@ export class Agent {
           tools: [],
         });
         const onRetry = (info) => this.emit({ type: "llm_retry", ...tag, ...info });
+        const requestStarted = performance.now();
         const response = this.stream
           ? await streamChatCompletion({
               llm: this.config.llm,
@@ -1453,7 +1463,7 @@ export class Agent {
               signal: spec.signal,
               onRetry,
             });
-        this.emit({ type: "llm_response", ...tag, step: 1, usage: response.usage, finishReason: response.finishReason });
+        this.emit({ type: "llm_response", ...tag, step: 1, usage: response.usage, finishReason: response.finishReason, durationMs: performance.now() - requestStarted });
         if (typeof response.reasoning === "string" && response.reasoning.length > 0) {
           this.emit({ type: "llm_thinking", ...tag, step: 1, content: response.reasoning, streamed: this.stream });
         }

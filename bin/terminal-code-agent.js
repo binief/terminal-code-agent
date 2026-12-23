@@ -38,6 +38,8 @@ const CHAT_HELP = `Commands:
   /tools           List the tools offered to the model (shows whether subagents are enabled)
   /goal            Show verbatim user instructions for this conversation
   /todo            Show the advisory session todo list
+  /processes       List managed background processes
+  /stop_process <id> Stop a managed background process
   /approve [tool]  Show which tools need your approval, or stop asking for one tool this session
   /map             Show the project map pinned for the model (workspace snapshot, rebuilt every prompt)
   /permissions     Show the permissions rules (deny / ask / allow) from the config
@@ -794,6 +796,7 @@ function handleEvent(event, { verbose, output, session }) {
     return;
   }
   if (event.type === "llm_response" && topLevel) {
+    session.lastModelMetrics = { usage: event.usage, durationMs: event.durationMs };
     // The step is over: flush the answer's Markdown renderer, and close the
     // thinking block if the step ended with tool calls (or nothing).
     output.answerEnd();
@@ -1337,7 +1340,18 @@ async function runCopilotCommand(action, options, output) {
  * arrives. Errors are reported to stderr and returned (never thrown), so the
  * chat loop can continue afterwards.
  */
+function formatModelMetrics(metrics, contextLimit) {
+  const count = metrics?.usage?.completion_tokens ?? metrics?.usage?.output_tokens;
+  const duration = metrics?.durationMs;
+  const rate = Number.isFinite(count) && count >= 0 && Number.isFinite(duration) && duration > 0
+    ? `${(count * 1000 / duration).toFixed(1)} tokens/s`
+    : "unavailable";
+  const context = Number.isFinite(contextLimit) ? `${contextLimit.toLocaleString("en-US")} tokens` : "unavailable";
+  return `Model output throughput (last request, includes latency and retries): ${rate}; configured context budget: ${context}.`;
+}
+
 async function executeTurn(agent, text, { session, output, delegate = null }) {
+  session.lastModelMetrics = null;
   session.streamed = false;
   session.deltaStep = null;
   session.thinkingShownStep = null;
@@ -1383,6 +1397,7 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
     return { ok: false, aborted: false, error };
   } finally {
     output.waitingStop();
+    output.infoLine(formatModelMetrics(session.lastModelMetrics, agent.config.contextLimit));
     session.activeAbort = null;
   }
 }
@@ -1499,6 +1514,19 @@ async function handleCommand(input, { agent, session, output }) {
     case "help":
       output.writeText(`${CHAT_HELP}\n`);
       return "continue";
+    case "processes": {
+      const processes = agent.processManager?.list() ?? [];
+      output.statusLine(processes.length ? processes.map((p) => `${p.id}: ${p.status}${p.exitCode !== undefined ? ` (exit ${p.exitCode})` : ""} — ${p.command}`).join("\n") : "No managed processes.");
+      return "continue";
+    }
+    case "stop_process": {
+      if (!args[0]) { output.statusLine("Usage: /stop_process <id>"); return "continue"; }
+      try {
+        const result = await agent.processManager.stop(args[0]);
+        output.statusLine(`${result.id}: ${result.status}${result.exitCode !== undefined ? ` (exit ${result.exitCode})` : ""}`);
+      } catch (error) { output.errorLine(error.message); }
+      return "continue";
+    }
     case "goal": {
       const instructions = agent.userInstructions;
       output.writeText(instructions.length
@@ -2160,45 +2188,49 @@ async function main() {
     }
   }
 
-  if (chatMode) {
-    await runChat({ agent, options, session, output, initialTask: task });
-    return;
-  }
-  const uninstallSigint = installSigintHandler(session);
-
-  // Single-run mode: approval answers come from the terminal when there is
-  // one; with piped stdin there is nobody to ask, so such calls are declined
-  // unless --yes was given.
-  let approvalInput = null;
-  agent.approve = createApprover({
-    output,
-    session,
-    yes: options.yes,
-    readLine: stdinIsTTY
-      ? (signal) => {
-          approvalInput ??= createLineQueue(createInterface({ input: process.stdin, terminal: false }));
-          return approvalInput.nextApproval(signal);
-        }
-      : null,
-  });
-  const result = await executeTurn(agent, task, {
-    session,
-    output,
-    delegate: options.delegate && task ? splitDelegateTasks(task) : null,
-  });
-  session.turns += 1;
-  // A one-shot run is saved when it can be picked up later: it was
-  // interrupted or failed (so `--resume` / `/continue` can finish it), or it
-  // continued a restored session. Completed one-shots are not saved.
-  if (!result.ok || session.restored) {
-    const saved = await saveSession(agent, session, output);
-    if (saved && !result.ok && agent.canContinue) {
-      output.infoLine(`Session ${session.sessionId} saved; \`terminal-code-agent --resume\` (chat) or \`terminal-code-agent --once --resume\` continues it.`);
+  try {
+    if (chatMode) {
+      await runChat({ agent, options, session, output, initialTask: task });
+      return;
     }
-  }
-  uninstallSigint();
-  if (!result.ok) {
-    process.exitCode = result.aborted ? 130 : exitCodeForError(result.error);
+    const uninstallSigint = installSigintHandler(session);
+
+    // Single-run mode: approval answers come from the terminal when there is
+    // one; with piped stdin there is nobody to ask, so such calls are declined
+    // unless --yes was given.
+    let approvalInput = null;
+    agent.approve = createApprover({
+      output,
+      session,
+      yes: options.yes,
+      readLine: stdinIsTTY
+        ? (signal) => {
+            approvalInput ??= createLineQueue(createInterface({ input: process.stdin, terminal: false }));
+            return approvalInput.nextApproval(signal);
+          }
+        : null,
+    });
+    const result = await executeTurn(agent, task, {
+      session,
+      output,
+      delegate: options.delegate && task ? splitDelegateTasks(task) : null,
+    });
+    session.turns += 1;
+    // A one-shot run is saved when it can be picked up later: it was
+    // interrupted or failed (so `--resume` / `/continue` can finish it), or it
+    // continued a restored session. Completed one-shots are not saved.
+    if (!result.ok || session.restored) {
+      const saved = await saveSession(agent, session, output);
+      if (saved && !result.ok && agent.canContinue) {
+        output.infoLine(`Session ${session.sessionId} saved; \`terminal-code-agent --resume\` (chat) or \`terminal-code-agent --once --resume\` continues it.`);
+      }
+    }
+    uninstallSigint();
+    if (!result.ok) {
+      process.exitCode = result.aborted ? 130 : exitCodeForError(result.error);
+    }
+  } finally {
+    await agent.close();
   }
 }
 

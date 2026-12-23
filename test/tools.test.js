@@ -26,15 +26,15 @@ function toolByName(tools, name) {
   return tools.find((tool) => tool.name === name);
 }
 
-test("eight tools are exposed with OpenAI-compatible schemas", async (t) => {
+test("nine tools are exposed with OpenAI-compatible schemas", async (t) => {
   const workspace = await makeWorkspace(t);
   const tools = createTools({ config: makeConfig(workspace), runSubagent: async () => "ok" });
   assert.deepEqual(
     tools.map((tool) => tool.name),
-    ["read_file", "create_or_edit_file", "delete_path", "search", "list_files", "execute_command", "delegate_to_subagent", "update_todos"],
+    ["read_file", "create_or_edit_file", "delete_path", "search", "list_files", "execute_command", "delegate_to_subagent", "update_todos", "manage_process"],
   );
   const openAi = toOpenAiTools(tools);
-  assert.equal(openAi.length, 8);
+  assert.equal(openAi.length, 9);
   for (const entry of openAi) {
     assert.equal(entry.type, "function");
     assert.equal(typeof entry.function.description, "string");

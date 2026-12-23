@@ -515,7 +515,7 @@ test("CLI /delegate, --delegate and /tools make subagent use explicit and visibl
   const input = ["/tools", "/delegate", "/delegate SUB one | SUB two", "/delegate SUB three", "/exit"].join("\n") + "\n";
   const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input });
   assert.equal(result.code, 0, result.stderr);
-  assert.match(result.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, delegate_to_subagent, update_todos — subagents enabled \(maxDepth 2, maxConcurrency 4, maxSteps 3\); file reads go through reader subagents\./);
+  assert.match(result.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, delegate_to_subagent, update_todos, manage_process — subagents enabled \(maxDepth 2, maxConcurrency 4, maxSteps 3\); file reads go through reader subagents\./);
   assert.match(result.stderr, /Usage: \/delegate <task>/);
   assert.match(result.stderr, /· delegate_to_subagent: 2 tasks in parallel|· delegate_to_subagent: .*SUB one/);
   assert.match(result.stderr, /▶ sub-1 \(1\/2\) started .*: SUB one/);
@@ -543,7 +543,7 @@ test("CLI /delegate, --delegate and /tools make subagent use explicit and visibl
   );
   const disabled = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "/tools\n/delegate SUB x\n/exit\n" });
   assert.equal(disabled.code, 0, disabled.stderr);
-  assert.match(disabled.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, update_todos — subagents disabled/);
+  assert.match(disabled.stderr, /Tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, update_todos, manage_process — subagents disabled/);
   assert.match(disabled.stderr, /Cannot delegate: subagents are disabled/);
 });
 
@@ -612,7 +612,7 @@ test("CLI shows thinking blocks on stderr and answer text on stdout, streaming a
   assert.equal(streamed.code, 0, streamed.stderr);
   assert.equal(streamed.stdout, "Let me check.\nDone: hi\n");
   // A rule separates progress lines from the chat text that follows them.
-  assert.match(streamed.stderr, /┌ thinking\n│ The user wants X\.\n│ I should run a command\.\n└ thought for \d+m?s\n─{8,}\n· execute_command: echo hi\n┌ thinking\n│ Summarize\.\n└ thought for \d+m?s\n─{8,}\n$/);
+  assert.match(streamed.stderr, /┌ thinking\n│ The user wants X\.\n│ I should run a command\.\n└ thought for \d+m?s\n─{8,}\n· execute_command: echo hi\n┌ thinking\n│ Summarize\.\n└ thought for \d+m?s\n─{8,}\n/);
 
   // Non-streaming: the complete block is printed per step, and the answer text
   // that accompanied the tool call ("answering block") is shown too.
@@ -791,7 +791,7 @@ test("CLI colors thinking, tool calls, errors and subagent lines distinctly, and
   assert.equal(plain.stdout, "Working on it.\nAll done.\n");
   assert.ok(!plain.stderr.includes("\x1b["), plain.stderr);
   assert.match(plain.stderr, /^┌ thinking\n│ Main plan\.\n└\n─{8,}\n· execute_command: echo hi\n· delegate_to_subagent: SUB one\n▶ sub-1 started/);
-  assert.match(plain.stderr, /    │ sub-1 ┌ thinking\n    │ sub-1 │ Sub plan\.\n    │ sub-1 └\n    │ sub-1 ▸ Checking\.\n    │ sub-1 · read_file: missing\.txt\n    │   ✗ .*missing\.txt.*\n    │ sub-1 ▸ Sub report\.\n✓ sub-1 finished in \d+m?s: SUB one\n─{8,}\n$/);
+  assert.match(plain.stderr, /    │ sub-1 ┌ thinking\n    │ sub-1 │ Sub plan\.\n    │ sub-1 └\n    │ sub-1 ▸ Checking\.\n    │ sub-1 · read_file: missing\.txt\n    │   ✗ .*missing\.txt.*\n    │ sub-1 ▸ Sub report\.\n✓ sub-1 finished in \d+m?s: SUB one\n─{8,}\n/);
 
   // FORCE_COLOR turns colors on even for a pipe: each role has its own color.
   const colored = await runCli(["--once", "go"], { cwd: dir, env: { FORCE_COLOR: "1", NO_COLOR: undefined } });
@@ -807,7 +807,7 @@ test("CLI colors thinking, tool calls, errors and subagent lines distinctly, and
   assert.ok(err.includes(`${RED}  ✗ `), err);
   assert.ok(err.includes(`${DIM}────`), err);
   // Stripping the escape codes yields exactly the plain rendering.
-  const stripTimes = (text) => text.replace(/\x1b\[[0-9;]*m/g, "").replace(/in \d+m?s/g, "in Ns");
+  const stripTimes = (text) => text.replace(/\x1b\[[0-9;]*m/g, "").replace(/in \d+m?s/g, "in Ns").replace(/\d+\.\d+ tokens\/s/g, "RATE tokens/s");
   assert.equal(stripTimes(err), stripTimes(plain.stderr));
 
   // FORCE_COLOR=2 (or a 256-color terminal) selects the soft pastel palette.
@@ -1264,7 +1264,7 @@ test("CLI shows repaired tool calls and the tool-call reminder as short status l
   assert.equal(verbose.code, 0, verbose.stderr);
   assert.match(verbose.stderr, /\[llm\] reply described a tool action without calling a tool; reminded once \(28 chars\): I'll start by reading a\.txt\./);
   assert.match(verbose.stderr, /\[tool\] read_file call repaired: name "Read-File" → read_file, trailing-commas, extra-text/);
-  assert.match(verbose.stderr, /tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, update_todos\)/);
+  assert.match(verbose.stderr, /tools: read_file, create_or_edit_file, delete_path, search, list_files, execute_command, update_todos, manage_process\)/);
 });
 
 test("CLI: the command policy refuses shell file reads/writes with the right tool named, and the model recovers", async (t) => {
@@ -1870,4 +1870,61 @@ test("CLI loop checkpoint shows the last result and permits explicit retry; goal
   assert.doesNotMatch(all, /--- User instruction 2 ---/);
   assert.match(result.stdout, /reviewed/);
   assert.equal(server.requests.length, 4);
+});
+
+test("CLI stops managed background processes when a one-shot run ends", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "server.cjs"), "setInterval(() => {}, 1000);\n");
+  const server = await startMockLlm((body, index) => index === 0
+    ? toolCallsResponse([{ id: "start", name: "execute_command", arguments: { command: "node server.cjs", background: true } }])
+    : textResponse("done"));
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, projectMap: { enabled: false }, cache: { enabled: false } }));
+  const result = await runCli(["--once", "start a server"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  const toolResult = server.requests[1].body.messages.find((m) => m.role === "tool");
+  const started = JSON.parse(toolResult.content);
+  assert.ok(started.pid > 0);
+  assert.throws(() => process.kill(started.pid, 0), (error) => error.code === "ESRCH");
+});
+
+test("CLI lists and stops managed processes without a model call", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "server.cjs"), "setInterval(() => {}, 1000);\n");
+  const server = await startMockLlm((body, index) => index === 0
+    ? toolCallsResponse([{ id: "start", name: "execute_command", arguments: { command: "node server.cjs", background: true } }])
+    : textResponse("started"));
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, projectMap: { enabled: false }, cache: { enabled: false } }));
+  const result = await runCli(["--chat", "--no-stream", "--no-session"], { cwd: dir, input: "start a server\n/processes\n/stop_process process-1\n/processes\n/exit\n" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /process-1: running — node server\.cjs/);
+  assert.match(result.stderr, /process-1: exited/);
+  assert.equal(server.requests.length, 2);
+});
+
+test("CLI reports measured output throughput and configured context, or unavailable without token usage", async (t) => {
+  const dir = await makeTempDir(t);
+  let mode = "json";
+  const server = await startMockLlm(() => {
+    if (mode === "missing") return { body: { choices: [{ message: { role: "assistant", content: "done" }, finish_reason: "stop" }] } };
+    if (mode === "stream") return { sse: [
+      { choices: [{ delta: { content: "done" }, finish_reason: null }] },
+      { choices: [{ delta: {}, finish_reason: "stop" }] },
+      { choices: [], usage: { completion_tokens: 12 } },
+    ], delayMs: 20 };
+    return textResponse("done", { usage: { completion_tokens: 10 } });
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m" }, contextLimit: 4321, projectMap: { enabled: false }, cache: { enabled: false } }));
+  for (mode of ["json", "stream", "missing"]) {
+    const args = mode === "stream" ? ["--once", "go"] : ["--once", "--no-stream", "go"];
+    const result = await runCli(args, { cwd: dir, env: { NO_COLOR: "1", FORCE_COLOR: undefined } });
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout, "done\n");
+    const match = result.stderr.match(/Model output throughput \(last request, includes latency and retries\): (.+?); configured context budget: 4,321 tokens\./);
+    assert.ok(match, result.stderr);
+    if (mode === "missing") assert.equal(match[1], "unavailable");
+    else assert.match(match[1], /^\d+\.\d tokens\/s$/);
+  }
 });

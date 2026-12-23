@@ -52,6 +52,7 @@ const PARAM_DESCRIPTIONS = Object.freeze({
   },
   execute_command: {
     command: "Shell command to run.",
+    background: "Start a managed background process; inspect or stop it with manage_process.",
     timeoutMs: null, // keeps the configured default from the full description
   },
   delegate_to_subagent: {
@@ -63,6 +64,8 @@ const PARAM_DESCRIPTIONS = Object.freeze({
 
 function describe(tool, config) {
   switch (tool.name) {
+    case "manage_process":
+      return "List, inspect or stop this agent's background processes. Check API readiness separately.";
     case "update_todos":
       return "For multi-step work, maintain the complete user-requested todo list. Statuses: pending, in_progress, done. Mark done only when verified; do not invent tasks. Empty list clears it.";
     case "read_file":
@@ -107,6 +110,7 @@ function describe(tool, config) {
       const blocked = Object.values(policy).includes("block");
       return (
         "Run a shell command in the workspace: tests, builds, linters, git, package managers, scripts. Returns exit code, stdout and stderr; commands are non-interactive and time out." +
+        (tool.parameters?.properties?.background ? " For servers set background=true; inspect or stop using manage_process and verify readiness separately." : "") +
         (notFor.length > 0
           ? ` Not for ${notFor.join(", ")}${blocked ? "; such commands are refused — use the named tool instead" : ""}. Follow any [policy note], [loop guard] or [hint] in a result.`
           : "")
