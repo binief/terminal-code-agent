@@ -164,3 +164,29 @@ test("truncateUtf8 cuts on a character boundary", () => {
   assert.equal(truncateUtf8("éé", 3), "é");
   assert.equal(truncateUtf8("abc", 0), "");
 });
+
+test("instruction-preserving trim retains every user correction in chronological order", () => {
+  const messages = [
+    { role: "system", content: "rules" },
+    { role: "user", content: "Build the feature" },
+    { role: "assistant", content: "old work ".repeat(120) },
+    { role: "user", content: "Do not change the database" },
+    { role: "assistant", content: "more old work ".repeat(120) },
+    { role: "user", content: "Keep the existing API" },
+    { role: "assistant", content: "recent" },
+  ];
+  const result = trimMessages(messages, { maxTokens: 120, preserveUserMessages: true });
+  assert.ok(result.dropped > 0);
+  assert.deepEqual(result.messages.filter((m) => m.role === "user").map((m) => m.content), ["Build the feature", "Do not change the database", "Keep the existing API"]);
+  assert.ok(result.tokens <= 120);
+});
+
+test("instruction-preserving trim refuses to truncate instructions or lose the newest tool group", () => {
+  const messages = [
+    { role: "user", content: "important ".repeat(100) },
+    { role: "assistant", content: "", tool_calls: [{ id: "c", type: "function", function: { name: "search", arguments: "{}" } }] },
+    { role: "tool", name: "search", tool_call_id: "c", content: "result" },
+  ];
+  assert.throws(() => trimMessages(messages, { maxTokens: 30, preserveUserMessages: true }), (e) => e.code === "ERR_CONTEXT_INSTRUCTIONS");
+  assert.equal(messages[0].content, "important ".repeat(100));
+});

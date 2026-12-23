@@ -1,7 +1,7 @@
 import { AgentError, ApprovalInterruptedError } from "./errors.js";
 import { chatCompletion, streamChatCompletion } from "./llm.js";
 import { createCopilotAuth } from "./copilot.js";
-import { estimateMessagesTokens, trimMessages } from "./context.js";
+import { estimateMessagesTokens, trimMessages, truncateUtf8 } from "./context.js";
 import { createTools, runTool, toOpenAiTools } from "./tools/index.js";
 import { validateTodos, formatTodos } from "./tools/todo.js";
 import { createCallLedger } from "./loop-guard.js";
@@ -808,13 +808,21 @@ export class Agent {
 
       const todoNote = this._todos.length ? { role: "system", content: `Current session todo list (advisory; user instructions take precedence):\n${formatTodos(this._todos)}` } : null;
       const todoReserve = todoNote ? estimateMessagesTokens([todoNote]) : 0;
-      let trimmed = trimMessages(this.messages, { maxTokens: Math.max(1, contextLimit - todoReserve) });
+      const trim = (maxTokens) => {
+        try {
+          return trimMessages(this.messages, { maxTokens, preserveUserMessages: true });
+        } catch (error) {
+          if (error?.code === "ERR_CONTEXT_INSTRUCTIONS") throw new AgentError(error.message, { code: error.code });
+          throw error;
+        }
+      };
+      let trimmed = trim(Math.max(1, contextLimit - todoReserve));
       let contextNote = null;
       if (trimmed.dropped > 0) {
         // Make room for a note in place of the dropped messages, then tell
         // the model what it can no longer see so it does not redo that work,
         // and release the read coverage of results it can no longer see.
-        trimmed = trimMessages(this.messages, { maxTokens: Math.max(1, contextLimit - todoReserve - CONTEXT_NOTE_RESERVE_TOKENS) });
+        trimmed = trim(Math.max(1, contextLimit - todoReserve - CONTEXT_NOTE_RESERVE_TOKENS));
         contextNote = this._contextNote(trimmed.messages);
       }
       if (trimmed.dropped > 0 || trimmed.truncated) {
@@ -888,6 +896,11 @@ export class Agent {
       }
       this._pendingNudge = false;
       this.emit({ type: "llm_response", step: step + 1, usage: response.usage, finishReason: response.finishReason });
+      if (response.finishReason === "length") {
+        // Partial text may already have streamed, but incomplete tool calls must
+        // never be executed or recorded as completed work.
+        throw new AgentError("The model response was truncated by its output limit; the task is not complete. Increase the model output limit or provide a smaller task and retry.", { code: "ERR_LLM_TRUNCATED" });
+      }
       if (typeof response.reasoning === "string" && response.reasoning.length > 0) {
         // Full reasoning for this step (also emitted after streaming, so
         // non-streaming consumers and logs see one complete block). It is not
@@ -1013,33 +1026,54 @@ export class Agent {
    * @returns {{ index: number, message: object } | null}
    */
   _contextNote(keptMessages) {
-    const keptToolCallIds = new Set(keptMessages.filter((m) => m.role === "tool").map((m) => m.tool_call_id));
-    // Dropped = every message of the history that is not in the request. The
-    // kept suffix is contiguous, so everything before its first message (apart
-    // from the pinned system/task messages) was dropped.
+    const remaining = new Map();
+    for (const m of keptMessages) if (m.role === "tool") remaining.set(m.tool_call_id, (remaining.get(m.tool_call_id) ?? 0) + 1);
     let systemCount = 0;
     while (systemCount < this.messages.length && this.messages[systemCount]?.role === "system") systemCount += 1;
     const firstTask = this.messages[systemCount]?.role === "user" ? this.messages[systemCount] : null;
     const dropped = [];
-    for (let i = systemCount; i < this.messages.length; i++) {
+    const failed = [];
+    // Match repeated tool IDs newest-first, just as the retained suffix does.
+    for (let i = this.messages.length - 1; i >= systemCount; i--) {
       const message = this.messages[i];
-      if (message === firstTask) continue;
-      if (message.role === "assistant" && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
-        if (!message.tool_calls.every((call) => keptToolCallIds.has(call.id))) dropped.push(message);
+      if (message.role !== "assistant" || !Array.isArray(message.tool_calls) || !message.tool_calls.length) continue;
+      let allKept = true;
+      for (const call of message.tool_calls) {
+        const n = remaining.get(call.id) ?? 0;
+        if (n > 0) remaining.set(call.id, n - 1);
+        else allKept = false;
       }
+      if (allKept) continue;
+      dropped.push(message);
+      const failedCalls = [];
+      for (let j = i + 1; j < this.messages.length && this.messages[j].role === "tool"; j++) {
+        const result = this.messages[j];
+        const call = message.tool_calls.find((c) => c.id === result.tool_call_id);
+        const name = call?.function?.name;
+        const text = typeof result.content === "string" ? result.content : "";
+        // These tool formats expose a definite failure. Other outputs are
+        // intentionally unknown, not evidence of successful task completion.
+        if (call && ((["create_or_edit_file", "delete_path", "execute_command"].includes(name) && text.startsWith("Error:")) ||
+            (name === "execute_command" && /^exit_code: (?:-\d+|[1-9]\d*)\b/.test(text)))) failedCalls.push(call);
+      }
+      if (failedCalls.length) failed.push({ role: "assistant", tool_calls: failedCalls });
     }
+    dropped.reverse();
+    failed.reverse();
     const droppedCalls = dropped.reduce((n, m) => n + m.tool_calls.length, 0);
     // Insert after the pinned prefix: leading system messages and the task.
     let index = 0;
     while (index < keptMessages.length && keptMessages[index]?.role === "system") index += 1;
     if (firstTask && keptMessages[index]?.role === "user" && keptMessages[index].content === firstTask.content) index += 1;
-    const digest = summarizeDroppedWork(dropped);
+    const digest = truncateUtf8(summarizeDroppedWork(dropped), 200);
+    const failures = truncateUtf8(summarizeDroppedWork(failed), 100);
     const content =
-      `[context note: earlier messages were dropped from this request to fit the context limit` +
-      `${droppedCalls > 0 ? ` (${droppedCalls} tool call${droppedCalls === 1 ? "" : "s"} in ${dropped.length} step${dropped.length === 1 ? "" : "s"})` : ""}. ` +
-      "The task is the first user message in the conversation. The dropped work already happened: do not redo edits or commands, " +
-      `and re-read only the lines you still need${digest ? ` (already done: ${digest})` : ""}. ` +
-      "Continue from the most recent messages below.]";
+      `[context note: earlier messages were dropped to fit the context limit` +
+      `${droppedCalls > 0 ? ` (${droppedCalls} tool calls in ${dropped.length} steps)` : ""}. ` +
+      `Prior calls were attempted${digest ? `: ${digest}` : ""}. ` +
+      `${failures ? `Known failures: ${failures}. ` : ""}` +
+      "Other outcomes are unknown here; verify the workspace and results before retrying or claiming completion. " +
+      "Follow all retained user instructions in order; later instructions may supersede earlier ones.]";
     return { index, message: { role: "system", content } };
   }
 
