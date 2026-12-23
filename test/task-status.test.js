@@ -29,3 +29,22 @@ test("task status persists per workspace separately from report cache and is bou
   await fs.symlink(path.join(root, "task-status"), path.join(root, "alias"));
   await assert.rejects(() => assertCacheSeparate(path.join(root, "alias"), env), /overlaps/);
 });
+
+test("automatic checkpoints preserve manual handoffs and model writes preserve checkpoints", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "tca-checkpoint-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const store = createTaskStatusStore(path.join(root, "workspace"), { TERMINAL_CODE_AGENT_CONFIG_DIR: root });
+  await store.write("# Manual\nDecision: use parser");
+  await store.checkpoint("## Automatic progress checkpoint\n- [done] inspect parser");
+  await store.checkpoint("## Automatic progress checkpoint\n- [done] implement parser");
+  let content = await store.read();
+  assert.match(content, /Decision: use parser/);
+  assert.match(content, /implement parser/);
+  assert.doesNotMatch(content, /inspect parser/);
+  await store.write("# Manual\nDecision: retain parser");
+  content = await store.read();
+  assert.match(content, /retain parser/);
+  assert.match(content, /implement parser/);
+  await assert.rejects(() => store.checkpoint("x".repeat(MAX_STATUS_BYTES)), /at most/);
+  assert.equal(await store.read(), content);
+});

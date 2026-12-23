@@ -534,7 +534,7 @@ test("an interrupted run can be continued: the next request carries a resume nud
 
   // Subsequent runs are normal: no nudge.
   assert.equal(await agent.run("next"), "answer 2");
-  assert.ok(!server.requests[2].body.messages.some((m) => m.role === "system"));
+  assert.ok(!server.requests[2].body.messages.some((m) => m.role === "system" && /interrupted or failed\. Continue from where it stopped/.test(m.content)));
 
   // A failure that made progress is also resumable via a plain follow-up run,
   // and a custom continue message is honoured.

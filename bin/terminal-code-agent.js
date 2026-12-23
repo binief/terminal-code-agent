@@ -81,8 +81,8 @@ function printUsage(stream) {
       "      --chat             Stay in chat mode after the task even when stdin is not a TTY",
       "      --delegate         Run the task through subagents explicitly (split parallel tasks with \" | \")",
       "  -y, --yes              Approve every tool call that would otherwise ask for confirmation (\"approval\" in config)",
-      "      --no-cache         Do not read or write the persistent reader-report cache for this run (\"cache\" in config)",
-      "      --no-map           Do not pin the project map (workspace snapshot) for this run (\"projectMap\" in config)",
+      "      --cache / --no-cache  Enable / disable the persistent reader-report cache for this run (default off)",
+      "      --map / --no-map      Enable / disable the project map for this run (default off)",
       "      --resume[=<id>]    Restore the last saved session of this workspace (or the given id) before starting; with",
       "                         --once and no task, continue its interrupted work",
       "      --no-session       Do not save this chat (\"session\" in config; sessions are saved after every turn)",
@@ -166,8 +166,10 @@ function parseArgv(argv) {
     else if (arg === "--delegate") options.delegate = true;
     else if (arg === "--yes" || arg === "-y") options.yes = true;
     else if (arg === "--no-cache") options.noCache = true;
+    else if (arg === "--cache") options.noCache = false;
     else if (arg === "--no-config") options.noConfig = true;
     else if (arg === "--no-map") options.noMap = true;
+    else if (arg === "--map") options.noMap = false;
     else if (arg === "--no-session") options.noSession = true;
     else if (arg === "--resume") options.resume = "latest";
     else if (arg.startsWith("--resume=")) {
@@ -2137,8 +2139,8 @@ async function main() {
       },
     };
   }
-  if (options.noCache) config = { ...config, cache: { ...config.cache, enabled: false } };
-  if (options.noMap) config = { ...config, projectMap: { ...config.projectMap, enabled: false } };
+  if (options.noCache !== undefined) config = { ...config, cache: { ...config.cache, enabled: !options.noCache } };
+  if (options.noMap !== undefined) config = { ...config, projectMap: { ...config.projectMap, enabled: !options.noMap } };
 
   const color = options.color ?? config.color ?? "auto";
   const output = createOutput({ color, markdown: options.markdown, markdownDefault: config.markdown !== false });

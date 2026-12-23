@@ -40,11 +40,11 @@ export const DEFAULT_CONFIG = Object.freeze({
   // Compact workspace snapshot pinned as a system message at session start
   // (top-level agent only). `maxTokens` is a hard budget; `depth` the
   // starting tree depth, reduced until the map fits.
-  projectMap: Object.freeze({ enabled: true, maxTokens: 3000, depth: 3 }),
+  projectMap: Object.freeze({ enabled: false, maxTokens: 3000, depth: 3 }),
   // Persistent cache of reader-subagent reports, outside the workspace.
   // `dir: null` = <user config dir>/cache. Entries are keyed by file
   // content (size + mtime, verified by SHA-256) so a changed file is a miss.
-  cache: Object.freeze({ enabled: true, dir: null, maxBytes: 50 * 1024 * 1024, maxAgeDays: 30 }),
+  cache: Object.freeze({ enabled: false, dir: null, maxBytes: 50 * 1024 * 1024, maxAgeDays: 30 }),
   // Saved chat sessions (conversation history), so a chat can be resumed
   // after the process ended. `dir: null` = <user config dir>/sessions; one
   // subfolder per workspace; `keep` newest sessions per workspace are kept.
