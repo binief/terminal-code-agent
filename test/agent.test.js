@@ -1993,3 +1993,15 @@ test("truncated response after a tool result leaves completed steps resumable", 
   assert.equal(await agent.continueRun(), "continued");
   assert.ok(!server.requests[2].body.messages.some((m) => m.role === "assistant" && m.content === "incomplete"));
 });
+
+test("llm_response includes elapsed request time alongside provider token usage", async (t) => {
+  const server = await startMockLlm(() => textResponse("done", { usage: { completion_tokens: 12 } }));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url);
+  const events = [];
+  const agent = createAgent({ config, onEvent: (event) => events.push(event) });
+  assert.equal(await agent.run("go", { stream: false }), "done");
+  const response = events.find((event) => event.type === "llm_response");
+  assert.equal(response.usage.completion_tokens, 12);
+  assert.ok(Number.isFinite(response.durationMs) && response.durationMs > 0);
+});

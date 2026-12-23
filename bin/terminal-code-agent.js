@@ -796,6 +796,7 @@ function handleEvent(event, { verbose, output, session }) {
     return;
   }
   if (event.type === "llm_response" && topLevel) {
+    session.lastModelMetrics = { usage: event.usage, durationMs: event.durationMs };
     // The step is over: flush the answer's Markdown renderer, and close the
     // thinking block if the step ended with tool calls (or nothing).
     output.answerEnd();
@@ -1339,7 +1340,18 @@ async function runCopilotCommand(action, options, output) {
  * arrives. Errors are reported to stderr and returned (never thrown), so the
  * chat loop can continue afterwards.
  */
+function formatModelMetrics(metrics, contextLimit) {
+  const count = metrics?.usage?.completion_tokens ?? metrics?.usage?.output_tokens;
+  const duration = metrics?.durationMs;
+  const rate = Number.isFinite(count) && count >= 0 && Number.isFinite(duration) && duration > 0
+    ? `${(count * 1000 / duration).toFixed(1)} tokens/s`
+    : "unavailable";
+  const context = Number.isFinite(contextLimit) ? `${contextLimit.toLocaleString("en-US")} tokens` : "unavailable";
+  return `Model output throughput (last request, includes latency and retries): ${rate}; configured context budget: ${context}.`;
+}
+
 async function executeTurn(agent, text, { session, output, delegate = null }) {
+  session.lastModelMetrics = null;
   session.streamed = false;
   session.deltaStep = null;
   session.thinkingShownStep = null;
@@ -1385,6 +1397,7 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
     return { ok: false, aborted: false, error };
   } finally {
     output.waitingStop();
+    output.infoLine(formatModelMetrics(session.lastModelMetrics, agent.config.contextLimit));
     session.activeAbort = null;
   }
 }

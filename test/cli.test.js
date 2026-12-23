@@ -612,7 +612,7 @@ test("CLI shows thinking blocks on stderr and answer text on stdout, streaming a
   assert.equal(streamed.code, 0, streamed.stderr);
   assert.equal(streamed.stdout, "Let me check.\nDone: hi\n");
   // A rule separates progress lines from the chat text that follows them.
-  assert.match(streamed.stderr, /┌ thinking\n│ The user wants X\.\n│ I should run a command\.\n└ thought for \d+m?s\n─{8,}\n· execute_command: echo hi\n┌ thinking\n│ Summarize\.\n└ thought for \d+m?s\n─{8,}\n$/);
+  assert.match(streamed.stderr, /┌ thinking\n│ The user wants X\.\n│ I should run a command\.\n└ thought for \d+m?s\n─{8,}\n· execute_command: echo hi\n┌ thinking\n│ Summarize\.\n└ thought for \d+m?s\n─{8,}\n/);
 
   // Non-streaming: the complete block is printed per step, and the answer text
   // that accompanied the tool call ("answering block") is shown too.
@@ -791,7 +791,7 @@ test("CLI colors thinking, tool calls, errors and subagent lines distinctly, and
   assert.equal(plain.stdout, "Working on it.\nAll done.\n");
   assert.ok(!plain.stderr.includes("\x1b["), plain.stderr);
   assert.match(plain.stderr, /^┌ thinking\n│ Main plan\.\n└\n─{8,}\n· execute_command: echo hi\n· delegate_to_subagent: SUB one\n▶ sub-1 started/);
-  assert.match(plain.stderr, /    │ sub-1 ┌ thinking\n    │ sub-1 │ Sub plan\.\n    │ sub-1 └\n    │ sub-1 ▸ Checking\.\n    │ sub-1 · read_file: missing\.txt\n    │   ✗ .*missing\.txt.*\n    │ sub-1 ▸ Sub report\.\n✓ sub-1 finished in \d+m?s: SUB one\n─{8,}\n$/);
+  assert.match(plain.stderr, /    │ sub-1 ┌ thinking\n    │ sub-1 │ Sub plan\.\n    │ sub-1 └\n    │ sub-1 ▸ Checking\.\n    │ sub-1 · read_file: missing\.txt\n    │   ✗ .*missing\.txt.*\n    │ sub-1 ▸ Sub report\.\n✓ sub-1 finished in \d+m?s: SUB one\n─{8,}\n/);
 
   // FORCE_COLOR turns colors on even for a pipe: each role has its own color.
   const colored = await runCli(["--once", "go"], { cwd: dir, env: { FORCE_COLOR: "1", NO_COLOR: undefined } });
@@ -807,7 +807,7 @@ test("CLI colors thinking, tool calls, errors and subagent lines distinctly, and
   assert.ok(err.includes(`${RED}  ✗ `), err);
   assert.ok(err.includes(`${DIM}────`), err);
   // Stripping the escape codes yields exactly the plain rendering.
-  const stripTimes = (text) => text.replace(/\x1b\[[0-9;]*m/g, "").replace(/in \d+m?s/g, "in Ns");
+  const stripTimes = (text) => text.replace(/\x1b\[[0-9;]*m/g, "").replace(/in \d+m?s/g, "in Ns").replace(/\d+\.\d+ tokens\/s/g, "RATE tokens/s");
   assert.equal(stripTimes(err), stripTimes(plain.stderr));
 
   // FORCE_COLOR=2 (or a 256-color terminal) selects the soft pastel palette.
@@ -1901,4 +1901,30 @@ test("CLI lists and stops managed processes without a model call", async (t) => 
   assert.match(result.stderr, /process-1: running — node server\.cjs/);
   assert.match(result.stderr, /process-1: exited/);
   assert.equal(server.requests.length, 2);
+});
+
+test("CLI reports measured output throughput and configured context, or unavailable without token usage", async (t) => {
+  const dir = await makeTempDir(t);
+  let mode = "json";
+  const server = await startMockLlm(() => {
+    if (mode === "missing") return { body: { choices: [{ message: { role: "assistant", content: "done" }, finish_reason: "stop" }] } };
+    if (mode === "stream") return { sse: [
+      { choices: [{ delta: { content: "done" }, finish_reason: null }] },
+      { choices: [{ delta: {}, finish_reason: "stop" }] },
+      { choices: [], usage: { completion_tokens: 12 } },
+    ], delayMs: 20 };
+    return textResponse("done", { usage: { completion_tokens: 10 } });
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m" }, contextLimit: 4321, projectMap: { enabled: false }, cache: { enabled: false } }));
+  for (mode of ["json", "stream", "missing"]) {
+    const args = mode === "stream" ? ["--once", "go"] : ["--once", "--no-stream", "go"];
+    const result = await runCli(args, { cwd: dir, env: { NO_COLOR: "1", FORCE_COLOR: undefined } });
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout, "done\n");
+    const match = result.stderr.match(/Model output throughput \(last request, includes latency and retries\): (.+?); configured context budget: 4,321 tokens\./);
+    assert.ok(match, result.stderr);
+    if (mode === "missing") assert.equal(match[1], "unavailable");
+    else assert.match(match[1], /^\d+\.\d tokens\/s$/);
+  }
 });
