@@ -40,12 +40,12 @@
     "maxUnproductiveCalls": 10
   },
   "projectMap": {
-    "enabled": true,
+    "enabled": false,
     "maxTokens": 3000,
     "depth": 3
   },
   "cache": {
-    "enabled": true,
+    "enabled": false,
     "dir": null,
     "maxBytes": 52428800,
     "maxAgeDays": 30

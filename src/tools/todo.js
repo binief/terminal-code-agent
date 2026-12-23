@@ -35,7 +35,7 @@ export function createTodoTool({ getTodos, setTodos } = {}) {
     },
     async execute(args) {
       const todos = validateTodos(args?.todos);
-      set(todos);
+      await set(todos);
       return `Todo list updated:\n${formatTodos(get())}`;
     },
   };

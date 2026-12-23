@@ -55,6 +55,7 @@ test("CLI runs a task from arguments and prints the agent's final answer", async
     path.join(dir, "config.json"),
     JSON.stringify({
       instructions: ["agent.md"],
+      projectMap: { enabled: true },
       llm: { url: server.url, model: "mock-model" },
       contextLimit: 8000,
     }),
@@ -1396,7 +1397,7 @@ test("CLI: project map is shown by /map, the banner reports map and cache, and `
     return textResponse(`answer: ${tools[0].content}`);
   });
   t.after(() => server.close());
-  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, cache: { dir: cacheDir } }), "utf8");
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, cache: { enabled: true, dir: cacheDir }, projectMap: { enabled: true } }), "utf8");
 
   // Empty cache to start with.
   const statusBefore = await runCli(["cache", "status"], { cwd: dir });
@@ -1482,7 +1483,7 @@ test("CLI permissions: /permissions lists the rules, denied calls show the rule,
   });
   t.after(() => server.close());
   const permissions = { allow: ["Edit(src/**)"], ask: ["Bash(echo git commit *)"], deny: ["Read(.env)", "Read(./secrets/**)", "Bash(echo git push *)"] };
-  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { delegateReads: false }, permissions }), "utf8");
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { delegateReads: false }, projectMap: { enabled: true }, permissions }), "utf8");
 
   const input = ["/permissions", "/map", "env", "commit one", "y", "commit two", "a", "commit three", "/approve", "push", "/exit"].join("\n") + "\n";
   const chat = await runCli(["--chat", "--no-stream", "--no-color"], { cwd: dir, input });
@@ -1956,4 +1957,108 @@ test("persistent task handoff survives cache clear and is consulted in a fresh s
   const unsafeClear = await runCli(["cache", "clear"], { cwd: dir });
   assert.notEqual(unsafeClear.code, 0);
   assert.match(unsafeClear.stderr, /overlaps the task-status directory/);
+});
+
+test("todo progress is checkpointed during a failed turn and consulted by a fresh session", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) return toolCallsResponse([{ id: "todos", name: "update_todos", arguments: { todos: [
+      { task: "Analyze src/parser.js", status: "done" },
+      { task: "Implement feature", status: "in_progress" },
+    ] } }]);
+    if (index === 1) return { status: 500, body: { error: { message: "interrupted" } } };
+    return textResponse("resumed");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } }));
+  const first = await runCli(["--once", "build parser feature"], { cwd: dir });
+  assert.notEqual(first.code, 0, first.stderr);
+  const shown = await runCli(["--chat"], { cwd: dir, input: "/status\n/exit\n" });
+  assert.match(shown.stdout, /\[done\] Analyze src\/parser.js/);
+  assert.match(shown.stdout, /\[in_progress\] Implement feature/);
+  const resumed = await runCli(["--once", "resume parser feature"], { cwd: dir });
+  assert.equal(resumed.code, 0, resumed.stderr);
+  assert.match(server.requests.at(-1).body.messages[0].content, /Analyze src\/parser.js/);
+  assert.match(server.requests.at(-1).body.messages[0].content, /potentially stale data/);
+});
+
+test("map and report cache are off by default and flags enable or disable them", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm(() => textResponse("done"));
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }));
+  const off = await runCli(["--once", "hi"], { cwd: dir });
+  assert.equal(off.code, 0, off.stderr);
+  assert.ok(!server.requests.at(-1).body.messages.some((message) => String(message.content).includes("[project map")));
+  const cache = await runCli(["cache", "status"], { cwd: dir });
+  assert.match(cache.stdout, /cache.enabled: false/);
+  const on = await runCli(["--map", "--cache", "--once", "hi"], { cwd: dir });
+  assert.equal(on.code, 0, on.stderr);
+  assert.match(server.requests.at(-1).body.messages[0].content, /\[project map/);
+  const override = await runCli(["--map", "--no-map", "--cache", "--no-cache", "--once", "hi"], { cwd: dir });
+  assert.equal(override.code, 0, override.stderr);
+  assert.ok(!server.requests.at(-1).body.messages.some((message) => String(message.content).includes("[project map")));
+});
+
+test("checkpoint survives abrupt process termination while awaiting the next model response", async (t) => {
+  const dir = await makeTempDir(t);
+  let announceRequest;
+  const nextRequest = new Promise((resolve) => { announceRequest = resolve; });
+  let releaseResponse;
+  const responseBlocked = new Promise((resolve) => { releaseResponse = resolve; });
+  const server = await startMockLlm(async (body, index) => {
+    if (index === 0) return toolCallsResponse([{ id: "todos", name: "update_todos", arguments: { todos: [
+      { task: "Read src/main.js", status: "done" }, { task: "Implement feature", status: "pending" },
+    ] } }]);
+    announceRequest();
+    await responseBlocked;
+    return textResponse("too late");
+  });
+  t.after(() => { releaseResponse(); return server.close(); });
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }));
+  const child = spawn(process.execPath, [CLI, "--once", "work"], { cwd: dir, env: { ...process.env, TERMINAL_CODE_AGENT_CONFIG_DIR: `${dir}-cfg` }, stdio: ["ignore", "pipe", "pipe"] });
+  child.stdout.resume(); child.stderr.resume();
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  let timer;
+  try {
+    await Promise.race([nextRequest, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("model did not receive the next request")), 5000); })]);
+    child.kill("SIGKILL");
+    await exited;
+  } finally { clearTimeout(timer); child.kill("SIGKILL"); releaseResponse(); }
+  const shown = await runCli(["--chat"], { cwd: dir, input: "/status\n/exit\n" });
+  assert.match(shown.stdout, /\[done\] Read src\/main.js/);
+  assert.match(shown.stdout, /\[pending\] Implement feature/);
+});
+
+test("checkpoint write errors are visible while the agent continues", async (t) => {
+  const dir = await makeTempDir(t);
+  const invalidRoot = path.join(dir, "not-a-directory");
+  await fs.writeFile(invalidRoot, "file");
+  const server = await startMockLlm((body, index) => index === 0
+    ? toolCallsResponse([{ id: "todo", name: "update_todos", arguments: { todos: [{ task: "Inspect", status: "done" }] } }])
+    : textResponse("done"));
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }));
+  const result = await runCli(["--once", "work"], { cwd: dir, env: { TERMINAL_CODE_AGENT_CONFIG_DIR: invalidRoot } });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /Automatic checkpoint not saved/);
+});
+
+test("a resumed session preserves the prior checklist until it explicitly updates it", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) return toolCallsResponse([{ id: "todo", name: "update_todos", arguments: { todos: [{ task: "Finished analysis", status: "done" }, { task: "Implement", status: "pending" }] } }]);
+    if (index === 2) return toolCallsResponse([{ id: "list", name: "list_files", arguments: {} }]);
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }));
+  assert.equal((await runCli(["--once", "analyze"], { cwd: dir })).code, 0);
+  assert.equal((await runCli(["--once", "resume"], { cwd: dir })).code, 0);
+  const status = await runCli(["--chat"], { cwd: dir, input: "/status\n/exit\n" });
+  assert.match(status.stdout, /Previous checklist \(unconfirmed; verify relevance and state\):/);
+  assert.match(status.stdout, /\[done\] Finished analysis/);
+  assert.match(status.stdout, /\[pending\] Implement/);
+  assert.match(status.stdout, /Previous user request \(unconfirmed\): "analyze"/);
+  assert.match(status.stdout, /list_files: tool completed/);
 });
