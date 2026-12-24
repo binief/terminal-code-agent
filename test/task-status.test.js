@@ -48,3 +48,16 @@ test("automatic checkpoints preserve manual handoffs and model writes preserve c
   await assert.rejects(() => store.checkpoint("x".repeat(MAX_STATUS_BYTES)), /at most/);
   assert.equal(await store.read(), content);
 });
+
+test("status is isolated per session and rejects unsafe session ids", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "tca-status-session-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const env = { TERMINAL_CODE_AGENT_CONFIG_DIR: root };
+  const workspace = path.join(root, "workspace");
+  const first = createTaskStatusStore(workspace, env, "first");
+  const second = createTaskStatusStore(workspace, env, "second");
+  await Promise.all([first.checkpoint("first progress"), second.checkpoint("second progress")]);
+  assert.match(await createTaskStatusStore(workspace, env, "first").read(), /first progress/);
+  assert.doesNotMatch(await second.read(), /first progress/);
+  assert.throws(() => createTaskStatusStore(workspace, env, "../escape"), /valid session id/);
+});

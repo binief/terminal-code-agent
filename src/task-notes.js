@@ -7,8 +7,8 @@ import { ToolError } from "./errors.js";
 export const MAX_TASK_NOTES_BYTES = 6000;
 
 // Notes are independent of both the report cache and the existing checkpoint.
-export function createTaskNotesStore(workspace, env = process.env) {
-  const file = path.join(path.dirname(taskStatusPath(workspace, env)), "TASK_NOTES.md");
+export function createTaskNotesStore(workspace, env = process.env, sessionId = randomUUID()) {
+  const file = path.join(path.dirname(taskStatusPath(workspace, env, sessionId)), "TASK_NOTES.md");
   let chain = Promise.resolve();
   async function read() {
     let handle;
