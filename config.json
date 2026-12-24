@@ -40,7 +40,8 @@
     "maxUnproductiveCalls": 10
   },
   "taskNotes": {
-    "enabled": false
+    "enabled": false,
+    "batchSize": 1
   },
   "projectMap": {
     "enabled": false,
