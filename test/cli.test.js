@@ -2189,8 +2189,10 @@ test("independent sessions in one workspace keep checkpoints and notes isolated 
       const name = user.split(" ")[0];
       return toolCallsResponse([
         { id: "todos", name: "update_todos", arguments: { todos: [{ task: `${name} milestone`, status: "done" }] } },
-        { id: "notes", name: "update_task_notes", arguments: { action: "append", content: `${name} finding` } },
       ]);
+    }
+    if (tool && body.messages.at(-1)?.name === "update_todos") {
+      return toolCallsResponse([{ id: "notes", name: "update_task_notes", arguments: { action: "append", content: `${user.split(" ")[0]} finding` } }]);
     }
     return textResponse("done");
   });
@@ -2224,6 +2226,8 @@ test("compaction copies status and notes into the new session without changing t
     if (!body.tools?.length) return textResponse("Compacted findings.");
     if (body.messages.at(-1)?.role !== "tool") return toolCallsResponse([
       { id: "todos", name: "update_todos", arguments: { todos: [{ task: "first milestone", status: "done" }] } },
+    ]);
+    if (body.messages.at(-1)?.name === "update_todos") return toolCallsResponse([
       { id: "notes", name: "update_task_notes", arguments: { action: "append", content: "src/main.js:12 is the entry point" } },
     ]);
     return textResponse("done");
