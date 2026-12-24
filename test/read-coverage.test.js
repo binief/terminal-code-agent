@@ -351,3 +351,109 @@ test("user instructions exclude model handoffs and automatic continuations, incl
   ], compactionGoals: { instructions: ["Fix cancellation", "Preserve the database"] } });
   assert.deepEqual(agent.userInstructions, ["Fix cancellation", "Preserve the database", "Do not change the API"]);
 });
+
+for (const delegated of [false, true]) {
+  test(`exact-match failure permits one bounded recovery read (${delegated ? "delegated" : "direct"})`, async (t) => {
+    const workspace = await makeTempDir(t);
+    const lines = Array.from({ length: 150 }, (_, i) => i === 42 ? "    target = 'value'" : `line ${i + 1}`);
+    const original = lines.join("\r\n") + "\r\n";
+    await fs.writeFile(path.join(workspace, "app.py"), original);
+    await fs.writeFile(path.join(workspace, "other.py"), original);
+    const tools = createTools({
+      config: toolConfig(workspace, delegated ? { subagent: { maxDepth: 1, maxSteps: 3 } } : { subagent: { enabled: false } }),
+      runSubagent: async () => "", readWithSubagent: async () => "report",
+    });
+    const coverage = createReadCoverage();
+    const run = (name, args, id) => runTool(tools, name, args, { coverage, callId: id });
+    assert.equal((await run("read_file", { path: "app.py", offset: 1, limit: 120 }, "r1")).ok, true);
+    assert.equal((await run("read_file", { path: "other.py", offset: 1, limit: 120 }, "r2")).ok, true);
+    const edit = await run("create_or_edit_file", { path: "app.py", old_text: "    target  = 'value'", new_text: "    target = 'updated'" }, "e1");
+    assert.equal(edit.ok, false);
+    assert.match(edit.output, /include line 43/);
+    const unrelated = await run("read_file", { path: "other.py", offset: 40, limit: 10 }, "r3");
+    assert.equal(unrelated.code, "repeat");
+    const wrong = await run("read_file", { path: "app.py", offset: 1, limit: 20 }, "r4");
+    assert.equal(wrong.code, "repeat");
+    assert.match(wrong.output, /including line 43/);
+    const tooLarge = await run("read_file", { path: "app.py", offset: 1, limit: 120 }, "r5");
+    assert.equal(tooLarge.code, "repeat");
+    assert.match(tooLarge.output, /at most 100 lines/);
+    const recovery = await run("read_file", { path: "app.py", offset: 40, limit: 10 }, "r6");
+    assert.equal(recovery.ok, true);
+    assert.match(recovery.output, /    target = 'value'/);
+    assert.match(recovery.output, /One-time re-read/);
+    const again = await run("read_file", { path: "app.py", offset: 40, limit: 10 }, "r7");
+    assert.equal(again.code, "repeat");
+    const failedAgain = await run("create_or_edit_file", { path: "app.py", old_text: "    target  = 'value'", new_text: "x" }, "e2");
+    assert.equal(failedAgain.code, "edit_mismatch_repeat");
+    assert.doesNotMatch(failedAgain.output, /Re-read that region/);
+    assert.equal((await run("read_file", { path: "app.py", offset: 40, limit: 10 }, "r8")).code, "repeat");
+    const fixed = await run("create_or_edit_file", { path: "app.py", old_text: "    target = 'value'", new_text: "    target = 'updated'" }, "e3");
+    assert.equal(fixed.ok, true);
+    assert.equal(await fs.readFile(path.join(workspace, "app.py"), "utf8"), original.replace("    target = 'value'", "    target = 'updated'"));
+  });
+}
+
+test("edit mismatch without a near match allows one covered partial-overlap recovery read", async (t) => {
+  const workspace = await makeTempDir(t);
+  await fs.writeFile(path.join(workspace, "app.py"), numbered(150));
+  const tools = createTools({ config: toolConfig(workspace, { subagent: { enabled: false } }), runSubagent: async () => "" });
+  const coverage = createReadCoverage();
+  const run = (name, args, id) => runTool(tools, name, args, { coverage, callId: id });
+  await run("read_file", { path: "app.py", offset: 1, limit: 50 }, "a");
+  const mismatch = await run("create_or_edit_file", { path: "app.py", old_text: "missing", new_text: "replacement" }, "b");
+  assert.match(mismatch.output, /at most 100 lines/);
+  const partial = await run("read_file", { path: "app.py", offset: 45, limit: 10 }, "c");
+  assert.equal(partial.ok, true);
+  assert.match(partial.output, /line 045\nline 046/);
+  assert.match(partial.output, /line 054/);
+  assert.doesNotMatch(partial.output, /omitted/);
+  assert.equal((await run("read_file", { path: "app.py", offset: 45, limit: 10 }, "d")).code, "repeat");
+});
+
+test("loop guard counts repeated edit mismatches interleaved with refused reads", () => {
+  const ledger = createCallLedger();
+  ledger.record({ name: "create_or_edit_file", arguments: { path: "app.py", old_text: "a", new_text: "b" }, ok: false, code: "edit_mismatch_repeat" });
+  ledger.record({ name: "read_file", arguments: { path: "app.py", offset: 1, limit: 5 }, ok: false, code: "repeat" });
+  ledger.record({ name: "create_or_edit_file", arguments: { path: "app.py", old_text: "c", new_text: "d" }, ok: false, code: "edit_mismatch_repeat" });
+  assert.equal(ledger.unproductive().streak, 3);
+  assert.equal(ledger.unproductive().last.reason, "repeated edit mismatch");
+  ledger.record({ name: "create_or_edit_file", arguments: { path: "app.py", old_text: "correct", new_text: "fixed" }, ok: true, output: "Edited" });
+  assert.equal(ledger.unproductive().streak, 0);
+});
+
+test("agent stops alternating edit mismatches and refused re-reads", async (t) => {
+  const workspace = await makeTempDir(t);
+  await fs.writeFile(path.join(workspace, "app.py"), "    value = 1\n");
+  const trace = [
+    { name: "read_file", arguments: { path: "app.py", offset: 1, limit: 1 } },
+    { name: "create_or_edit_file", arguments: { path: "app.py", old_text: "value  = 1", new_text: "value = 2" } },
+    { name: "read_file", arguments: { path: "app.py", offset: 1, limit: 1 } },
+    { name: "create_or_edit_file", arguments: { path: "app.py", old_text: "value   = 1", new_text: "value = 2" } },
+    { name: "read_file", arguments: { path: "app.py", offset: 1, limit: 1 } },
+    { name: "create_or_edit_file", arguments: { path: "app.py", old_text: "value    = 1", new_text: "value = 2" } },
+  ];
+  const server = await startMockLlm((_, index) => toolCallsResponse([{ id: `c${index}`, ...trace[Math.min(index, trace.length - 1)] }]));
+  t.after(() => server.close());
+  const config = await resolveConfig({ llm: { url: server.url, model: "m", stream: false }, workspace, maxSteps: 20, subagent: { enabled: false }, loopGuard: { maxUnproductiveCalls: 3 } }, { baseDir: workspace });
+  const agent = createAgent({ config });
+  await assert.rejects(() => agent.run("edit app.py"), (error) => error.code === "ERR_AGENT_LOOP" && /repeated edit mismatch/.test(error.message));
+  assert.equal(server.requests.length, 6);
+  assert.equal(await fs.readFile(path.join(workspace, "app.py"), "utf8"), "    value = 1\n");
+  assert.equal(agent.canContinue, true);
+});
+
+test("recovery read still obeys read permissions", async (t) => {
+  const workspace = await makeTempDir(t);
+  await fs.writeFile(path.join(workspace, "app.py"), "    value = 1\n");
+  const server = await startMockLlm((_, index) => index === 0
+    ? toolCallsResponse([{ id: "edit", name: "create_or_edit_file", arguments: { path: "app.py", old_text: "value  = 1", new_text: "value = 2" } }])
+    : index === 1 ? toolCallsResponse([{ id: "read", name: "read_file", arguments: { path: "app.py", offset: 1, limit: 1 } }]) : textResponse("done"));
+  t.after(() => server.close());
+  const config = await resolveConfig({ llm: { url: server.url, model: "m", stream: false }, workspace, subagent: { enabled: false }, permissions: { deny: ["Read(app.py)"] } }, { baseDir: workspace });
+  const agent = createAgent({ config });
+  assert.equal(await agent.run("edit app.py"), "done");
+  const result = agent.messages.find((message) => message.tool_call_id === "read");
+  assert.match(result.content, /denied/i);
+  assert.doesNotMatch(result.content, /value = 1/);
+});

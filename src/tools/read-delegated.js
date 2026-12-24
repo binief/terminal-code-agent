@@ -274,9 +274,13 @@ export function createDelegatedReadFileTool({ config, readWithSubagent, reportCa
       // Exact range: refuse what the model already has, omit the seen part
       // of a partial overlap, and show the coverage picture.
       const plan = coverage.plan(fileKey, start + 1, end);
+      if (plan.seen.length > 0 && coverage.takeEditRecovery(fileKey, start + 1, end)) {
+        coverage.record({ fileKey, first: start + 1, last: end, callId });
+        return `${header(start + 1, end)}\n${file.lines.slice(start, end).join("\n")}\n\n[One-time re-read after an exact-match edit failure; copy the exact text before retrying.]`;
+      }
       if (plan.fresh.length === 0) {
         const refusals = coverage.refused(fileKey);
-        throw new ToolError(coveredReadMessage({ relPath, first: start + 1, last: end, shown: plan.shown, refusals }), {
+        throw new ToolError(coveredReadMessage({ relPath, first: start + 1, last: end, shown: plan.shown, refusals }) + coverage.editRecoveryHint(fileKey), {
           code: "repeat",
         });
       }
@@ -292,7 +296,7 @@ export function createDelegatedReadFileTool({ config, readWithSubagent, reportCa
           pieces.push(`[lines ${formatRanges([r])} omitted: already returned earlier in this conversation]`);
         }
       }
-      return pieces.join("\n") + coverageNote(coverage.ranges(fileKey), start + 1, end);
+      return pieces.join("\n") + coverageNote(coverage.ranges(fileKey), start + 1, end) + coverage.editRecoveryHint(fileKey);
     }
 
     const lines = file.lines.slice(start, end);
