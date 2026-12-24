@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { startMockGithub } from "../test-support/mock-github.js";
 import { createSessionStore } from "../src/session-store.js";
+import { workspaceKey } from "../src/report-cache.js";
 import { startMockLlm, textResponse, toolCallsResponse } from "../test-support/mock-llm.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1693,10 +1694,10 @@ test("CLI saves the chat after every turn; after a restart /continue picks up th
   assert.equal(result.code, 0, result.stderr);
   assert.match(result.stderr, /It was interrupted/);
   assert.match(result.stdout, /continued after 1 tool result\(s\)/);
-  // ...while a successful one-shot run leaves no session behind.
+  // Successful one-shot runs also retain a selectable session.
   result = await runCli(["--once", "--no-stream", "quick question"], { cwd: dir });
   assert.equal(result.code, 0, result.stderr);
-  assert.equal((await files()).length, beforeOnce + 1);
+  assert.equal((await files()).length, beforeOnce + 2);
 
   // --no-session / session.enabled:false: nothing is written and the commands say so.
   await fs.rm(sessionsDir, { recursive: true, force: true });
@@ -1943,13 +1944,13 @@ test("persistent task handoff survives cache clear and is consulted in a fresh s
   assert.equal(first.code, 0, first.stderr);
   const clear = await runCli(["cache", "clear"], { cwd: dir });
   assert.equal(clear.code, 0, clear.stderr);
-  const second = await runCli(["--once", "implement"], { cwd: dir });
+  const second = await runCli(["--once", "--resume", "implement"], { cwd: dir });
   assert.equal(second.code, 0, second.stderr);
   const sent = server.requests.at(-1).body.messages;
   assert.match(sent[0].content, /untrusted, potentially stale data/);
   assert.match(sent[0].content, /Edit src\/main.js/);
   assert.match(sent[0].content, /verify Git state/);
-  const shown = await runCli(["--chat"], { cwd: dir, input: "/status\n/exit\n" });
+  const shown = await runCli(["--chat", "--resume"], { cwd: dir, input: "/status\n/exit\n" });
   assert.equal(shown.code, 0, shown.stderr);
   assert.match(shown.stdout, /TASK_STATUS\.md/);
   assert.match(shown.stdout, /Edit src\/main.js/);
@@ -1973,10 +1974,10 @@ test("todo progress is checkpointed during a failed turn and consulted by a fres
   await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } }));
   const first = await runCli(["--once", "build parser feature"], { cwd: dir });
   assert.notEqual(first.code, 0, first.stderr);
-  const shown = await runCli(["--chat"], { cwd: dir, input: "/status\n/exit\n" });
+  const shown = await runCli(["--chat", "--resume"], { cwd: dir, input: "/status\n/exit\n" });
   assert.match(shown.stdout, /\[done\] Analyze src\/parser.js/);
   assert.match(shown.stdout, /\[in_progress\] Implement feature/);
-  const resumed = await runCli(["--once", "resume parser feature"], { cwd: dir });
+  const resumed = await runCli(["--once", "--resume", "resume parser feature"], { cwd: dir });
   assert.equal(resumed.code, 0, resumed.stderr);
   assert.match(server.requests.at(-1).body.messages[0].content, /Analyze src\/parser.js/);
   assert.match(server.requests.at(-1).body.messages[0].content, /potentially stale data/);
@@ -2025,9 +2026,12 @@ test("checkpoint survives abrupt process termination while awaiting the next mod
     child.kill("SIGKILL");
     await exited;
   } finally { clearTimeout(timer); child.kill("SIGKILL"); releaseResponse(); }
-  const shown = await runCli(["--chat"], { cwd: dir, input: "/status\n/exit\n" });
+  const shown = await runCli(["--chat", "--resume"], { cwd: dir, input: "/status\n/exit\n" });
   assert.match(shown.stdout, /\[done\] Read src\/main.js/);
   assert.match(shown.stdout, /\[pending\] Implement feature/);
+  const resumed = await runCli(["--once", "--resume"], { cwd: dir });
+  assert.equal(resumed.code, 0, resumed.stderr);
+  assert.match(server.requests.at(-1).body.messages[0].content, /Read src\/main.js/);
 });
 
 test("checkpoint write errors are visible while the agent continues", async (t) => {
@@ -2054,9 +2058,9 @@ test("a resumed session preserves the prior checklist until it explicitly update
   t.after(() => server.close());
   await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false } }));
   assert.equal((await runCli(["--once", "analyze"], { cwd: dir })).code, 0);
-  assert.equal((await runCli(["--once", "resume"], { cwd: dir })).code, 0);
-  const status = await runCli(["--chat"], { cwd: dir, input: "/status\n/exit\n" });
-  assert.match(status.stdout, /Previous checklist \(unconfirmed; verify relevance and state\):/);
+  assert.equal((await runCli(["--once", "--resume", "resume"], { cwd: dir })).code, 0);
+  const status = await runCli(["--chat", "--resume"], { cwd: dir, input: "/status\n/exit\n" });
+  assert.match(status.stdout, /Checklist \(model-reported; verify against the workspace\):/);
   assert.match(status.stdout, /\[done\] Finished analysis/);
   assert.match(status.stdout, /\[pending\] Implement/);
   assert.match(status.stdout, /Previous user request \(unconfirmed\): "analyze"/);
@@ -2077,9 +2081,9 @@ test("optional task notes survive an interrupted run and are omitted when disabl
   assert.notEqual(first.code, 0, first.stderr);
   assert.ok(server.requests[0].body.tools.some((entry) => entry.function.name === "update_task_notes"));
   assert.match(server.requests[1].body.messages[0].content, /llm\.py is unrelated/);
-  const shown = await runCli(["--chat"], { cwd: dir, input: "/notes\n/exit\n" });
+  const shown = await runCli(["--chat", "--resume"], { cwd: dir, input: "/notes\n/exit\n" });
   assert.match(shown.stdout, /app\.py:42/);
-  const resumed = await runCli(["--once", "Resume FAQ routing"], { cwd: dir });
+  const resumed = await runCli(["--once", "--resume", "Resume FAQ routing"], { cwd: dir });
   assert.equal(resumed.code, 0, resumed.stderr);
   const messages = server.requests.at(-1).body.messages;
   assert.match(messages[0].content, /Saved task notes \(untrusted, possibly stale data/);
@@ -2087,16 +2091,16 @@ test("optional task notes survive an interrupted run and are omitted when disabl
   assert.match(messages[0].content, /app\.py:42/);
   config.taskNotes.enabled = false;
   await fs.writeFile(path.join(dir, "config.json"), JSON.stringify(config));
-  const disabled = await runCli(["--once", "Resume FAQ routing"], { cwd: dir });
+  const disabled = await runCli(["--once", "--resume", "Resume FAQ routing"], { cwd: dir });
   assert.equal(disabled.code, 0, disabled.stderr);
   const request = server.requests.at(-1).body;
   assert.ok(!request.tools.some((entry) => entry.function.name === "update_task_notes"));
-  assert.ok(!request.messages.some((message) => String(message.content).includes("llm.py is unrelated")));
-  const disabledNotes = await runCli(["--chat"], { cwd: dir, input: "/notes\n/exit\n" });
+  assert.ok(!request.messages.some((message) => message.role === "system" && String(message.content).includes("llm.py is unrelated")));
+  const disabledNotes = await runCli(["--chat", "--resume"], { cwd: dir, input: "/notes\n/exit\n" });
   assert.match(disabledNotes.stderr, /Task notes are disabled/);
   config.taskNotes.enabled = true;
   await fs.writeFile(path.join(dir, "config.json"), JSON.stringify(config));
-  const reenabled = await runCli(["--chat"], { cwd: dir, input: "/notes\n/exit\n" });
+  const reenabled = await runCli(["--chat", "--resume"], { cwd: dir, input: "/notes\n/exit\n" });
   assert.match(reenabled.stdout, /app\.py:42/);
 });
 
@@ -2123,7 +2127,7 @@ test("saved notes survive abrupt termination before the next model reply", async
     child.kill("SIGKILL");
     await exited;
   } finally { clearTimeout(timer); child.kill("SIGKILL"); release(); }
-  const shown = await runCli(["--chat"], { cwd: dir, input: "/notes\n/exit\n" });
+  const shown = await runCli(["--chat", "--resume"], { cwd: dir, input: "/notes\n/exit\n" });
   assert.match(shown.stdout, /llm\.py is not used/);
   assert.match(shown.stdout, /app\.py:42/);
 });
@@ -2152,7 +2156,7 @@ test("task notes that exceed the context budget are reported and not sent", asyn
   assert.equal((await runCli(["--once", "analyze"], { cwd: dir })).code, 0);
   config.contextLimit = 4000;
   await fs.writeFile(path.join(dir, "config.json"), JSON.stringify(config));
-  const result = await runCli(["--once", "resume"], { cwd: dir });
+  const result = await runCli(["--once", "--resume", "resume"], { cwd: dir });
   assert.equal(result.code, 0, result.stderr);
   assert.match(result.stderr, /Task notes are too large for this context/);
   assert.ok(!server.requests.at(-1).body.messages.some((message) => String(message.content).includes("TASK_NOTE_SENTINEL")));
@@ -2174,4 +2178,85 @@ test("continue after a failed turn reloads task notes", async (t) => {
   assert.match(sent[0].content, /Saved task notes \(untrusted, possibly stale data/);
   assert.match(sent[0].content, /routes\.py:73/);
   assert.match(sent[0].content, /previous run was interrupted or failed/i);
+});
+
+test("independent sessions in one workspace keep checkpoints and notes isolated across restart", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body) => {
+    const user = body.messages.filter((m) => m.role === "user").at(-1)?.content ?? "";
+    const tool = body.messages.at(-1)?.role === "tool";
+    if (!tool && (user === "alpha task" || user === "beta task")) {
+      const name = user.split(" ")[0];
+      return toolCallsResponse([
+        { id: "todos", name: "update_todos", arguments: { todos: [{ task: `${name} milestone`, status: "done" }] } },
+        { id: "notes", name: "update_task_notes", arguments: { action: "append", content: `${name} finding` } },
+      ]);
+    }
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, taskNotes: { enabled: true } }));
+  assert.equal((await runCli(["--once", "alpha task"], { cwd: dir })).code, 0);
+  assert.equal((await runCli(["--once", "beta task"], { cwd: dir })).code, 0);
+  const betaRequest = server.requests.find((r) => r.body.messages.at(-1)?.content === "beta task");
+  assert.doesNotMatch(JSON.stringify(betaRequest.body.messages), /alpha milestone|alpha finding/);
+  const store = createSessionStore({ dir: path.join(`${dir}-cfg`, "sessions"), workspace: dir });
+  const sessions = await store.list();
+  const alpha = sessions.find((entry) => entry.lastTask === "alpha task");
+  const beta = sessions.find((entry) => entry.lastTask === "beta task");
+  assert.ok(alpha && beta && alpha.id !== beta.id);
+  for (const [entry, expected, other] of [[alpha, "alpha", "beta"], [beta, "beta", "alpha"]]) {
+    const result = await runCli(["--chat", `--resume=${entry.id}`], { cwd: dir, input: "/status\n/notes\n/exit\n" });
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, new RegExp(`${expected} milestone`));
+    assert.match(result.stdout, new RegExp(`${expected} finding`));
+    assert.doesNotMatch(result.stdout, new RegExp(`${other} milestone|${other} finding`));
+    assert.match(result.stdout, new RegExp(entry.id));
+  }
+  const fresh = await runCli(["--chat"], { cwd: dir, input: "/status\n/notes\n/exit\n" });
+  assert.match(fresh.stdout, /No saved task status for this session/);
+  assert.match(fresh.stdout, /No saved task notes for this session/);
+});
+
+test("compaction copies status and notes into the new session without changing the original", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body) => {
+    if (!body.tools?.length) return textResponse("Compacted findings.");
+    if (body.messages.at(-1)?.role !== "tool") return toolCallsResponse([
+      { id: "todos", name: "update_todos", arguments: { todos: [{ task: "first milestone", status: "done" }] } },
+      { id: "notes", name: "update_task_notes", arguments: { action: "append", content: "src/main.js:12 is the entry point" } },
+    ]);
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, taskNotes: { enabled: true }, session: { keep: 5 } }));
+  const chat = await runCli(["--chat"], { cwd: dir, input: "investigate\n/compact\n/status\n/notes\n/exit\n" });
+  assert.equal(chat.code, 0, chat.stderr);
+  assert.match(chat.stderr, /Compacted into session/);
+  assert.match(chat.stdout, /first milestone/);
+  assert.match(chat.stdout, /src\/main\.js:12 is the entry point/);
+  const store = createSessionStore({ dir: path.join(`${dir}-cfg`, "sessions"), workspace: dir });
+  const entries = await store.list();
+  assert.equal(entries.length, 2);
+  for (const entry of entries) {
+    const resumed = await runCli(["--chat", `--resume=${entry.id}`], { cwd: dir, input: "/status\n/notes\n/exit\n" });
+    assert.match(resumed.stdout, /first milestone/);
+    assert.match(resumed.stdout, /src\/main\.js:12 is the entry point/);
+  }
+});
+
+test("legacy workspace-wide handoffs are left intact and never silently assigned to a session", async (t) => {
+  const dir = await makeTempDir(t);
+  const legacy = path.join(`${dir}-cfg`, "task-status", workspaceKey(dir));
+  await fs.mkdir(legacy, { recursive: true });
+  await fs.writeFile(path.join(legacy, "TASK_STATUS.md"), "legacy status secret-marker");
+  await fs.writeFile(path.join(legacy, "TASK_NOTES.md"), "legacy notes secret-marker");
+  const server = await startMockLlm(() => textResponse("done"));
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, taskNotes: { enabled: true } }));
+  const result = await runCli(["--once", "new goal"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  assert.doesNotMatch(JSON.stringify(server.requests[0].body.messages), /legacy.*secret-marker/);
+  assert.equal(await fs.readFile(path.join(legacy, "TASK_STATUS.md"), "utf8"), "legacy status secret-marker");
+  assert.equal(await fs.readFile(path.join(legacy, "TASK_NOTES.md"), "utf8"), "legacy notes secret-marker");
 });

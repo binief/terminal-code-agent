@@ -16,14 +16,14 @@ async function fixture(t) {
 
 test("notes persist and allow append, replace and clear without touching checkpoints or cache", async (t) => {
   const { root, env, workspace } = await fixture(t);
-  const notes = createTaskNotesStore(workspace, env);
-  const status = createTaskStatusStore(workspace, env);
+  const notes = createTaskNotesStore(workspace, env, "session-a");
+  const status = createTaskStatusStore(workspace, env, "session-a");
   await status.checkpoint("checkpoint stays");
   const tool = createTaskNotesTool(notes);
   await tool.execute({ action: "append", content: "llm.py: unrelated to FAQ routing for this task." });
   await tool.execute({ action: "append", content: "Revisit app.py:42 after inspecting the FAQ handler." });
   assert.match(await notes.read(), /llm\.py.*unrelated/);
-  assert.match(await createTaskNotesStore(workspace, env).read(), /app\.py:42/);
+  assert.match(await createTaskNotesStore(workspace, env, "session-a").read(), /app\.py:42/);
   const other = createTaskNotesStore(path.join(root, "other"), env);
   assert.equal(await other.read(), "");
   await clearCacheDir(path.join(root, "cache"));
@@ -37,7 +37,7 @@ test("notes persist and allow append, replace and clear without touching checkpo
 
 test("invalid or oversized notes fail without changing the existing file", async (t) => {
   const { env, workspace } = await fixture(t);
-  const store = createTaskNotesStore(workspace, env);
+  const store = createTaskNotesStore(workspace, env, "session-a");
   await store.update({ action: "append", content: "First finding" });
   const original = await store.read();
   await assert.rejects(() => store.update({ action: "append", content: "x".repeat(MAX_TASK_NOTES_BYTES) }), /exceed/);
@@ -54,4 +54,14 @@ test("notes report filesystem write failures", async (t) => {
   await fs.writeFile(notDirectory, "x");
   const store = createTaskNotesStore(workspace, { TERMINAL_CODE_AGENT_CONFIG_DIR: notDirectory });
   await assert.rejects(() => store.update({ action: "append", content: "not saved" }), (error) => error.code === "ENOTDIR");
+});
+
+test("notes are isolated by session in the same workspace", async (t) => {
+  const { env, workspace } = await fixture(t);
+  const first = createTaskNotesStore(workspace, env, "first");
+  const second = createTaskNotesStore(workspace, env, "second");
+  await Promise.all([first.update({ action: "append", content: "one" }), second.update({ action: "append", content: "two" })]);
+  assert.equal(await createTaskNotesStore(workspace, env, "first").read(), "one\n");
+  assert.equal(await second.read(), "two\n");
+  assert.throws(() => createTaskNotesStore(workspace, env, "../escape"), /valid session id/);
 });

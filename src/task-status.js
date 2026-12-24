@@ -7,9 +7,12 @@ import { ToolError } from "./errors.js";
 
 export const MAX_STATUS_BYTES = 12_000;
 
-// Independent of cache.dir and cache.enabled; one checkpoint per workspace.
-export function taskStatusPath(workspace, env = process.env) {
-  return path.join(userConfigDir(env), "task-status", workspaceKey(workspace), "TASK_STATUS.md");
+// Independent of cache.dir and cache.enabled; scoped by workspace and session.
+export function taskStatusPath(workspace, env = process.env, sessionId) {
+  if (typeof sessionId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(sessionId) || sessionId === "." || sessionId === "..") {
+    throw new Error("A valid session id is required for task status.");
+  }
+  return path.join(userConfigDir(env), "task-status", workspaceKey(workspace), sessionId, "TASK_STATUS.md");
 }
 
 const CHECKPOINT_START = "<!-- terminal-code-agent:checkpoint:start -->";
@@ -50,8 +53,8 @@ export function previousCheckpointRequest(text) {
   catch { return ""; }
 }
 
-export function createTaskStatusStore(workspace, env = process.env) {
-  const file = taskStatusPath(workspace, env);
+export function createTaskStatusStore(workspace, env = process.env, sessionId = randomUUID()) {
+  const file = taskStatusPath(workspace, env, sessionId);
   let chain = Promise.resolve();
   const serial = (operation) => {
     const next = chain.then(operation);
@@ -83,6 +86,7 @@ export function createTaskStatusStore(workspace, env = process.env) {
   }
   return {
     file, read,
+    restoreSnapshot(content) { return serial(() => replace(content)); },
     // A model-authored handoff cannot accidentally erase the automatic checkpoint.
     write(content) {
       return serial(async () => {

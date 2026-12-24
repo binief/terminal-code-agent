@@ -31,8 +31,8 @@ const CHAT_HELP = `Commands:
   /paste           Enter multiline text; finish with /end on its own line
   /compact         Summarize this conversation into a new saved session
   /handoff         Show the compacted instructions and handoff for review
-  /status          Show the persistent workspace task status and its path
-  /notes           Show saved task notes (when taskNotes.enabled is true)
+  /status          Show this session's persistent task status and its path
+  /notes           Show this session's task notes (when taskNotes.enabled is true)
   /new             Start a new conversation (clears history; also /reset, /clear)
   /continue [confirm] Resume interrupted work (confirm after reviewing an incomplete compaction)
   /sessions        List the saved sessions of this workspace (chats are saved after every turn)
@@ -1367,6 +1367,9 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
   const controller = new AbortController();
   session.activeAbort = controller;
   output.turnStart();
+  // Save a conservative resumable marker before the model starts, so an
+  // abrupt exit can still locate this session's incremental checkpoint.
+  if (text !== null) await saveSession(agent, session, output, { pendingText: text });
   try {
     const runOptions = { stream: session.stream, signal: controller.signal };
     if (delegate) runOptions.delegate = delegate;
@@ -1431,10 +1434,14 @@ function describeSavedSession(entry, { current = false } = {}) {
  * Save the conversation to the session store (after every turn). Failures
  * are reported once as a status line and never stop the chat.
  */
-async function saveSession(agent, session, output) {
+async function saveSession(agent, session, output, { pendingText = null } = {}) {
   const store = session.store;
   if (!store?.enabled) return false;
   const state = agent.exportState();
+  if (typeof pendingText === "string" && pendingText.trim()) {
+    state.messages.push({ role: "user", content: pendingText }, { role: "assistant", content: "[This turn was in progress when the process stopped. Consult the session checkpoint and verify the workspace before continuing; tool results may be incomplete.]" });
+    state.pendingNudge = true;
+  }
   if (state.messages.length === 0) return false;
   try {
     const record = await store.save({ id: session.sessionId, state, model: agent.config.llm?.model ?? null, createdAt: session.sessionCreatedAt, turns: session.turns });
@@ -1484,6 +1491,7 @@ async function loadSession(agent, session, output, id = "latest", { resumableOnl
     return null;
   }
   session.sessionId = record.id;
+  agent.setSessionId(record.id);
   session.sessionCreatedAt = record.createdAt;
   session.turns = record.turns ?? 0;
   session.approvedTools?.clear?.();
@@ -1494,8 +1502,9 @@ async function loadSession(agent, session, output, id = "latest", { resumableOnl
 }
 
 /** Start a fresh session file for the next save (after /new or a restore). */
-function startNewSession(session) {
-  session.sessionId = session.store?.newId?.() ?? null;
+function startNewSession(session, agent) {
+  session.sessionId = session.store.newId();
+  agent.setSessionId(session.sessionId);
   session.sessionCreatedAt = null;
   session.turns = 0;
 }
@@ -1545,14 +1554,14 @@ async function handleCommand(input, { agent, session, output }) {
       if (!agent.taskNotes) { output.statusLine("Task notes are disabled (set taskNotes.enabled: true in config)."); return "continue"; }
       try {
         const notes = await agent.taskNotes.read();
-        output.writeText(`Task notes: ${agent.taskNotes.file}\n${notes ? `\n${notes}\n` : "No saved task notes for this workspace.\n"}`);
+        output.writeText(`Task notes: ${agent.taskNotes.file}\n${notes ? `\n${notes}\n` : "No saved task notes for this session.\n"}`);
       } catch (error) { output.errorLine(`Cannot read task notes: ${error.message}`); }
       return "continue";
     }
     case "status": {
       try {
         const status = await agent.taskStatus.read();
-        output.writeText(`Task status: ${agent.taskStatus.file}\n${status ? `\n${status}\n` : "No saved task status for this workspace.\n"}`);
+        output.writeText(`Task status: ${agent.taskStatus.file}\n${status ? `\n${status}\n` : "No saved task status for this session.\n"}`);
       } catch (error) { output.errorLine(`Cannot read task status: ${error.message}`); }
       return "continue";
     }
@@ -1589,6 +1598,8 @@ async function handleCommand(input, { agent, session, output }) {
         if (controller.signal.aborted) throw new Error("Compaction cancelled.");
         const store = session.store;
         const oldId = session.sessionId;
+        const statusSnapshot = await agent.taskStatus?.read();
+        const notesSnapshot = await agent.taskNotes?.read();
         const newId = store.newId();
         const model = agent.config.llm?.model ?? null;
         const compacted = {
@@ -1611,7 +1622,14 @@ async function handleCommand(input, { agent, session, output }) {
           throw new Error("Compaction cancelled.");
         }
         agent.importState(compacted);
+        agent.setSessionId(newId);
         session.sessionId = newId;
+        try {
+          if (statusSnapshot) await agent.taskStatus.restoreSnapshot(statusSnapshot);
+          if (notesSnapshot) await agent.taskNotes.update({ action: "replace", content: notesSnapshot });
+        } catch (error) {
+          output.statusLine(`Could not copy the task handoff to the compacted session: ${error.message}. The original remains in ${oldId}.`);
+        }
         session.sessionCreatedAt = saved.createdAt;
         session.turns = 0;
         session.approvedTools?.clear?.();
@@ -1744,7 +1762,7 @@ async function handleCommand(input, { agent, session, output }) {
     case "reset":
     case "clear":
       agent.reset();
-      startNewSession(session);
+      startNewSession(session, agent);
       output.statusLine(session.store?.enabled ? "Started a new conversation (the previous one stays saved; /sessions lists it)." : "Started a new conversation.");
       return "continue";
     case "thinking":
@@ -2188,7 +2206,7 @@ async function main() {
     keep: config.session.keep,
     enabled: config.session.enabled && !options.noSession,
   });
-  startNewSession(session);
+  startNewSession(session, agent);
 
   if (options.resume !== undefined) {
     const record = await loadSession(agent, session, output, options.resume);
@@ -2238,14 +2256,11 @@ async function main() {
       delegate: options.delegate && task ? splitDelegateTasks(task) : null,
     });
     session.turns += 1;
-    // A one-shot run is saved when it can be picked up later: it was
-    // interrupted or failed (so `--resume` / `/continue` can finish it), or it
-    // continued a restored session. Completed one-shots are not saved.
-    if (!result.ok || session.restored) {
-      const saved = await saveSession(agent, session, output);
-      if (saved && !result.ok && agent.canContinue) {
-        output.infoLine(`Session ${session.sessionId} saved; \`terminal-code-agent --resume\` (chat) or \`terminal-code-agent --once --resume\` continues it.`);
-      }
+    // Save completed one-shot sessions too, so their session-scoped handoffs
+    // remain selectable with --resume or /load.
+    const saved = await saveSession(agent, session, output);
+    if (saved && !result.ok && agent.canContinue) {
+      output.infoLine(`Session ${session.sessionId} saved; \`terminal-code-agent --resume\` (chat) or \`terminal-code-agent --once --resume\` continues it.`);
     }
     uninstallSigint();
     if (!result.ok) {
