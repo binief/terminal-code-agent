@@ -2132,7 +2132,7 @@ test("saved notes survive abrupt termination before the next model reply", async
   assert.match(shown.stdout, /app\.py:42/);
 });
 
-test("unreadable notes produce a warning and do not prevent the task", async (t) => {
+test("inaccessible notes storage pauses rather than silently bypassing enforcement", async (t) => {
   const dir = await makeTempDir(t);
   const invalidRoot = path.join(dir, "not-a-directory");
   await fs.writeFile(invalidRoot, "file");
@@ -2140,8 +2140,8 @@ test("unreadable notes produce a warning and do not prevent the task", async (t)
   t.after(() => server.close());
   await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, taskNotes: { enabled: true } }));
   const result = await runCli(["--once", "work"], { cwd: dir, env: { TERMINAL_CODE_AGENT_CONFIG_DIR: invalidRoot } });
-  assert.equal(result.code, 0, result.stderr);
-  assert.match(result.stderr, /Cannot read task notes/);
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /Task notes could not be saved/);
 });
 
 test("task notes that exceed the context budget are reported and not sent", async (t) => {

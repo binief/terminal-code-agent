@@ -2006,3 +2006,147 @@ test("llm_response includes elapsed request time alongside provider token usage"
   assert.equal(response.usage.completion_tokens, 12);
   assert.ok(Number.isFinite(response.durationMs) && response.durationMs > 0);
 });
+
+test("automatic notes summarize completed investigation before executing later writes", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "source.txt"), "FAQ routing uses handler A.\napi_key=topsecret\n");
+  const order = [];
+  const server = await startMockLlm((body) => {
+    if (!body.tools) {
+      order.push("summary");
+      assert.match(body.messages[1].content, /FAQ routing uses handler A/);
+      assert.doesNotMatch(body.messages[1].content, /topsecret/);
+      return textResponse("Observed: FAQ routing uses handler A. Follow up: inspect source.txt:1.");
+    }
+    if (order.length === 0) {
+      order.push("main");
+      return toolCallsResponse([
+        { id: "read", name: "read_file", arguments: { path: "source.txt" } },
+        { id: "edit", name: "create_or_edit_file", arguments: { path: "changed.txt", content: "updated" } },
+      ]);
+    }
+    order.push("final");
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { taskNotes: { enabled: true }, subagent: { enabled: false }, llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } }, dir);
+  const agent = createAgent({ config });
+  t.after(() => fs.rm(path.dirname(agent.taskNotes.file), { recursive: true, force: true }));
+  assert.equal(await agent.run("inspect then edit"), "done");
+  assert.deepEqual(order, ["main", "summary", "final"]);
+  assert.equal(await fs.readFile(path.join(dir, "changed.txt"), "utf8"), "updated");
+  assert.match(await agent.taskNotes.read(), /source\.txt:1/);
+  assert.equal(await agent.taskNotes.readPending(), null);
+});
+
+test("failed summary pauses remaining actions and retries before resuming", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "source.txt"), "important finding\n");
+  let summaries = 0;
+  let main = 0;
+  const server = await startMockLlm((body) => {
+    if (!body.tools) {
+      summaries++;
+      return summaries === 1 ? { status: 500, body: { error: "notes failed" } } : textResponse("Found: source.txt contains an important finding.");
+    }
+    main++;
+    if (main === 1) return toolCallsResponse([
+      { id: "read", name: "read_file", arguments: { path: "source.txt" } },
+      { id: "edit", name: "create_or_edit_file", arguments: { path: "must-not-exist.txt", content: "bad" } },
+    ]);
+    return textResponse("continued");
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { taskNotes: { enabled: true }, subagent: { enabled: false }, llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } }, dir);
+  const agent = createAgent({ config });
+  t.after(() => fs.rm(path.dirname(agent.taskNotes.file), { recursive: true, force: true }));
+  await assert.rejects(() => agent.run("inspect"), (error) => error.code === "ERR_TASK_NOTES");
+  assert.equal(await fs.stat(path.join(dir, "must-not-exist.txt")).then(() => true, () => false), false);
+  assert.match(agent.messages.find((m) => m.tool_call_id === "edit").content, /Not executed/);
+  assert.ok(await agent.taskNotes.readPending());
+  assert.equal(agent.canContinue, true);
+  assert.equal(await agent.continueRun(), "continued");
+  assert.equal(summaries, 2);
+  assert.match(await agent.taskNotes.read(), /important finding/);
+  assert.equal(await agent.taskNotes.readPending(), null);
+});
+
+test("batchSize groups investigation results and flushes the remainder before the final answer", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "a.txt"), "alpha\n");
+  let main = 0;
+  let summaries = 0;
+  const server = await startMockLlm((body) => {
+    if (!body.tools) { summaries++; return textResponse(`summary ${summaries}`); }
+    main++;
+    if (main === 1) return toolCallsResponse([{ id: "a", name: "read_file", arguments: { path: "a.txt" } }]);
+    if (main === 2) return toolCallsResponse([{ id: "list", name: "list_files", arguments: {} }]);
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { taskNotes: { enabled: true, batchSize: 3 }, subagent: { enabled: false }, llm: { url: server.url, model: "m", stream: false } }, dir);
+  const agent = createAgent({ config });
+  t.after(() => fs.rm(path.dirname(agent.taskNotes.file), { recursive: true, force: true }));
+  assert.equal(await agent.run("inspect"), "done");
+  assert.equal(main, 3);
+  assert.equal(summaries, 1);
+  assert.match(await agent.taskNotes.read(), /summary 1/);
+  assert.equal(await agent.taskNotes.readPending(), null);
+});
+
+test("pending summaries survive a new agent instance and can be explicitly skipped", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "a.txt"), "alpha\n");
+  let summaries = 0;
+  let main = 0;
+  const server = await startMockLlm((body) => {
+    if (!body.tools) { summaries++; return { status: 500, body: { error: "summary unavailable" } }; }
+    main++;
+    return main === 1 ? toolCallsResponse([{ id: "read", name: "read_file", arguments: { path: "a.txt" } }]) : textResponse("continued");
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { taskNotes: { enabled: true }, subagent: { enabled: false }, llm: { url: server.url, model: "m", stream: false, maxRetries: 0 } }, dir);
+  const first = createAgent({ config });
+  t.after(() => fs.rm(path.dirname(first.taskNotes.file), { recursive: true, force: true }));
+  await assert.rejects(() => first.run("inspect"), /notes could not be saved/i);
+  const resumed = createAgent({ config });
+  resumed.importState(first.exportState());
+  assert.equal(await resumed.hasPendingTaskNotes(), true);
+  await assert.rejects(() => resumed.continueRun(), /notes could not be saved/i);
+  assert.equal(main, 1, "no task request is made while notes are unresolved");
+  await resumed.skipPendingTaskNotes();
+  assert.equal(await resumed.hasPendingTaskNotes(), false);
+  assert.equal(await resumed.continueRun(), "continued");
+  assert.equal(summaries, 2);
+});
+
+test("prepared notes recover idempotently without another model call after an interrupted commit", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm(() => { throw new Error("unexpected model call"); });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { taskNotes: { enabled: true }, subagent: { enabled: false } }, dir);
+  const agent = createAgent({ config });
+  t.after(() => fs.rm(path.dirname(agent.taskNotes.file), { recursive: true, force: true }));
+  await agent.taskNotes.update({ action: "replace", content: "prepared finding" });
+  await agent.taskNotes.writePending({ version: 1, task: "inspect", evidence: "evidence", count: 1, base: "", prepared: "prepared finding\n" });
+  await agent._flushTaskNotes();
+  assert.equal(await agent.taskNotes.read(), "prepared finding\n");
+  assert.equal(await agent.taskNotes.readPending(), null);
+  assert.equal(server.requests.length, 0);
+});
+
+test("truncated summary is rejected and pending evidence remains available", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "a.txt"), "alpha\n");
+  const server = await startMockLlm((body) => {
+    if (!body.tools) return { status: 200, body: { choices: [{ message: { role: "assistant", content: "partial" }, finish_reason: "length" }] } };
+    return toolCallsResponse([{ id: "read", name: "read_file", arguments: { path: "a.txt" } }]);
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { taskNotes: { enabled: true }, subagent: { enabled: false }, llm: { url: server.url, model: "m", stream: false } }, dir);
+  const agent = createAgent({ config });
+  t.after(() => fs.rm(path.dirname(agent.taskNotes.file), { recursive: true, force: true }));
+  await assert.rejects(() => agent.run("inspect"), /complete, non-empty notes summary/);
+  assert.ok(await agent.taskNotes.readPending());
+  assert.equal(await agent.taskNotes.read(), "");
+});

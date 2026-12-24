@@ -33,6 +33,7 @@ const CHAT_HELP = `Commands:
   /handoff         Show the compacted instructions and handoff for review
   /status          Show this session's persistent task status and its path
   /notes           Show this session's task notes (when taskNotes.enabled is true)
+  /notes-skip      Explicitly discard a pending automatic notes summary
   /new             Start a new conversation (clears history; also /reset, /clear)
   /continue [confirm] Resume interrupted work (confirm after reviewing an incomplete compaction)
   /sessions        List the saved sessions of this workspace (chats are saved after every turn)
@@ -743,6 +744,8 @@ function formatEvent(event) {
 function handleEvent(event, { verbose, output, session }) {
   const topLevel = event.agentDepth === undefined;
   if (event.type === "task_status_error") output.errorLine(`Task status: ${event.error}`);
+  if (event.type === "task_notes_summary_start") output.infoLine(`Saving task notes for ${event.count} investigation result(s)…`);
+  if (event.type === "task_notes_saved") output.infoLine("Task notes saved.");
   // Waiting indicator: from the moment a request is sent until the first
   // byte of its answer (delta, reasoning, response, or retry notice).
   if (event.type === "llm_request") {
@@ -1550,6 +1553,15 @@ async function handleCommand(input, { agent, session, output }) {
         : "No preserved user instructions. For a legacy handoff, load the original session.\n");
       return "continue";
     }
+    case "notes-skip": {
+      if (!agent.taskNotes) { output.statusLine("Task notes are disabled."); return "continue"; }
+      try {
+        await agent.skipPendingTaskNotes();
+        await saveSession(agent, session, output);
+        output.statusLine("Pending automatic notes discarded. Use /continue to resume; discarded findings will not be saved.");
+      } catch (error) { output.errorLine(`Cannot discard pending notes: ${error.message}`); }
+      return "continue";
+    }
     case "notes": {
       if (!agent.taskNotes) { output.statusLine("Task notes are disabled (set taskNotes.enabled: true in config)."); return "continue"; }
       try {
@@ -1577,6 +1589,12 @@ async function handleCommand(input, { agent, session, output }) {
       return "continue";
     }
     case "compact": {
+      try {
+        if (await agent.hasPendingTaskNotes()) {
+          output.statusLine("Cannot compact while task notes are pending. Use /continue to retry or /notes-skip to discard them first.");
+          return "continue";
+        }
+      } catch (error) { output.errorLine(`Cannot inspect pending task notes: ${error.message}`); return "continue"; }
       if (!session.store?.enabled) {
         output.statusLine("Cannot compact: saved sessions are disabled. Enable sessions to preserve the original conversation.");
         return "continue";

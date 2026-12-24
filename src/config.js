@@ -50,7 +50,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   // subfolder per workspace; `keep` newest sessions per workspace are kept.
   session: Object.freeze({ enabled: true, dir: null, keep: 20 }),
   // Optional model-authored investigation notes, independent of checkpoints.
-  taskNotes: Object.freeze({ enabled: false }),
+  taskNotes: Object.freeze({ enabled: false, batchSize: 1 }),
   loopGuard: Object.freeze({
     // End a run after this many consecutive tool calls that only repeated
     // work already done (identical call+result, or a read refused because
@@ -651,7 +651,8 @@ export async function resolveConfig(raw, options = {}) {
   const taskNotes = { ...DEFAULT_CONFIG.taskNotes };
   if (raw.taskNotes !== undefined) {
     if (!isPlainObject(raw.taskNotes)) throw new ConfigError(`Invalid configuration: taskNotes must be an object. Received ${JSON.stringify(raw.taskNotes)}.`);
-    assertKnownKeys(raw.taskNotes, new Set(["enabled"]), "taskNotes");
+    assertKnownKeys(raw.taskNotes, new Set(["enabled", "batchSize"]), "taskNotes");
+    taskNotes.batchSize = optionalInteger(raw.taskNotes.batchSize, "taskNotes.batchSize", DEFAULT_CONFIG.taskNotes.batchSize, { min: 1, max: 20 });
     if (raw.taskNotes.enabled !== undefined) {
       if (typeof raw.taskNotes.enabled !== "boolean") throw new ConfigError(`Invalid configuration: taskNotes.enabled must be a boolean. Received ${JSON.stringify(raw.taskNotes.enabled)}.`);
       taskNotes.enabled = raw.taskNotes.enabled;
