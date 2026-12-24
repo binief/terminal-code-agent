@@ -199,9 +199,13 @@ export function createReadFileTool({ config }) {
         const reqFirst = start + 1;
         const reqLast = Math.min(start + limitRaw, totalLines);
         plan = coverage.plan(fileKey, reqFirst, reqLast);
-        if (plan.fresh.length === 0) {
+        if (plan.seen.length > 0 && coverage.takeEditRecovery(fileKey, reqFirst, reqLast)) {
+          plan = null;
+          overlapNote = "\n\n[One-time re-read after an exact-match edit failure; copy the exact text before retrying.]";
+        }
+        if (plan && plan.fresh.length === 0) {
           const refusals = coverage.refused(fileKey);
-          throw new ToolError(coveredReadMessage({ relPath, first: reqFirst, last: reqLast, shown: plan.shown, refusals }), {
+          throw new ToolError(coveredReadMessage({ relPath, first: reqFirst, last: reqLast, shown: plan.shown, refusals }) + coverage.editRecoveryHint(fileKey), {
             code: "repeat",
           });
         }
@@ -288,12 +292,12 @@ export function createReadFileTool({ config }) {
               pieces.push(`[lines ${formatRanges([r])} omitted: already returned earlier in this conversation]`);
             }
           }
-          return pieces.join("\n") + coverageNote(coverage.ranges(fileKey), all[0].r[0], all.at(-1).r[1]);
+          return pieces.join("\n") + coverageNote(coverage.ranges(fileKey), all[0].r[0], all.at(-1).r[1]) + coverage.editRecoveryHint(fileKey);
         }
         if (shownLines > 0 && !formatted.clipped) coverage.record({ fileKey, first: shownFirst, last: shownLast, callId: options?.callId });
         const note = hasWindow && shownLines > 0 && !formatted.clipped ? coverageNote(coverage.ranges(fileKey), shownFirst, shownLast) : "";
         if (!formatted.truncated && !hasWindow) return text;
-        return formatted.text + note;
+        return formatted.text + note + overlapNote;
       }
 
       // Preserve an exact trailing newline for untruncated whole-file reads.
@@ -396,7 +400,7 @@ export function createCreateOrEditFileTool({ config }) {
       required: ["path"],
       additionalProperties: false,
     },
-    async execute(args) {
+    async execute(args, options = {}) {
       const absolutePath = resolveWorkspacePath(config.workspace, args?.path, "path");
       const relPath = relativeToWorkspace(config.workspace, absolutePath);
 
@@ -482,11 +486,19 @@ export function createCreateOrEditFileTool({ config }) {
         if (occurrences === 0) {
           const near = findIgnoringWhitespace(text, args.old_text);
           const eolHint = fileEol !== "\n" ? ` The file uses ${eolName(fileEol)} line endings (matched automatically).` : "";
+          const coverage = options.coverage;
+          const fileKey = fileVersionKey(absolutePath, existingStats);
+          const offered = coverage?.offerEditRecovery(fileKey, near);
+          const pendingRecovery = coverage && !offered ? coverage.editRecoveryHint(fileKey) : "";
+          const recoveryHint = !coverage ? "" : offered
+            ? " One previously seen window of at most 100 lines may be re-read once for this unchanged file" + (near === null ? "." : `; include line ${near}.`)
+            : pendingRecovery || " A recovery re-read was already used for this unchanged file. Do not repeat failed edits; use the available text or ask for help.";
           throw new ToolError(
-            near === null
-              ? `old_text was not found in ${relPath}. Read the file and use an exact substring.${eolHint}`
+            (near === null
+              ? `old_text was not found in ${relPath}. ${coverage && !offered ? "Use the exact text already available." : "Read the file and use an exact substring."}${eolHint}`
               : `old_text was not found in ${relPath}, but text that differs only in whitespace or indentation starts at line ${near}. ` +
-                  `Re-read that region and copy it exactly (tabs vs spaces, trailing spaces).${eolHint}`,
+                  `${coverage && !offered ? "Copy the available text exactly" : "Re-read that region and copy it exactly"} (tabs vs spaces, trailing spaces).${eolHint}`) + recoveryHint,
+            { code: coverage && !offered ? "edit_mismatch_repeat" : "ERR_TOOL" },
           );
         }
         if (occurrences > 1 && args.replace_all !== true) {

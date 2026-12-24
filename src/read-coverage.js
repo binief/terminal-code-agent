@@ -65,6 +65,8 @@ export function fileVersionKey(absolutePath, stats) {
 
 export function createReadCoverage() {
   const files = new Map(); // fileKey -> { entries: Array<{ first, last, callId }>, refusals: number }
+  // One recovery read per unchanged file version, even if the edit fails repeatedly.
+  const editRecovery = new Map();
 
   function entry(fileKey) {
     let file = files.get(fileKey);
@@ -76,6 +78,25 @@ export function createReadCoverage() {
   }
 
   return {
+    /** Offer one targeted recovery read after an exact-match failure; returns false on later failures. */
+    offerEditRecovery(fileKey, nearLine) {
+      if (!fileKey || editRecovery.has(fileKey)) return false;
+      editRecovery.set(fileKey, { nearLine, available: true });
+      return true;
+    },
+    /** Consume the offer only for a bounded window containing the near match, if known. */
+    takeEditRecovery(fileKey, first, last) {
+      const offer = editRecovery.get(fileKey);
+      if (!offer?.available || last < first || last - first + 1 > 100) return false;
+      if (Number.isInteger(offer.nearLine) && (offer.nearLine < first || offer.nearLine > last)) return false;
+      offer.available = false;
+      return true;
+    },
+    editRecoveryHint(fileKey) {
+      const offer = editRecovery.get(fileKey);
+      if (!offer?.available) return "";
+      return ` A one-time recovery read is available: request at most 100 lines${Number.isInteger(offer.nearLine) ? ` including line ${offer.nearLine}` : ""}.`;
+    },
     /** Remember that lines first..last of this file version were returned by tool call `callId`. */
     record({ fileKey, first, last, callId }) {
       if (!fileKey || !Number.isInteger(first) || !Number.isInteger(last) || last < first) return;

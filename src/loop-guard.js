@@ -165,17 +165,17 @@ export function createCallLedger({ delegatedReads = false, coverage = createRead
       calls.set(key, entry);
       lastKey = parallel ? null : key;
 
-      // Unproductive = a repeat of work already done: an identical call with
-      // an identical result, or a read refused because its lines (or its
-      // purpose) were already served in this conversation.
+      // Unproductive = repeated work: identical calls/results, refused reads,
+      // or repeated failed exact-match edits on the same unchanged file.
       const repeatedCall = entry.sameOutput >= 1;
       const refusedRepeat = !ok && (code === "repeat" || /^Error: Duplicate read of /.test(output ?? ""));
-      if (repeatedCall || refusedRepeat) {
+      const repeatedEditMismatch = !ok && code === "edit_mismatch_repeat";
+      if (repeatedCall || refusedRepeat || repeatedEditMismatch) {
         unproductiveStreak += 1;
         lastUnproductive = {
           name,
           summary: summarizeToolCall(name, args),
-          reason: refusedRepeat ? "refused: already in context" : "identical call and result",
+          reason: refusedRepeat ? "refused: already in context" : repeatedEditMismatch ? "repeated edit mismatch" : "identical call and result",
         };
       } else {
         unproductiveStreak = 0;
