@@ -385,6 +385,7 @@ export function createCreateOrEditFileTool({ config }) {
       "Provide `content` to write the entire file (creating parent directories as needed), " +
       "or provide `old_text` and `new_text` to replace an exact occurrence of text in an existing file; prefer a targeted " +
       "old_text/new_text edit over rewriting a whole file, and copy old_text verbatim from a read_file result. " +
+      "Keep old_text short but unique, including only the necessary surrounding lines; avoid large unchanged blocks. " +
       "Line endings are handled for you: old_text is matched regardless of LF/CRLF, and edits keep the file's existing " +
       "line-ending style; new files use the configured style (default: the operating system's). Indentation and other " +
       "whitespace must still match exactly.",

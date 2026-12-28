@@ -209,3 +209,28 @@ test("session store: save/list/load/latest/remove, per-workspace folders, 0600 f
   assert.equal(formatAge("2026-12-14T12:00:00Z", t0), "3 days ago");
   assert.equal(formatAge("garbage", t0), "unknown time");
 });
+
+test("incremental checkpoints persist completed and unknown tool outcomes in existing sessions", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((_, i) => i === 0 ? toolCallsResponse([
+    { id: "first", name: "create_or_edit_file", arguments: { path: "first.txt", content: "saved" } },
+    { id: "second", name: "create_or_edit_file", arguments: { path: "second.txt", content: "second" } },
+  ]) : textResponse("done"));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, {}, dir);
+  const store = createSessionStore({ dir: path.join(dir, "sessions"), workspace: dir });
+  const id = store.newId();
+  const saved = [];
+  const agent = createAgent({ config });
+  await agent.run("create files", { checkpoint: async (state) => {
+    await store.save({ id, state });
+    saved.push(await store.load(id));
+  } });
+  const duringSecond = saved.find((r) => r.state.messages.some((m) => m.role === "tool" && m.tool_call_id === "second" && /outcome is unknown/.test(m.content)));
+  assert.ok(duringSecond?.resumable);
+  assert.ok(duringSecond.state.messages.some((m) => m.role === "tool" && m.tool_call_id === "first" && /Created/.test(m.content)));
+  const restored = createAgent({ config });
+  restored.importState(duringSecond.state);
+  assert.equal(restored.canContinue, true);
+  assert.equal((await store.load(id)).format, SESSION_FORMAT);
+});
