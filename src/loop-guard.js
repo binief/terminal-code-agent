@@ -161,7 +161,10 @@ export function createCallLedger({ delegatedReads = false, coverage = createRead
 
       const key = `${name}\u0000${canonicalArguments(args)}`;
       // Commands and mutation tools may change the workspace even on failure.
-      if (["execute_command", "create_or_edit_file", "delete_path", "manage_process"].includes(name)) searches.clear();
+      // A repeated exact-match failure is known to happen before any write;
+      // preserving search evidence here detects edit/search cycles.
+      const knownNoWrite = name === "create_or_edit_file" && !ok && code === "edit_mismatch_repeat";
+      if (!knownNoWrite && ["execute_command", "create_or_edit_file", "delete_path", "manage_process"].includes(name)) searches.clear();
       const repeatedSearch = name === "search" && ok && searches.get(key)?.output === output;
       if (name === "search") {
         if (ok) searches.set(key, { output, callId });

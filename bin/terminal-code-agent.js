@@ -37,6 +37,7 @@ const CHAT_HELP = `Commands:
   /notes-skip      Explicitly discard a pending automatic notes summary
   /new             Start a new conversation (clears history; also /reset, /clear)
   /continue [confirm] Resume interrupted work (confirm after reviewing an incomplete compaction)
+  /steer <text>    During a running terminal chat turn, give new direction at the next safe boundary
   /sessions        List the saved sessions of this workspace (chats are saved after every turn)
   /load [id]       Restore a saved session (default: the most recent one) and continue chatting in it
   /delegate <task> Run the task through subagents explicitly; separate parallel tasks with " | "
@@ -1378,6 +1379,7 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
   if (text !== null) await saveSession(agent, session, output, { pendingText: text });
   try {
     const runOptions = { stream: session.stream, signal: controller.signal };
+    if (session.store?.enabled) runOptions.checkpoint = (state) => saveSession(agent, session, output, { stateOverride: state });
     if (delegate) runOptions.delegate = delegate;
     // `text === null` resumes the previous interrupted/failed run (/continue).
     const answer = text === null ? await agent.continueRun(runOptions) : await agent.run(text, runOptions);
@@ -1440,10 +1442,10 @@ function describeSavedSession(entry, { current = false } = {}) {
  * Save the conversation to the session store (after every turn). Failures
  * are reported once as a status line and never stop the chat.
  */
-async function saveSession(agent, session, output, { pendingText = null } = {}) {
+async function saveSession(agent, session, output, { pendingText = null, stateOverride = null } = {}) {
   const store = session.store;
   if (!store?.enabled) return false;
-  const state = agent.exportState();
+  const state = stateOverride ?? agent.exportState();
   if (typeof pendingText === "string" && pendingText.trim()) {
     state.messages.push({ role: "user", content: pendingText }, { role: "assistant", content: "[This turn was in progress when the process stopped. Consult the session checkpoint and verify the workspace before continuing; tool results may be incomplete.]" });
     state.pendingNudge = true;
@@ -1535,6 +1537,9 @@ async function handleCommand(input, { agent, session, output }) {
       return "exit";
     case "help":
       output.writeText(`${CHAT_HELP}\n`);
+      return "continue";
+    case "steer":
+      output.statusLine("Use /steer <text> while a terminal chat turn is running. At the prompt, send your instruction normally.");
       return "continue";
     case "processes": {
       const processes = agent.processManager?.list() ?? [];
@@ -1821,7 +1826,7 @@ async function handleCommand(input, { agent, session, output }) {
  * the chat queue: an approval answer must never swallow the user's next
  * message. Only lines that arrive while a prompt is waiting are answers.
  */
-function createLineQueue(rl, { interactive = false, input = null } = {}) {
+function createLineQueue(rl, { interactive = false, input = null, onSteer = null } = {}) {
   const queue = [];
   const waiters = [];
   const approvalWaiters = [];
@@ -1846,6 +1851,7 @@ function createLineQueue(rl, { interactive = false, input = null } = {}) {
     }
     const approval = approvalWaiters.shift();
     if (approval) approval(line);
+    else if (interactive && /^\/steer\s+\S/i.test(line) && onSteer?.(line.replace(/^\/steer\s+/i, ""))) return;
     else if (waiters.length > 0) waiters.shift()(line);
     else queue.push(line);
   });
@@ -2000,7 +2006,11 @@ async function runChat({ agent, options, session, output, initialTask }) {
   const rl = interactive
     ? createInterface({ input: process.stdin, output: process.stdout, terminal: true })
     : createInterface({ input: process.stdin, terminal: false });
-  const lines = createLineQueue(rl, { interactive, input: process.stdin });
+  const lines = createLineQueue(rl, { interactive, input: process.stdin, onSteer: (text) => {
+    if (!agent.steer(text)) return false;
+    output.statusLine("Steering queued; in-flight tools will finish and pending calls will be skipped.");
+    return true;
+  } });
   if (interactive) process.stdout.write("\x1b[?2004h");
   // A process SIGINT covers piped input; readline's own SIGINT covers a raw
   // terminal. Both abort an active turn, and close the prompt when idle.

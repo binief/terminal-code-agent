@@ -79,7 +79,7 @@ function describe(tool, config) {
     case "create_or_edit_file":
       return (
         `Create or change a file in the workspace (${ONLY("write files", "echo, sed -i or scripts")}). ` +
-        "Pass content to write the whole file, or old_text and new_text to replace one exact occurrence — copy old_text verbatim from a read_file result; prefer this over rewriting a file. " +
+        "Pass content to write the whole file, or old_text and new_text to replace one exact occurrence — copy old_text verbatim from a read_file result; keep it short but unique and prefer this over rewriting a file. " +
         "Line endings are handled for you."
       );
     case "delete_path": {
