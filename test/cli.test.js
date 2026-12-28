@@ -2264,3 +2264,21 @@ test("legacy workspace-wide handoffs are left intact and never silently assigned
   assert.equal(await fs.readFile(path.join(legacy, "TASK_STATUS.md"), "utf8"), "legacy status secret-marker");
   assert.equal(await fs.readFile(path.join(legacy, "TASK_NOTES.md"), "utf8"), "legacy notes secret-marker");
 });
+
+test("CLI reports and recovers from a missing task notes update", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "config.py"), "SETTING = True\n");
+  const server = await startMockLlm((_, index) => {
+    if (index === 0) return toolCallsResponse([{ id: "read", name: "read_file", arguments: { path: "config.py" } }]);
+    if (index === 1) return textResponse("premature answer");
+    if (index === 2) return toolCallsResponse([{ id: "note", name: "update_task_notes", arguments: { action: "append", content: "config.py enables SETTING." } }]);
+    return textResponse("completed");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { enabled: false }, taskNotes: { enabled: true } }));
+  const result = await runCli(["--once", "inspect"], { cwd: dir });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /asking the model to retry once/);
+  assert.match(result.stdout, /completed/);
+  assert.doesNotMatch(result.stderr, /Work is paused/);
+});

@@ -2036,27 +2036,30 @@ test("notes piggyback on a normal response and are saved before accompanying wri
   assert.equal(await agent.taskNotes.readPending(), null);
 });
 
-test("missing notes pause and prevent side effects; retry can save and proceed", async (t) => {
+test("missing notes are retried automatically without executing the rejected actions", async (t) => {
   const dir = await makeTempDir(t);
   await fs.writeFile(path.join(dir, "source.txt"), "important\n");
   let calls = 0;
-  const server = await startMockLlm(() => {
+  const server = await startMockLlm((body) => {
     calls++;
     if (calls === 1) return toolCallsResponse([{ id: "read", name: "read_file", arguments: { path: "source.txt" } }]);
     if (calls === 2) return toolCallsResponse([{ id: "write", name: "create_or_edit_file", arguments: { path: "out.txt", content: "bad" } }]);
-    if (calls === 3) return toolCallsResponse([{ id: "note", name: "update_task_notes", arguments: { action: "append", content: "source.txt contains important information" } }]);
+    if (calls === 3) {
+      assert.match(JSON.stringify(body.messages), /previous response did not contain exactly one update_task_notes/);
+      return toolCallsResponse([{ id: "note", name: "update_task_notes", arguments: { action: "append", content: "source.txt contains important information" } }]);
+    }
     return textResponse("continued");
   });
   t.after(() => server.close());
   const config = await makeConfig(t, server.url, { taskNotes: { enabled: true }, subagent: { enabled: false }, llm: { url: server.url, model: "m", stream: false } }, dir);
   const agent = createAgent({ config });
   t.after(() => fs.rm(path.dirname(agent.taskNotes.file), { recursive: true, force: true }));
-  await assert.rejects(() => agent.run("inspect"), (e) => e.code === "ERR_TASK_NOTES");
+  assert.equal(await agent.run("inspect"), "continued");
   assert.equal(await fs.stat(path.join(dir, "out.txt")).then(() => true, () => false), false);
   assert.match(agent.messages.find((m) => m.tool_call_id === "write").content, /Not executed/);
-  assert.ok(await agent.taskNotes.readPending());
-  assert.equal(await agent.continueRun(), "continued");
+  assert.equal(await agent.taskNotes.readPending(), null);
   assert.match(await agent.taskNotes.read(), /important/);
+  assert.equal(calls, 4);
 });
 
 test("milestone in a tool batch defers later actions until notes can describe its results", async (t) => {
@@ -2093,9 +2096,9 @@ test("batching allows actions before threshold but requires notes before a final
   const config = await makeConfig(t, server.url, { taskNotes: { enabled: true, batchSize: 3 }, subagent: { enabled: false }, llm: { url: server.url, model: "m", stream: false } }, dir);
   const agent = createAgent({ config });
   t.after(() => fs.rm(path.dirname(agent.taskNotes.file), { recursive: true, force: true }));
-  await assert.rejects(() => agent.run("inspect"), /notes update was missing/);
-  assert.equal(await agent.continueRun(), "done");
+  assert.equal(await agent.run("inspect"), "done");
   assert.match(await agent.taskNotes.read(), /alpha/);
+  assert.equal(calls, 4);
 });
 
 test("prepared notes recover idempotently without a model call after interrupted commit", async (t) => {
@@ -2187,4 +2190,73 @@ test("batch threshold groups separate reads before requiring a notes update", as
   assert.equal(await agent.run("inspect"), "done");
   assert.match(await agent.taskNotes.read(), /alpha.*beta/);
   assert.equal(calls, 4);
+});
+
+test("ambiguous notes get one retry then pause without executing any rejected calls", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "a.txt"), "alpha\n");
+  let calls = 0;
+  const server = await startMockLlm(() => {
+    calls++;
+    if (calls === 1) return toolCallsResponse([{ id: "read", name: "read_file", arguments: { path: "a.txt" } }]);
+    return toolCallsResponse([
+      { id: `write${calls}`, name: "create_or_edit_file", arguments: { path: "out.txt", content: "unsafe" } },
+      { id: `noteA${calls}`, name: "update_task_notes", arguments: { action: "append", content: "first" } },
+      { id: `noteB${calls}`, name: "update_task_notes", arguments: { action: "append", content: "second" } },
+    ]);
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { taskNotes: { enabled: true }, subagent: { enabled: false }, llm: { url: server.url, model: "m", stream: false } }, dir);
+  const events = [];
+  const agent = createAgent({ config, onEvent: (event) => events.push(event) });
+  t.after(() => fs.rm(path.dirname(agent.taskNotes.file), { recursive: true, force: true }));
+  await assert.rejects(() => agent.run("inspect"), (error) => error.code === "ERR_TASK_NOTES");
+  assert.equal(calls, 3);
+  assert.equal(events.filter((event) => event.type === "task_notes_retry").length, 1);
+  assert.equal(await fs.stat(path.join(dir, "out.txt")).then(() => true, () => false), false);
+  assert.equal(await agent.taskNotes.read(), "");
+  assert.ok(await agent.taskNotes.readPending());
+  assert.equal(agent.canContinue, true);
+  for (const id of ["write2", "noteA2", "noteB2", "write3", "noteA3", "noteB3"]) {
+    assert.match(agent.messages.find((m) => m.tool_call_id === id).content, /Not executed/);
+  }
+});
+
+test("automatic notes reminder resets for each successfully saved batch", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "a.txt"), "alpha\n");
+  await fs.writeFile(path.join(dir, "b.txt"), "beta\n");
+  let calls = 0;
+  const server = await startMockLlm(() => {
+    calls++;
+    if (calls === 1 || calls === 4) return toolCallsResponse([{ id: `read${calls}`, name: "read_file", arguments: { path: calls === 1 ? "a.txt" : "b.txt" } }]);
+    if (calls === 2 || calls === 5) return textResponse("premature");
+    if (calls === 3 || calls === 6) return toolCallsResponse([{ id: `note${calls}`, name: "update_task_notes", arguments: { action: "append", content: calls === 3 ? "alpha" : "beta" } }]);
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { taskNotes: { enabled: true }, subagent: { enabled: false }, llm: { url: server.url, model: "m", stream: false } }, dir);
+  const events = [];
+  const agent = createAgent({ config, onEvent: (event) => events.push(event) });
+  t.after(() => fs.rm(path.dirname(agent.taskNotes.file), { recursive: true, force: true }));
+  assert.equal(await agent.run("inspect"), "done");
+  assert.equal(calls, 7);
+  assert.equal(events.filter((event) => event.type === "task_notes_retry").length, 2);
+  assert.match(await agent.taskNotes.read(), /alpha[\s\S]*beta/);
+});
+
+test("notes reminder does not exceed the configured step limit", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "a.txt"), "alpha\n");
+  let calls = 0;
+  const server = await startMockLlm(() => ++calls === 1
+    ? toolCallsResponse([{ id: "read", name: "read_file", arguments: { path: "a.txt" } }])
+    : textResponse("premature"));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { maxSteps: 2, taskNotes: { enabled: true }, subagent: { enabled: false }, llm: { url: server.url, model: "m", stream: false } }, dir);
+  const agent = createAgent({ config });
+  t.after(() => fs.rm(path.dirname(agent.taskNotes.file), { recursive: true, force: true }));
+  await assert.rejects(() => agent.run("inspect"), (error) => error.code === "ERR_TASK_NOTES");
+  assert.equal(calls, 2);
+  assert.ok(await agent.taskNotes.readPending());
 });

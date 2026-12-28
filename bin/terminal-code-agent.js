@@ -747,6 +747,7 @@ function formatEvent(event) {
 function handleEvent(event, { verbose, output, session }) {
   const topLevel = event.agentDepth === undefined;
   if (event.type === "task_status_error") output.errorLine(`Task status: ${event.error}`);
+  if (event.type === "task_notes_retry") output.infoLine("Task notes update was missing or ambiguous; asking the model to retry once.");
   if (event.type === "task_notes_saved") output.infoLine("Task notes saved.");
   // Waiting indicator: from the moment a request is sent until the first
   // byte of its answer (delta, reasoning, response, or retry notice).
