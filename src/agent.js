@@ -1490,7 +1490,7 @@ export class Agent {
                   callId: coverageKey,
                   coverage: this._ledger?.coverage ?? null,
                 });
-        outcomes[index] = { call, result };
+        outcomes[index] = { call, result, coverageKey };
         if (this.taskStatus && call.name !== "update_todos") {
           // Do not persist raw commands or tool output: they can contain secrets.
           const args = call.arguments ?? {};
@@ -1519,7 +1519,7 @@ export class Agent {
         if (!outcome) continue;
         const { call, result } = outcome;
         const notes =
-          this._ledger?.record({ name: call.name, arguments: call.arguments, ok: result.ok, output: result.output, code: result.code, parallel: concurrent }) ?? [];
+          this._ledger?.record({ name: call.name, arguments: call.arguments, ok: result.ok, output: result.output, code: result.code, parallel: concurrent, callId: outcome.coverageKey }) ?? [];
         if (notes.length > 0) {
           result.output = `${result.output}\n\n${notes.join("\n")}`;
           this.emit({ type: "loop_guard", step, id: call.id, name: call.name, notes });
