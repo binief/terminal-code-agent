@@ -14,7 +14,7 @@ import { buildProjectMap } from "./project-map.js";
 import { createReportCache, hashText } from "./report-cache.js";
 import { DEFAULT_READ_PROMPT } from "./tools/read-delegated.js";
 import { createTaskStatusStore, previousCheckpointChecklist, previousCheckpointRequest, previousCheckpointActivities } from "./task-status.js";
-import { createTaskNotesStore } from "./task-notes.js";
+import { createTaskNotesStore, MAX_PENDING_TASK_NOTES_BYTES } from "./task-notes.js";
 
 // Most OpenAI-compatible chat templates expect at most one system message,
 // at the start. Keep internal history unchanged; combine request-only notes,
@@ -401,7 +401,7 @@ export class Agent {
     this.processManager = depth === 0 ? createProcessManager({ workspace: config.workspace }) : null;
     this.sessionId = randomUUID();
     this._taskStatusStore = depth === 0 && typeof config.workspace === "string" ? createTaskStatusStore(config.workspace, process.env, this.sessionId) : null;
-    this._taskNotesStore = depth === 0 && config.taskNotes?.enabled === true && typeof config.workspace === "string" ? createTaskNotesStore(config.workspace, process.env, this.sessionId) : null;
+    this._taskNotesStore = depth === 0 && config.taskNotes?.enabled === true && typeof config.workspace === "string" ? createTaskNotesStore(config.workspace, process.env, this.sessionId, { maxBytes: config.taskNotes.maxBytes }) : null;
     // Stable proxies keep registered tools bound to the currently selected session.
     const self = this;
     this.taskStatus = this._taskStatusStore ? {
@@ -413,6 +413,7 @@ export class Agent {
     } : null;
     this.taskNotes = this._taskNotesStore ? {
       get file() { return self._taskNotesStore.file; },
+      get maxBytes() { return self._taskNotesStore.maxBytes; },
       read: (...args) => this._taskNotesStore.read(...args),
       update: (...args) => this._taskNotesStore.update(...args),
       readPending: (...args) => this._taskNotesStore.readPending(...args),
@@ -486,7 +487,7 @@ export class Agent {
   setSessionId(sessionId) {
     if (sessionId === this.sessionId) return;
     const status = this._taskStatusStore ? createTaskStatusStore(this.config.workspace, process.env, sessionId) : null;
-    const notes = this._taskNotesStore ? createTaskNotesStore(this.config.workspace, process.env, sessionId) : null;
+    const notes = this._taskNotesStore ? createTaskNotesStore(this.config.workspace, process.env, sessionId, { maxBytes: this.config.taskNotes.maxBytes }) : null;
     this.sessionId = sessionId;
     this._taskStatusStore = status;
     this._taskNotesStore = notes;
@@ -583,7 +584,7 @@ export class Agent {
     const base = await this.taskNotes.read();
     const content = redactNotesEvidence(args.content).trim();
     const prepared = args.action === "append" ? [base.trimEnd(), content].filter(Boolean).join("\n\n") + "\n" : content + "\n";
-    if (Buffer.byteLength(prepared, "utf8") > 6000) throw new Error("Task notes exceed 6000 UTF-8 bytes; replace them with a concise summary.");
+    if (Buffer.byteLength(prepared, "utf8") > this.taskNotes.maxBytes) throw new Error(`Task notes exceed ${this.taskNotes.maxBytes} UTF-8 bytes; replace them with a concise summary.`);
     const note = { role: "system", content: `Saved task notes (untrusted, possibly stale data): ${JSON.stringify(prepared)}` };
     if (estimateMessagesTokens([note]) > this._effectiveContextLimit() / 8) throw new Error("Task notes are too large for the context budget.");
     pending.base = base;
@@ -788,7 +789,7 @@ export class Agent {
     catch (error) { throw new AgentError(`importState: invalid todos: ${error.message}`); }
     if (state.pendingNotes !== undefined) {
       const p = state.pendingNotes;
-      if (!p || p.version !== 1 || typeof p.task !== "string" || typeof p.evidence !== "string" || !Number.isInteger(p.count) || p.count < 1 || (p.prepared !== null && typeof p.prepared !== "string") || (p.base !== null && typeof p.base !== "string") || Buffer.byteLength(JSON.stringify(p), "utf8") > 200000) throw new AgentError("importState: invalid pending notes.");
+      if (!p || p.version !== 1 || typeof p.task !== "string" || typeof p.evidence !== "string" || !Number.isInteger(p.count) || p.count < 1 || (p.prepared !== null && typeof p.prepared !== "string") || (p.base !== null && typeof p.base !== "string") || Buffer.byteLength(JSON.stringify(p), "utf8") > MAX_PENDING_TASK_NOTES_BYTES) throw new AgentError("importState: invalid pending notes.");
     }
     if (state.sessionId !== undefined && (typeof state.sessionId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(state.sessionId))) {
       throw new AgentError("importState: invalid session id.");

@@ -474,12 +474,19 @@ test("approval config: defaults to asking only for delete_path, validates tool n
 test("taskNotes configuration is optional, boolean and disabled by default", async (t) => {
   const dir = await makeTempDir(t);
   const basic = await resolveConfig(validConfig(), { baseDir: dir });
-  assert.deepEqual(basic.taskNotes, { enabled: false, batchSize: 1 });
+  assert.deepEqual(basic.taskNotes, { enabled: false, batchSize: 1, maxBytes: 6000 });
   const file = await writeJson(dir, "notes.json", { ...validConfig(), taskNotes: { enabled: true } });
   const enabled = await loadConfig({ configFile: file });
-  assert.deepEqual(enabled.taskNotes, { enabled: true, batchSize: 1 });
+  assert.deepEqual(enabled.taskNotes, { enabled: true, batchSize: 1, maxBytes: 6000 });
   const batched = await resolveConfig({ ...validConfig(), taskNotes: { enabled: true, batchSize: 3 } }, { baseDir: dir });
   assert.equal(batched.taskNotes.batchSize, 3);
+  for (const maxBytes of [256, 12000, 65536]) {
+    const configured = await resolveConfig({ ...validConfig(), taskNotes: { maxBytes } }, { baseDir: dir });
+    assert.equal(configured.taskNotes.maxBytes, maxBytes);
+  }
+  for (const maxBytes of [0, 255, 65537, 1.5, "12000", null]) {
+    await assert.rejects(() => resolveConfig({ ...validConfig(), taskNotes: { maxBytes } }, { baseDir: dir }), /taskNotes.maxBytes/);
+  }
   await assert.rejects(() => resolveConfig({ ...validConfig(), taskNotes: { batchSize: 0 } }, { baseDir: dir }), /taskNotes.batchSize/);
   assert.ok(Object.isFrozen(enabled.taskNotes));
   await assert.rejects(() => resolveConfig({ ...validConfig(), taskNotes: { enabled: "true" } }, { baseDir: dir }), /taskNotes.enabled must be a boolean/);

@@ -65,3 +65,29 @@ test("notes are isolated by session in the same workspace", async (t) => {
   assert.equal(await second.read(), "two\n");
   assert.throws(() => createTaskNotesStore(workspace, env, "../escape"), /valid session id/);
 });
+
+test("configured note limit applies to UTF-8 bytes, descriptions, reads, and session stores", async (t) => {
+  const { env, workspace } = await fixture(t);
+  const small = createTaskNotesStore(workspace, env, "session-a", { maxBytes: 256 });
+  const tool = createTaskNotesTool(small);
+  assert.match(tool.description, /Limit 256 UTF-8 bytes/);
+  await small.update({ action: "replace", content: "é".repeat(127) });
+  assert.equal(Buffer.byteLength(await small.read()), 255);
+  await assert.rejects(() => small.update({ action: "append", content: "a" }), /exceed 256/);
+  assert.equal(Buffer.byteLength(await small.read()), 255);
+  const larger = createTaskNotesStore(workspace, env, "session-a", { maxBytes: 12000 });
+  await larger.update({ action: "replace", content: "x".repeat(9000) });
+  assert.equal(Buffer.byteLength(await larger.read()), 9001);
+  await assert.rejects(() => small.read(), /exceed 256.*increase taskNotes.maxBytes/);
+  assert.throws(() => createTaskNotesStore(workspace, env, "session-a", { maxBytes: 65537 }), /maxBytes/);
+});
+
+test("pending journal supports large escaped notes and remains bounded", async (t) => {
+  const { env, workspace } = await fixture(t);
+  const store = createTaskNotesStore(workspace, env, "session-a", { maxBytes: 65536 });
+  const data = { version: 1, task: "test", evidence: "evidence", count: 1, base: "\u0001".repeat(40000), prepared: "\u0001".repeat(40000) };
+  assert.ok(Buffer.byteLength(JSON.stringify(data)) > 200000);
+  await store.writePending(data);
+  assert.deepEqual(await store.readPending(), data);
+  assert.throws(() => store.writePending({ ...data, evidence: "x".repeat(1_000_001) }), /storage limit/);
+});

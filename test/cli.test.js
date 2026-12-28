@@ -2282,3 +2282,27 @@ test("CLI reports and recovers from a missing task notes update", async (t) => {
   assert.match(result.stdout, /completed/);
   assert.doesNotMatch(result.stderr, /Work is paused/);
 });
+
+test("raising taskNotes.maxBytes lets an interrupted session save larger notes after restart", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "source.txt"), "finding\n");
+  const content = "x".repeat(7000);
+  const server = await startMockLlm((_, index) => {
+    if (index === 0) return toolCallsResponse([{ id: "read", name: "read_file", arguments: { path: "source.txt" } }]);
+    if (index === 1 || index === 2) return toolCallsResponse([{ id: `note${index}`, name: "update_task_notes", arguments: { action: "replace", content } }]);
+    return textResponse("continued");
+  });
+  t.after(() => server.close());
+  const config = { llm: { url: server.url, model: "m", stream: false }, subagent: { enabled: false }, taskNotes: { enabled: true } };
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify(config));
+  const first = await runCli(["--once", "inspect"], { cwd: dir });
+  assert.notEqual(first.code, 0);
+  assert.match(first.stderr, /Task notes exceed 6000/);
+  config.taskNotes.maxBytes = 12000;
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify(config));
+  const resumed = await runCli(["--chat", "--resume"], { cwd: dir, input: "/continue\n/notes\n/exit\n" });
+  assert.equal(resumed.code, 0, resumed.stderr);
+  assert.match(resumed.stdout, /continued/);
+  assert.match(resumed.stdout, new RegExp(`x{7000}`));
+  assert.doesNotMatch(resumed.stderr, /Task notes exceed/);
+});

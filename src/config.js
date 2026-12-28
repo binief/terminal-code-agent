@@ -8,6 +8,7 @@ import { COMMAND_POLICY_ACTIONS, COMMAND_POLICY_KINDS, DEFAULT_COMMAND_POLICY } 
 import { TOOL_NAMES } from "./tools/index.js";
 import { PERMISSION_TIERS, parseRule } from "./permissions.js";
 import { userConfigDir } from "./copilot.js";
+import { MAX_TASK_NOTES_BYTES, MIN_CONFIG_TASK_NOTES_BYTES, MAX_CONFIG_TASK_NOTES_BYTES } from "./task-notes.js";
 
 /**
  * `approval` modes per tool: `ask` — every call is shown to the user, who
@@ -50,7 +51,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   // subfolder per workspace; `keep` newest sessions per workspace are kept.
   session: Object.freeze({ enabled: true, dir: null, keep: 20 }),
   // Optional model-authored investigation notes, independent of checkpoints.
-  taskNotes: Object.freeze({ enabled: false, batchSize: 1 }),
+  taskNotes: Object.freeze({ enabled: false, batchSize: 1, maxBytes: MAX_TASK_NOTES_BYTES }),
   loopGuard: Object.freeze({
     // End a run after this many consecutive tool calls that only repeated
     // work already done (identical call+result, or a read refused because
@@ -651,8 +652,9 @@ export async function resolveConfig(raw, options = {}) {
   const taskNotes = { ...DEFAULT_CONFIG.taskNotes };
   if (raw.taskNotes !== undefined) {
     if (!isPlainObject(raw.taskNotes)) throw new ConfigError(`Invalid configuration: taskNotes must be an object. Received ${JSON.stringify(raw.taskNotes)}.`);
-    assertKnownKeys(raw.taskNotes, new Set(["enabled", "batchSize"]), "taskNotes");
+    assertKnownKeys(raw.taskNotes, new Set(["enabled", "batchSize", "maxBytes"]), "taskNotes");
     taskNotes.batchSize = optionalInteger(raw.taskNotes.batchSize, "taskNotes.batchSize", DEFAULT_CONFIG.taskNotes.batchSize, { min: 1, max: 20 });
+    taskNotes.maxBytes = optionalInteger(raw.taskNotes.maxBytes, "taskNotes.maxBytes", DEFAULT_CONFIG.taskNotes.maxBytes, { min: MIN_CONFIG_TASK_NOTES_BYTES, max: MAX_CONFIG_TASK_NOTES_BYTES });
     if (raw.taskNotes.enabled !== undefined) {
       if (typeof raw.taskNotes.enabled !== "boolean") throw new ConfigError(`Invalid configuration: taskNotes.enabled must be a boolean. Received ${JSON.stringify(raw.taskNotes.enabled)}.`);
       taskNotes.enabled = raw.taskNotes.enabled;
