@@ -3,6 +3,7 @@ import process from "node:process";
 import { existsSync, readFileSync, promises as fsp } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
+import { pathToFileURL } from "node:url";
 
 import { loadConfig, parseShowLines } from "../src/config.js";
 import { createAgent } from "../src/agent.js";
@@ -305,6 +306,8 @@ function installSigintHandler(session, onIdle = () => process.exit(130)) {
  * Precedence: `--color=always|never` → `NO_COLOR` (any non-empty value
  * disables, per no-color.org) → `FORCE_COLOR` (`0` disables, anything else
  * enables, also for pipes) → `TERM=dumb` disables → on only for a terminal.
+ * An explicit `--color` / `"color": "always"` outranks the environment
+ * variables, which only apply under `auto`.
  */
 export function shouldUseColor(stream, { mode = "auto", env = process.env } = {}) {
   if (mode === "always") return true;
@@ -2302,16 +2305,20 @@ function exitProcess(code) {
   process.exit(code);
 }
 
-main().then(
-  () => {
-    // Let Node exit naturally so stdio handles (notably a piped stdin on
-    // Windows) are torn down in the right order. Forcing process.exit() here
-    // can abort in libuv with UV_HANDLE_CLOSING; process.exitCode already
-    // carries the outcome.
-    process.exitCode ??= 0;
-  },
-  (error) => {
-    process.stderr.write(`${describeError(error)}\n`);
-    exitProcess(exitCodeForError(error));
-  },
-);
+// Run main() only when this file is executed directly, not when it is
+// imported (e.g. by tests reusing the exported CLI helpers).
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().then(
+    () => {
+      // Let Node exit naturally so stdio handles (notably a piped stdin on
+      // Windows) are torn down in the right order. Forcing process.exit() here
+      // can abort in libuv with UV_HANDLE_CLOSING; process.exitCode already
+      // carries the outcome.
+      process.exitCode ??= 0;
+    },
+    (error) => {
+      process.stderr.write(`${describeError(error)}\n`);
+      exitProcess(exitCodeForError(error));
+    },
+  );
+}
