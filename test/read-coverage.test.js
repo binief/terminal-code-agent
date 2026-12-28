@@ -155,6 +155,44 @@ test("call ledger counts consecutive unproductive calls (repeats and refused re-
   assert.equal(ledger.stats().unproductiveStreak, 0);
 });
 
+test("search cycles count unchanged results and preserve legitimate retries", () => {
+  const ledger = createCallLedger();
+  const search = (pattern, output = "No matches", callId = null, parallel = false) =>
+    ledger.record({ name: "search", arguments: { pattern }, ok: true, output, callId, parallel });
+  search("a", "No matches", "a1", true);
+  search("b", "No matches", "b1", true);
+  assert.match(search("a", "No matches", "a2", true)[0], /already returned the same result/);
+  search("b", "No matches", "b2", true);
+  assert.equal(ledger.unproductive().streak, 2);
+  search("a", "new match", "a3");
+  assert.equal(ledger.unproductive().streak, 0);
+  // A potentially mutating action invalidates earlier search comparisons.
+  ledger.record({ name: "execute_command", arguments: { command: "test" }, ok: false, output: "failed" });
+  search("b", "No matches", "b3");
+  assert.equal(ledger.unproductive().streak, 0);
+  // Context trimming invalidates only search results no longer present.
+  search("a", "new match", "a4");
+  ledger.retainContext(new Set(["a4"]));
+  search("b", "No matches", "b4");
+  assert.equal(ledger.unproductive().streak, 0);
+  search("a", "new match", "a5");
+  assert.equal(ledger.unproductive().streak, 1);
+});
+
+test("agent stops alternating repeated searches before maxSteps and remains resumable", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "app.py"), "print('hello')\n");
+  const server = await startMockLlm((body, i) => i < 20
+    ? toolCallsResponse([{ id: `c${i}`, name: "search", arguments: { path: "app.py", pattern: i % 2 ? "missing_b" : "missing_a" } }])
+    : textResponse("done"));
+  t.after(() => server.close());
+  const config = await resolveConfig({ llm: { url: server.url, model: "m", stream: false }, workspace: dir, maxSteps: 100, loopGuard: { maxUnproductiveCalls: 4 }, subagent: { enabled: false } }, { baseDir: dir });
+  const agent = createAgent({ config });
+  await assert.rejects(() => agent.run("investigate"), (error) => error.code === "ERR_AGENT_LOOP" && /repeated search with unchanged result/.test(error.message));
+  assert.equal(server.requests.length, 6);
+  assert.equal(agent.canContinue, true);
+});
+
 test("agent stops a looping run after loopGuard.maxUnproductiveCalls refused re-reads, keeping the history resumable", async (t) => {
   const dir = await makeTempDir(t);
   await fs.writeFile(path.join(dir, "app.py"), numbered(390), "utf8");

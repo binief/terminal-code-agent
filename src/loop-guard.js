@@ -139,6 +139,9 @@ function canonicalArguments(args) {
 export function createCallLedger({ delegatedReads = false, coverage = createReadCoverage() } = {}) {
   const calls = new Map(); // name + canonical args -> { count, lastOutput, sameOutput }
   const shellReads = new Map(); // normalized path -> count
+  // Search results are safe to compare across intervening searches and reads,
+  // but not across workspace mutations or context trimming.
+  const searches = new Map(); // canonical arguments -> { output, callId }
   let unproductiveStreak = 0;
   let lastKey = null;
   let lastUnproductive = null; // { name, summary, reason }
@@ -153,10 +156,17 @@ export function createCallLedger({ delegatedReads = false, coverage = createRead
      * @param {{ name: string, arguments: object, ok: boolean, output: string }} call
      * @returns {string[]} notes (each a bracketed one-liner)
      */
-    record({ name, arguments: args, ok, output, code, parallel = false }) {
+    record({ name, arguments: args, ok, output, code, parallel = false, callId = null }) {
       const notes = [];
 
       const key = `${name}\u0000${canonicalArguments(args)}`;
+      // Commands and mutation tools may change the workspace even on failure.
+      if (["execute_command", "create_or_edit_file", "delete_path", "manage_process"].includes(name)) searches.clear();
+      const repeatedSearch = name === "search" && ok && searches.get(key)?.output === output;
+      if (name === "search") {
+        if (ok) searches.set(key, { output, callId });
+        else searches.delete(key);
+      }
       const entry = calls.get(key) ?? { count: 0, lastOutput: null, sameOutput: 0 };
       entry.count += 1;
       if (!parallel && lastKey === key && entry.lastOutput !== null && entry.lastOutput === output) entry.sameOutput += 1;
@@ -170,12 +180,12 @@ export function createCallLedger({ delegatedReads = false, coverage = createRead
       const repeatedCall = entry.sameOutput >= 1;
       const refusedRepeat = !ok && (code === "repeat" || /^Error: Duplicate read of /.test(output ?? ""));
       const repeatedEditMismatch = !ok && code === "edit_mismatch_repeat";
-      if (repeatedCall || refusedRepeat || repeatedEditMismatch) {
+      if (repeatedCall || repeatedSearch || refusedRepeat || repeatedEditMismatch) {
         unproductiveStreak += 1;
         lastUnproductive = {
           name,
           summary: summarizeToolCall(name, args),
-          reason: refusedRepeat ? "refused: already in context" : repeatedEditMismatch ? "repeated edit mismatch" : "identical call and result",
+          reason: refusedRepeat ? "refused: already in context" : repeatedEditMismatch ? "repeated edit mismatch" : repeatedCall ? "identical call and result" : "repeated search with unchanged result",
         };
       } else {
         unproductiveStreak = 0;
@@ -187,6 +197,10 @@ export function createCallLedger({ delegatedReads = false, coverage = createRead
           `[loop guard: this is call #${entry.count} of ${name} with identical arguments in this run, and the result is identical to the previous ${entry.sameOutput} — ` +
             "the result has not changed. Reassess before retrying; use the output you already have or take a different action.]",
         );
+      }
+
+      if (repeatedSearch && !repeatedCall) {
+        notes.push("[loop guard: this search already returned the same result earlier. Reassess and use the evidence already found rather than cycling through searches.]");
       }
 
       if (name === "execute_command" && ok) {
@@ -221,6 +235,10 @@ export function createCallLedger({ delegatedReads = false, coverage = createRead
      */
     retainContext(keptToolCallIds) {
       coverage.retain(keptToolCallIds);
+      // Forget only results that are no longer fully visible to the model.
+      for (const [key, search] of searches) {
+        if (search.callId !== null && !keptToolCallIds.has(search.callId)) searches.delete(key);
+      }
     },
     /** Consecutive unproductive calls so far and what the last one was. */
     unproductive() {
