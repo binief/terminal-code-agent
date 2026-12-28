@@ -41,7 +41,8 @@
   },
   "taskNotes": {
     "enabled": false,
-    "batchSize": 1
+    "batchSize": 1,
+    "maxBytes": 6000
   },
   "projectMap": {
     "enabled": false,

@@ -2260,3 +2260,72 @@ test("notes reminder does not exceed the configured step limit", async (t) => {
   assert.equal(calls, 2);
   assert.ok(await agent.taskNotes.readPending());
 });
+
+test("automatic notes honor configured limits across session recovery", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "source.txt"), "finding\n");
+  let calls = 0;
+  const large = "x".repeat(7000);
+  const server = await startMockLlm((body) => {
+    calls++;
+    if (calls === 1) return toolCallsResponse([{ id: "read", name: "read_file", arguments: { path: "source.txt" } }]);
+    if (calls === 2 || calls === 3) {
+      const description = body.tools.find((tool) => tool.function.name === "update_task_notes").function.description;
+      assert.match(description, calls === 2 ? /Limit 6000 UTF-8 bytes/ : /Limit 12000 UTF-8 bytes/);
+      return toolCallsResponse([{ id: `note${calls}`, name: "update_task_notes", arguments: { action: "replace", content: large } }]);
+    }
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  const common = { subagent: { enabled: false }, llm: { url: server.url, model: "m", stream: false } };
+  const initial = createAgent({ config: await makeConfig(t, server.url, { ...common, taskNotes: { enabled: true } }, dir) });
+  t.after(() => fs.rm(path.dirname(initial.taskNotes.file), { recursive: true, force: true }));
+  await assert.rejects(() => initial.run("inspect"), (error) => error.code === "ERR_TASK_NOTES");
+  assert.ok(await initial.taskNotes.readPending());
+  const resumed = createAgent({ config: await makeConfig(t, server.url, { ...common, taskNotes: { enabled: true, maxBytes: 12000 } }, dir) });
+  resumed.importState(initial.exportState());
+  assert.equal(resumed.taskNotes.maxBytes, 12000);
+  assert.equal(await resumed.continueRun(), "done");
+  assert.equal(await resumed.taskNotes.read(), large + "\n");
+  assert.equal(await resumed.taskNotes.readPending(), null);
+  const otherSession = resumed.sessionId;
+  resumed.setSessionId("different-session");
+  assert.equal(resumed.taskNotes.maxBytes, 12000);
+  resumed.setSessionId(otherSession);
+  assert.equal(await resumed.taskNotes.read(), large + "\n");
+});
+
+test("raised byte limit does not bypass the notes context budget", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "a.txt"), "finding\n");
+  let calls = 0;
+  const server = await startMockLlm(() => ++calls === 1
+    ? toolCallsResponse([{ id: "read", name: "read_file", arguments: { path: "a.txt" } }])
+    : toolCallsResponse([{ id: "note", name: "update_task_notes", arguments: { action: "replace", content: "x".repeat(7000) } }]));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { contextLimit: 8000, taskNotes: { enabled: true, maxBytes: 12000 }, subagent: { enabled: false }, llm: { url: server.url, model: "m", stream: false } }, dir);
+  const events = [];
+  const agent = createAgent({ config, onEvent: (event) => events.push(event) });
+  t.after(() => fs.rm(path.dirname(agent.taskNotes.file), { recursive: true, force: true }));
+  await assert.rejects(() => agent.run("inspect"), (error) => error.code === "ERR_TASK_NOTES");
+  assert.ok(events.some((event) => event.type === "tool_result" && /too large for the context budget/.test(event.output)));
+  assert.equal(await agent.taskNotes.read(), "");
+  assert.ok(await agent.taskNotes.readPending());
+});
+
+test("large unpersisted pending notes survive session state export and import", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm(() => textResponse("done"));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { taskNotes: { enabled: true, maxBytes: 65536 }, subagent: { enabled: false } }, dir);
+  const agent = createAgent({ config });
+  t.after(() => fs.rm(path.dirname(agent.taskNotes.file), { recursive: true, force: true }));
+  const pending = { version: 1, task: "inspect", evidence: "finding", count: 1, base: "\u0001".repeat(40000), prepared: "\u0001".repeat(40000) };
+  agent._pendingNotes = pending;
+  agent._pendingNotesUnpersisted = true;
+  const state = agent.exportState();
+  assert.ok(Buffer.byteLength(JSON.stringify(state.pendingNotes)) > 200000);
+  const restored = createAgent({ config });
+  restored.importState(state);
+  assert.deepEqual(restored.exportState().pendingNotes, pending);
+});
