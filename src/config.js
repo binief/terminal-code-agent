@@ -36,6 +36,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   // Re-prompt once per run when the model describes a tool action in prose
   // (or writes a tool call as text) instead of calling a tool.
   toolCallReminder: true,
+  appendOnlyContext: false,
   commandPolicy: DEFAULT_COMMAND_POLICY,
   approval: DEFAULT_APPROVAL,
   permissions: { allow: [], ask: [], deny: [] },
@@ -88,6 +89,7 @@ const TOP_LEVEL_KEYS = new Set([
   "markdown",
   "toolDescriptions",
   "toolCallReminder",
+  "appendOnlyContext",
   "commandPolicy",
   "approval",
   "permissions",
@@ -493,6 +495,10 @@ export async function resolveConfig(raw, options = {}) {
   const cwdBaseDir = options.cwdBaseDir ?? options.baseDir ?? process.cwd();
 
   const llm = normalizeLlm(raw.llm, env, sourceLabel);
+  if (raw.appendOnlyContext !== undefined && typeof raw.appendOnlyContext !== "boolean") {
+    throw new ConfigError("Invalid configuration: appendOnlyContext must be a boolean.");
+  }
+  const appendOnlyContext = raw.appendOnlyContext ?? DEFAULT_CONFIG.appendOnlyContext;
   const contextLimit = optionalPositiveInteger(raw.contextLimit, "contextLimit", DEFAULT_CONFIG.contextLimit);
   const autoCompact = { ...DEFAULT_CONFIG.autoCompact };
   if (raw.autoCompact !== undefined) {
@@ -876,6 +882,7 @@ export async function resolveConfig(raw, options = {}) {
     markdown,
     toolDescriptions,
     toolCallReminder,
+    appendOnlyContext,
     commandPolicy,
     approval: Object.freeze(approval),
     permissions: Object.freeze({ allow: Object.freeze(permissions.allow), ask: Object.freeze(permissions.ask), deny: Object.freeze(permissions.deny) }),
