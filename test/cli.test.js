@@ -685,7 +685,7 @@ test("CLI reports unavailable or silent LLM servers promptly, shows a waiting no
   assert.match(chat.stderr, /connection refused/);
 });
 
-test("CLI shows subagent thinking and answer blocks tagged with the subagent id, including reader subagents", async (t) => {
+test("CLI shows task-subagent output but hides reader-subagent responses", async (t) => {
   const dir = await makeTempDir(t);
   await fs.writeFile(path.join(dir, "db.py"), "def connect(url):\n    return Driver(url)\n", "utf8");
   const msg = (m, finish) => ({ status: 200, body: { choices: [{ index: 0, message: { role: "assistant", ...m }, finish_reason: finish }] } });
@@ -723,14 +723,15 @@ test("CLI shows subagent thinking and answer blocks tagged with the subagent id,
   // Long final reports are capped in normal mode.
   assert.match(err, /    │ sub-1 ▸ report line 1\n    │ sub-1   report line 2\n/);
   assert.match(err, /    │ sub-1   report line 25\n✓ sub-1 finished/);
-  // Reader subagent: its thinking and its report are visible too.
-  assert.match(err, /    │ sub-2 ┌ thinking\n    │ sub-2 │ Scan for connect\.\n    │ sub-2 └\n    │ sub-2 ▸ connect\(url\) at line 1 returns Driver\(url\)\.\n✓ sub-2 finished/);
+  // Reader progress is visible, but its thinking and report are hidden.
+  assert.match(err, /✓ sub-2 finished/);
+  assert.doesNotMatch(err, /Scan for connect|connect\(url\) at line 1 returns Driver|def connect\(url\):/);
 
   // --verbose shows every line; --no-thinking hides thinking everywhere but keeps answers.
   const verbose = await runCli(["--once", "-v", "go"], { cwd: dir });
   assert.match(verbose.stderr, /    │ sub-1   report line 25\n/);
   assert.match(verbose.stderr, /\[llm\] \[sub-1\] says \(22 chars\): I will check the file\./);
-  assert.match(verbose.stderr, /\[llm\] \[sub-2\] report \(\d+ chars\): connect\(url\)/);
+  assert.doesNotMatch(verbose.stderr, /Scan for connect|connect\(url\) at line 1 returns Driver|def connect\(url\):/);
   const quiet = await runCli(["--once", "--no-thinking", "go"], { cwd: dir });
   assert.ok(!quiet.stderr.includes("thinking"));
   assert.match(quiet.stderr, /    │ sub-1 ▸ I will check the file\./);
@@ -963,7 +964,7 @@ test("CLI copilot: accounts without Copilot access and revoked tokens get action
   assert.match(logout.stderr, /✓ Signed out.*\nNote: COPILOT_GITHUB_TOKEN is still set in this environment/);
 });
 
-test("CLI streams subagent thinking and answers live, line by line, for task and reader subagents", async (t) => {
+test("CLI streams task subagents but hides streamed reader output", async (t) => {
   const dir = await makeTempDir(t);
   await fs.writeFile(path.join(dir, "db.py"), "def connect(url):\n    return Driver(url)\n", "utf8");
   const ev = (delta, finish = null) => ({ choices: [{ index: 0, delta, finish_reason: finish }] });
@@ -1029,8 +1030,9 @@ test("CLI streams subagent thinking and answers live, line by line, for task and
   assert.match(err, /    │ sub-1 │ line 25\n    │ sub-1 └\n    │ sub-1 ▸ Checking\.\n    │ sub-1 · execute_command: echo hi\n/);
   assert.equal(err.match(/│ sub-1 ┌ thinking/g).length, 2, "one thinking block per step, never re-printed from the complete event");
   assert.equal(err.match(/Sub: first thought\./g).length, 1);
-  // Reader subagent (sub-2) streams as well.
-  assert.match(err, /    │ sub-2 ┌ thinking\n    │ sub-2 │ Scan for connect\.\n    │ sub-2 └\n    │ sub-2 ▸ connect returns Driver\(url\)\.\n✓ sub-2 finished/);
+  // Reader thinking and answers stay out of the chat view even when streamed.
+  assert.match(err, /✓ sub-2 finished/);
+  assert.doesNotMatch(err, /Scan for connect|connect returns Driver\(url\)/);
   // Final step of the task subagent, then its report.
   assert.match(err, /    │ sub-1 ┌ thinking\n    │ sub-1 │ Sub: done\.\n    │ sub-1 └\n    │ sub-1 ▸ Report: Driver\.\n✓ sub-1 finished/);
 
@@ -1042,7 +1044,9 @@ test("CLI streams subagent thinking and answers live, line by line, for task and
   assert.match(quiet.stderr, /    │ sub-1 ▸ Checking\./);
   // --no-stream falls back to complete blocks per step with identical text.
   const plain = await runCli(["--once", "--no-stream", "go"], { cwd: dir });
-  assert.match(plain.stderr, /    │ sub-2 ┌ thinking\n    │ sub-2 │ Scan for connect\.\n    │ sub-2 └\n    │ sub-2 ▸ connect returns Driver\(url\)\./);
+  assert.match(plain.stderr, /✓ sub-2 finished/);
+  assert.doesNotMatch(plain.stderr, /Scan for connect|connect returns Driver\(url\)/);
+  assert.doesNotMatch(verbose.stderr, /Scan for connect|connect returns Driver\(url\)/);
 });
 
 test("CLI --verbose includes subagent ids in bracketed events", async (t) => {
@@ -2361,23 +2365,47 @@ test("automatic compaction preserves the original session and latest tool result
   assert.ok(records.every((r) => r.state.messages.some((m) => m.role === "tool" && m.content === content)));
 });
 
-test("CLI exposes complete successful and failed tool results in normal and verbose modes", async (t) => {
+test("CLI hides successful file reads but preserves them for the model and session", async (t) => {
   const dir = await makeTempDir(t);
-  const content = `${"a".repeat(3000)}-VISIBLE-END`;
+  const sessions = path.join(dir, "sessions");
+  const content = `${"a".repeat(3000)}-PRIVATE-READ-END`;
   await fs.writeFile(path.join(dir, "long.txt"), content);
   const server = await startMockLlm((body) => {
-    if (!body.messages.some((message) => message.role === "tool")) return toolCallsResponse([
+    const results = body.messages.filter((message) => message.role === "tool");
+    if (!results.length) return toolCallsResponse([
       { id: "one", name: "read_file", arguments: { path: "long.txt", offset: 1, limit: 1 } },
       { id: "two", name: "read_file", arguments: { path: "missing.txt" } },
+      { id: "three", name: "execute_command", arguments: { command: "echo COMMAND_VISIBLE" } },
     ]);
+    assert.equal(results.find((message) => message.tool_call_id === "one").content, content);
     return textResponse("done");
   });
   t.after(() => server.close());
-  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { enabled: false } }));
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, session: { dir: sessions }, subagent: { enabled: false } }));
   for (const args of [["--once", "go"], ["--once", "--verbose", "go"]]) {
     const result = await runCli(args, { cwd: dir });
     assert.equal(result.code, 0, result.stderr);
-    assert.ok(result.stderr.includes(content));
+    assert.ok(!result.stderr.includes(content));
+    assert.ok(!result.stdout.includes(content));
+    assert.match(result.stderr, /read_file.*content hidden in chat/);
     assert.ok(result.stderr.includes("Error: File not found: missing.txt"));
+    assert.ok(result.stderr.includes("COMMAND_VISIBLE"));
   }
+  const store = createSessionStore({ dir: sessions, workspace: dir });
+  const records = await Promise.all((await store.list()).map((entry) => store.load(entry.id)));
+  assert.ok(records.every((record) => record.state.messages.some((message) => message.role === "tool" && message.content === content)));
+});
+
+test("chat loop-stop diagnostics do not reveal the last file-read result", async (t) => {
+  const dir = await makeTempDir(t);
+  const content = "HIDDEN_LOOP_FILE_CONTENT";
+  await fs.writeFile(path.join(dir, "loop.txt"), content);
+  const server = await startMockLlm((body, i) => toolCallsResponse([{ id: `c${i}`, name: "read_file", arguments: { path: "loop.txt", offset: 1, limit: 1 } }]));
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { enabled: false }, loopGuard: { maxUnproductiveCalls: 2 } }));
+  const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "go\n/exit\n" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /Last file-read result is hidden in chat/);
+  assert.ok(!result.stderr.includes(content));
+  assert.ok(server.requests.some(({ body }) => body.messages.some((m) => m.role === "tool" && m.content.includes(content))));
 });

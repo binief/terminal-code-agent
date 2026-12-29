@@ -436,7 +436,7 @@ The text a model says *alongside* its tool calls ("Let me check the file first."
 ✓ sub-1 finished in 1.2s: SUB one
 ```
 
-`▸` lines show subagent answers and reports in full. Successful and failed tool results are printed in full to stderr in normal and verbose modes. `--no-thinking` (or `/thinking off` in chat) hides thinking blocks but not answers or tool results. Tool output can contain sensitive data; protect terminal logs accordingly.
+`▸` lines show task-subagent answers and reports. Successful `read_file` contents and reader-subagent responses are hidden in chat, including verbose mode; the agent and saved session still receive the full results. Read errors and other tool results remain visible. `--no-thinking` (or `/thinking off` in chat) hides thinking blocks but not answers or tool results. Tool output can contain sensitive data; protect terminal logs accordingly.
 
 **Programmatic.** `llm_thinking_delta` (`{ step, text }`) fires as reasoning streams; `llm_thinking` (`{ step, content, streamed }`) fires once per step with the complete reasoning, after `llm_response` and before that step's `tool_call` events. `streamChatCompletion` accepts `onReasoning(text)` next to `onDelta(text)`, and both `chatCompletion` and `streamChatCompletion` return `reasoning` next to `content`. `createThinkTagSplitter()` / `splitThinkTags()` are exported.
 
@@ -693,7 +693,7 @@ Refusals and loop-guard notes stop the *cost* of a loop but not the loop itself:
 Agent error: Stopped after 10 consecutive tool calls that only repeated work already done — the model is looping. Last call: read_file app.py (lines 218-271) (refused: already in context). Give it a narrower or more specific instruction to continue (loopGuard.maxUnproductiveCalls: 10; 0 disables this stop).
 ```
 
-Any intervening productive call resets the streak. The history stays valid and `canContinue` is true. In chat mode the checkpoint shows the complete last result: enter a specific instruction to change course, `/continue` to explicitly retry, or `/new` to start over. The default stop threshold is unchanged and configurable; `0` disables it. This detects repeated output, not every possible loop.
+Any intervening productive call resets the streak. The history stays valid and `canContinue` is true. In chat mode the checkpoint shows the last result (file-read contents are hidden): enter a specific instruction to change course, `/continue` to explicitly retry, or `/new` to start over. The default stop threshold is unchanged and configurable; `0` disables it. This detects repeated output, not every possible loop.
 
 ### Context compaction
 
