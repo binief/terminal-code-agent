@@ -20,6 +20,30 @@ export const COMMAND_POLICY_ACTIONS = Object.freeze(["block", "warn", "allow"]);
 export const COMMAND_POLICY_KINDS = Object.freeze(["fileReads", "fileWrites", "deletes", "search", "listing"]);
 export const DEFAULT_COMMAND_POLICY = Object.freeze({ fileReads: "block", fileWrites: "block", deletes: "block", search: "warn", listing: "block" });
 
+// Shared by tool descriptions and request guidance so mixed policies stay accurate.
+export function commandPolicyGuidance(policy = {}) {
+  const categories = [
+    ["fileReads", "reading files", "read_file"],
+    ["fileWrites", "writing or editing files", "create_or_edit_file"],
+    ["deletes", "deleting files or directories", "delete_path"],
+    ["search", "searching files", "search"],
+    ["listing", "listing directories", "list_files"],
+  ];
+  const parts = [];
+  for (const action of ["block", "warn"]) {
+    const items = categories.filter(([key]) => policy[key] === action).map(([, label, tool]) => `${label} (use ${tool})`);
+    if (items.length) parts.push(action === "block"
+      ? `Do not use execute_command for ${items.join(", ")}; classified commands are blocked.`
+      : `Prefer dedicated tools over execute_command for ${items.join(", ")}; classified commands run with a warning.`);
+  }
+  return parts.join(" ");
+}
+
+export function shellEnvironmentGuidance(platform = process.platform) {
+  if (platform === "win32") return "Host OS: Windows. execute_command uses the Windows command processor (ComSpec, normally cmd.exe), not necessarily PowerShell or a Unix shell. Use compatible syntax and do not assume Unix commands are installed.";
+  return `Host OS: ${platform}. execute_command uses /bin/sh by default; use compatible shell syntax.`;
+}
+
 const FILE_TOKEN = String.raw`(?:"[^"]+"|'[^']+'|[^\s;&|<>"']+)`;
 const NULL_SINKS = /^(?:\/dev\/null|nul|\$null)$/i;
 

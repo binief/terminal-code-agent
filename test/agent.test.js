@@ -31,7 +31,7 @@ async function makeConfig(t, llmUrl, extra = {}, workspace) {
   return resolveConfig(config, { baseDir: workspace ?? dir });
 }
 
-test("agent uses configured instruction files verbatim as the system message, in order", async (t) => {
+test("agent sends configured instruction files verbatim in order alongside runtime guidance", async (t) => {
   const dir = await makeTempDir(t);
   await fs.writeFile(path.join(dir, "first.md"), "FIRST INSTRUCTIONS", "utf8");
   await fs.writeFile(path.join(dir, "second.md"), "SECOND INSTRUCTIONS", "utf8");
@@ -55,7 +55,7 @@ test("agent uses configured instruction files verbatim as the system message, in
 
   const sentMessages = server.requests[0].body.messages;
   assert.equal(sentMessages[0].role, "system");
-  assert.equal(sentMessages[0].content, "FIRST INSTRUCTIONS\n\nSECOND INSTRUCTIONS");
+  assert.match(sentMessages[0].content, /^FIRST INSTRUCTIONS\n\nSECOND INSTRUCTIONS\n\nHost OS:/);
   assert.deepEqual(sentMessages[1], { role: "user", content: "do the thing" });
   // Tool definitions carry no hidden instructions.
   for (const tool of server.requests[0].body.tools) {
@@ -63,7 +63,7 @@ test("agent uses configured instruction files verbatim as the system message, in
   }
 });
 
-test("agent sends no system message when no instruction files are configured", async (t) => {
+test("agent sends runtime guidance when no instruction files are configured", async (t) => {
   const server = await startMockLlm(() => textResponse("ok"));
   t.after(() => server.close());
   const config = await makeConfig(t, server.url);
@@ -71,9 +71,9 @@ test("agent sends no system message when no instruction files are configured", a
   await agent.run("hello");
 
   const messages = server.requests[0].body.messages;
-  assert.equal(messages.length, 1);
-  assert.deepEqual(messages[0], { role: "user", content: "hello" });
-  assert.ok(!messages.some((m) => m.role === "system"));
+  assert.equal(messages.length, 2);
+  assert.match(messages[0].content, /^Host OS:/);
+  assert.deepEqual(messages[1], { role: "user", content: "hello" });
 });
 
 test("agent runs a full tool loop: search, read, create/edit, command, final answer", async (t) => {
@@ -236,7 +236,7 @@ test("delegation runs a subagent with its own step budget and shares the workspa
     (r.body.messages.find((m) => m.role === "user")?.content ?? "").includes("SUBAGENT TASK"),
   );
   assert.ok(subagentRequest);
-  assert.equal(subagentRequest.body.messages.filter((m) => m.role === "system").length, 0);
+  assert.match(subagentRequest.body.messages.find((m) => m.role === "system").content, /Host OS:/);
   assert.ok(subagentRequest.body.tools.some((tool) => tool.function.name === "delegate_to_subagent"));
 });
 
@@ -258,7 +258,7 @@ test("run() with the delegate option fans tasks out to subagents before consulti
   const mainRequests = server.requests.filter((r) => r.body.messages.some((m) => m.role === "tool"));
   assert.equal(mainRequests.length, 1);
   assert.equal(server.requests.length, 3);
-  const sent = mainRequests[0].body.messages;
+  const sent = mainRequests[0].body.messages.filter((m) => m.role !== "system");
   assert.deepEqual(
     sent.map((m) => m.role),
     ["user", "assistant", "tool"],
@@ -443,7 +443,7 @@ test("agent can be aborted mid-stream and history stays valid for the next run",
     [],
   );
   assert.equal(await agent.run("second"), "second answer");
-  const sent = server.requests[1].body.messages;
+  const sent = server.requests[1].body.messages.filter((m) => m.role !== "system");
   assert.deepEqual(sent, [{ role: "user", content: "second" }]);
 });
 
@@ -626,8 +626,8 @@ test("agent keeps conversation history across run() calls for continuous chats",
 
   // Second request includes the whole first turn.
   const second = server.requests[1].body.messages;
-  assert.deepEqual(second, [
-    { role: "system", content: "BE CONCISE" },
+  assert.match(second[0].content, /^BE CONCISE\n\nHost OS:/);
+  assert.deepEqual(second.slice(1), [
     { role: "user", content: "first question" },
     { role: "assistant", content: "answer 1" },
     { role: "user", content: "follow-up question" },
@@ -644,8 +644,8 @@ test("agent keeps conversation history across run() calls for continuous chats",
   agent.reset();
   assert.equal(await agent.run("fresh start"), "answer 4");
   assert.deepEqual(
-    server.requests[3].body.messages.map((m) => m.content),
-    ["BE CONCISE", "fresh start"],
+    server.requests[3].body.messages.filter((m) => m.role !== "system").map((m) => m.content),
+    ["fresh start"],
   );
 });
 
@@ -667,7 +667,7 @@ test("a failed turn rolls back only the unanswered message, preserving earlier t
   assert.equal(await agent.run("turn two retry"), "ok 2");
   const lastRequest = server.requests.at(-1).body.messages;
   assert.deepEqual(
-    lastRequest.map((m) => m.content),
+    lastRequest.filter((m) => m.role !== "system").map((m) => m.content),
     ["turn one", "ok 0", "turn two retry"],
   );
 });
@@ -1059,7 +1059,7 @@ test("subagent context management: separate contextLimit and instructions, overf
   assert.ok(subRequests.length >= 2);
   for (const request of subRequests) {
     assert.equal(request.body.messages[0].role, "system");
-    assert.equal(request.body.messages[0].content, "SUBAGENT INSTRUCTIONS");
+    assert.match(request.body.messages[0].content, /^SUBAGENT INSTRUCTIONS\n\nHost OS:/);
   }
   assert.ok(!events.some((e) => e.type === "context_trimmed"), "subagent history must not be trimmed");
   // The parent's own context is untouched by the subagent's big tool result.
@@ -1071,7 +1071,7 @@ test("subagent context management: separate contextLimit and instructions, overf
     (r) => (r.body.messages.find((m) => m.role === "user")?.content ?? "") === "go",
   );
   const mainRequest = mainRequests.at(-1);
-  assert.equal(mainRequest.body.messages[0].content, "MAIN INSTRUCTIONS");
+  assert.match(mainRequest.body.messages[0].content, /^MAIN INSTRUCTIONS\n\nHost OS:/);
   const parentToolMessages = mainRequest.body.messages.filter((m) => m.role === "tool");
   assert.equal(parentToolMessages.length, 2);
   for (const message of parentToolMessages) {
@@ -1135,7 +1135,7 @@ test("subagents inherit top-level instructions and contextLimit when not overrid
   const subRequest = server.requests.find(
     (r) => (r.body.messages.find((m) => m.role === "user")?.content ?? "") === "SUB",
   );
-  assert.equal(subRequest.body.messages[0].content, "SHARED INSTRUCTIONS");
+  assert.match(subRequest.body.messages[0].content, /^SHARED INSTRUCTIONS\n\nHost OS:/);
 });
 
 test("delegate_to_subagent validates task/tasks arguments", async (t) => {

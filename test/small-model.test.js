@@ -8,6 +8,7 @@ import { createAgent, repairToolName, describesUnperformedToolCall } from "../sr
 import { parseToolArguments } from "../src/llm.js";
 import { resolveConfig, DEFAULT_CONFIG, TOOL_DESCRIPTION_MODES } from "../src/config.js";
 import { ConfigError } from "../src/errors.js";
+import { shellEnvironmentGuidance } from "../src/command-policy.js";
 import { createTools, toOpenAiTools } from "../src/tools/index.js";
 import { estimateTokens } from "../src/context.js";
 import { startMockLlm, textResponse, toolCallsResponse } from "../test-support/mock-llm.js";
@@ -111,11 +112,11 @@ test("toolDescriptions \"compact\" keeps every tool, schema and behaviour but ro
         assert.deepEqual(compactSchema, fullSchema, `${f.name}.${key}: same type and constraints`);
         assert.ok(typeof c.parameters.properties[key].description === "string" && c.parameters.properties[key].description.length > 0);
       }
-      assert.ok(c.description.length < f.description.length * 0.6, `${f.name}: compact description is much shorter (${c.description.length} vs ${f.description.length})`);
+      assert.ok(c.description.length < f.description.length * (f.name === "execute_command" ? 0.9 : 0.6), `${f.name}: compact description is much shorter (${c.description.length} vs ${f.description.length})`);
       assert.match(c.description, f.name === "execute_command" || f.name === "delegate_to_subagent" || f.name === "update_todos" || f.name === "manage_process" ? /./ : /the only way to/);
     }
     const ratio = sizeOf(compact) / sizeOf(full);
-    assert.ok(ratio < 0.65, `compact tool payload is ${Math.round(ratio * 100)}% of the full one`);
+    assert.ok(ratio < 0.70, `compact tool payload is ${Math.round(ratio * 100)}% of the full one`);
   }
 
   // The delegated read_file flavour keeps its purpose/paths wording; the
@@ -142,8 +143,8 @@ test("toolDescriptions \"compact\" keeps every tool, schema and behaviour but ro
     ...noop,
   });
   const warnShell = warnOnly.find((tool) => tool.name === "execute_command").description;
-  assert.match(warnShell, /Not for reading files \(use read_file\)\./);
-  assert.doesNotMatch(warnShell, /refused/);
+  assert.match(warnShell, /Prefer dedicated tools.*reading files \(use read_file\).*run with a warning/);
+  assert.doesNotMatch(warnShell, /blocked/);
   assert.match(shell.parameters.properties.timeoutMs.description, /defaults to 30000/, "configured values stay in parameter texts");
 });
 
@@ -420,4 +421,49 @@ test("the small-model example config loads and the example instructions exist", 
   );
   assert.match(config.instructionsText, /Call ONE tool at a time/);
   assert.ok(estimateTokens(config.instructionsText) < 500, "the small-model instructions stay short");
+});
+
+
+test("requests include OS and config-specific shell policy in full and compact schemas", async (t) => {
+  const dir = await makeTempDir(t);
+  const policy = { fileReads: "block", fileWrites: "allow", deletes: "allow", search: "warn", listing: "block" };
+  for (const mode of ["full", "compact"]) {
+    const server = await startMockLlm(() => textResponse("done"));
+    t.after(() => server.close());
+    const config = await makeConfig(t, server.url, { toolDescriptions: mode, commandPolicy: policy, subagent: { enabled: false }, toolCallReminder: false }, dir);
+    await createAgent({ config }).run("hello");
+    const body = server.requests[0].body;
+    const shell = body.tools.find((tool) => tool.function.name === "execute_command").function.description;
+    assert.match(shell, /^Do not use execute_command for reading files \(use read_file\), listing directories \(use list_files\); classified commands are blocked\./);
+    assert.match(shell, /searching files \(use search\); classified commands run with a warning/);
+    assert.doesNotMatch(shell, /writing or editing files|deleting files or directories/);
+    const system = body.messages.find((message) => message.role === "system").content;
+    assert.ok(system.includes(shellEnvironmentGuidance()));
+    assert.match(system, /reading files \(use read_file\)/);
+    assert.match(system, /searching files \(use search\); classified commands run with a warning/);
+  }
+});
+
+test("shell environment guidance distinguishes Windows cmd from Unix", () => {
+  assert.match(shellEnvironmentGuidance("win32"), /Windows.*ComSpec.*cmd\.exe.*not necessarily PowerShell or a Unix shell/);
+  assert.match(shellEnvironmentGuidance("linux"), /linux.*\/bin\/sh/);
+});
+
+
+test("blocked shell reads still return a correction and the agent can use read_file", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "a.txt"), "content\n");
+  const server = await startMockLlm((body, index) => {
+    assert.match(body.messages.find((m) => m.role === "system").content, /reading files \(use read_file\)/);
+    if (index === 0) return toolCallsResponse([{ id: "c1", name: "execute_command", arguments: { command: "cat a.txt" } }]);
+    if (index === 1) {
+      assert.match(body.messages.find((m) => m.role === "tool").content, /Blocked by commandPolicy\.fileReads/);
+      return toolCallsResponse([{ id: "c2", name: "read_file", arguments: { path: "a.txt" } }]);
+    }
+    assert.equal(body.messages.filter((m) => m.role === "tool").at(-1).content, "content\n");
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { subagent: { enabled: false } }, dir);
+  assert.equal(await createAgent({ config }).run("read a.txt"), "done");
 });
