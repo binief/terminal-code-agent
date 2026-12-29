@@ -183,42 +183,18 @@ test("agent enforces maxSteps with a clear error", async (t) => {
   assert.equal(server.requests.length, 2);
 });
 
-test("agent trims the conversation to contextLimit before each request", async (t) => {
+test("agent stops at the context limit without sending pruned content", async (t) => {
   const dir = await makeTempDir(t);
-  await fs.writeFile(path.join(dir, "huge.txt"), "z".repeat(20_000), "utf8");
-
-  const server = await startMockLlm((body, index) => {
-    if (index < 3) {
-      return toolCallsResponse([{ id: `c${index}`, name: "read_file", arguments: { path: "huge.txt" } }]);
-    }
-    return textResponse("done");
-  });
+  const content = "z".repeat(20_000);
+  await fs.writeFile(path.join(dir, "huge.txt"), content);
+  const server = await startMockLlm(() => toolCallsResponse([{ id: "c", name: "read_file", arguments: { path: "huge.txt" } }]));
   t.after(() => server.close());
-
   const config = await makeConfig(t, server.url, { contextLimit: 2000, subagent: { delegateReads: false } }, dir);
-  const events = [];
-  const agent = createAgent({ config, onEvent: (event) => events.push(event) });
-  assert.equal(await agent.run("read the huge file"), "done");
-
-  // Every request respects the budget (estimated as bytes/4 + overhead).
-  for (const request of server.requests) {
-    const messages = request.body.messages;
-    let tokens = 0;
-    for (const m of messages) {
-      tokens += 4;
-      if (m.content) tokens += Math.ceil(Buffer.byteLength(m.content, "utf8") / 4);
-      if (m.tool_calls) tokens += Math.ceil(Buffer.byteLength(JSON.stringify(m.tool_calls), "utf8") / 4);
-    }
-    assert.ok(tokens <= 2000, `request used ~${tokens} tokens (limit 2000)`);
-  }
-  const trimEvents = events.filter((e) => e.type === "context_trimmed");
-  assert.ok(trimEvents.length > 0, "expected context_trimmed events");
-  assert.equal(trimEvents[0].contextLimit, 2000);
-  // Earlier tool results were dropped or truncated; the conversation still progressed.
-  const lastMessages = server.requests.at(-1).body.messages;
-  const toolResults = lastMessages.filter((m) => m.role === "tool");
-  assert.ok(toolResults.length >= 1, "newest tool result is kept");
-  assert.ok(lastMessages.some((m) => m.role === "user" && m.content === "read the huge file"));
+  const agent = createAgent({ config });
+  await assert.rejects(() => agent.run("read the huge file"), (e) => e.code === "ERR_CONTEXT_INSTRUCTIONS" && /No content was pruned or sent/.test(e.message));
+  assert.equal(server.requests.length, 1);
+  assert.equal(agent.messages.find((m) => m.role === "tool").content, content);
+  assert.equal(agent.canContinue, true);
 });
 
 test("delegation runs a subagent with its own step budget and shares the workspace", async (t) => {
@@ -1527,34 +1503,21 @@ test("project map: pinned after the instructions, rebuilt from disk on every run
   assert.ok(server.requests.at(-1).body.messages.every((m) => !String(m.content).startsWith("[project map")));
 });
 
-test("read coverage is session-scoped: refusals carry across runs, reset() clears them, a changed file is readable again", async (t) => {
+test("session-scoped reads return requested lines even when read earlier", async (t) => {
   const dir = await makeTempDir(t);
-  await fs.writeFile(path.join(dir, "notes.txt"), "line one\nline two\n", "utf8");
+  await fs.writeFile(path.join(dir, "notes.txt"), "line one\nline two\n");
   const server = await startMockLlm((body) => {
     const lastUser = body.messages.findLastIndex((m) => m.role === "user");
-    const user = body.messages[lastUser].content;
     const tools = body.messages.slice(lastUser).filter((m) => m.role === "tool");
-    if (tools.length === 0) return toolCallsResponse([{ id: `c-${user}`, name: "read_file", arguments: { path: "notes.txt", offset: 1, limit: 50 } }]);
-    return textResponse(tools[0].content);
+    return tools.length ? textResponse(tools[0].content) : toolCallsResponse([{ id: `c-${lastUser}`, name: "read_file", arguments: { path: "notes.txt", offset: 1, limit: 2 } }]);
   });
   t.after(() => server.close());
-
   const config = await makeConfig(t, server.url, { subagent: { delegateReads: false } }, dir);
   const agent = createAgent({ config });
   assert.equal(await agent.run("one"), "line one\nline two");
-  // Second prompt, same conversation: the full result is still in the history, so the re-read is refused.
-  const second = await agent.run("two");
-  assert.match(second, /^Error: lines 1-2 of notes\.txt were already returned in full by earlier read_file calls in this conversation/);
-
-  // After a change the file is new again.
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  await fs.writeFile(path.join(dir, "notes.txt"), "line one\nline two\nline three\n", "utf8");
-  assert.equal(await agent.run("three"), "line one\nline two\nline three");
-  assert.match(await agent.run("three-again"), /^Error: lines 1-3 of notes\.txt were already returned/);
-
-  // /new (reset) starts over.
+  assert.match(await agent.run("two"), /^line one\nline two\n\n\[read_file: requested lines were returned earlier/);
   agent.reset();
-  assert.equal(await agent.run("four"), "line one\nline two\nline three");
+  assert.equal(await agent.run("three"), "line one\nline two");
 });
 
 test("permissions: deny refuses without running (and hides paths from map/list/search), ask routes to the approve handler with the rule, allow skips the per-tool approval", async (t) => {
@@ -1915,25 +1878,24 @@ test("todo list respects the context budget without modifying existing todos", a
   assert.deepEqual(agent.todos, [{ task: "real goal", status: "pending" }]);
 });
 
-test("agent keeps middle user corrections through trimming and stops safely if instructions do not fit", async (t) => {
+test("agent stops without pruning history or user corrections when context is full", async (t) => {
   const server = await startMockLlm(() => textResponse("done"));
   t.after(() => server.close());
   const config = await makeConfig(t, server.url, { contextLimit: 700 });
   const agent = createAgent({ config });
-  agent.importState({ version: 1, messages: [
+  const history = [
     { role: "user", content: "Implement cancellation" },
     { role: "assistant", content: "old ".repeat(1200) },
     { role: "user", content: "Do not change the database" },
     { role: "assistant", content: "old ".repeat(1200) },
-  ] });
-  assert.equal(await agent.run("Preserve the API"), "done");
-  const sent = server.requests[0].body.messages;
-  assert.deepEqual(sent.filter((m) => m.role === "user").map((m) => m.content), ["Implement cancellation", "Do not change the database", "Preserve the API"]);
-  assert.ok(sent.some((m) => m.role === "system" && /later instructions may supersede earlier ones/.test(m.content)));
-
+  ];
+  agent.importState({ version: 1, messages: history });
+  await assert.rejects(() => agent.run("Preserve the API"), (e) => e.code === "ERR_CONTEXT_INSTRUCTIONS" && /No content was pruned or sent/.test(e.message));
+  assert.equal(server.requests.length, 0);
+  assert.deepEqual(agent.exportState().messages.slice(0, 4), history);
   const oversized = createAgent({ config });
   await assert.rejects(() => oversized.run("Important detail ".repeat(1000)), (e) => e.code === "ERR_CONTEXT_INSTRUCTIONS");
-  assert.equal(server.requests.length, 1, "oversized task is not sent partially");
+  assert.equal(server.requests.length, 0);
 });
 
 test("agent rejects length-truncated responses without executing partial tool calls", async (t) => {

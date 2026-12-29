@@ -183,12 +183,13 @@ export function createCallLedger({ delegatedReads = false, coverage = createRead
       const repeatedCall = entry.sameOutput >= 1;
       const refusedRepeat = !ok && (code === "repeat" || /^Error: Duplicate read of /.test(output ?? ""));
       const repeatedEditMismatch = !ok && code === "edit_mismatch_repeat";
-      if (repeatedCall || repeatedSearch || refusedRepeat || repeatedEditMismatch) {
+      const repeatedRead = name === "read_file" && ok && (output ?? "").endsWith("[read_file: requested lines were returned earlier; reassess if repeated reads are not helping.]");
+      if (repeatedCall || repeatedSearch || refusedRepeat || repeatedEditMismatch || repeatedRead) {
         unproductiveStreak += 1;
         lastUnproductive = {
           name,
           summary: summarizeToolCall(name, args),
-          reason: refusedRepeat ? "refused: already in context" : repeatedEditMismatch ? "repeated edit mismatch" : repeatedCall ? "identical call and result" : "repeated search with unchanged result",
+          reason: refusedRepeat ? "refused: already in context" : repeatedEditMismatch ? "repeated edit mismatch" : repeatedRead ? "repeated read" : repeatedCall ? "identical call and result" : "repeated search with unchanged result",
         };
       } else if (ok) {
         // A productive call resets the streak, but a failed one does not:

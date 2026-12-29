@@ -302,12 +302,10 @@ test("delegated read_file with offset/limit returns the exact lines directly, un
 
   // The same range again is fine (it is the caller's explicit request, not a duplicate purpose).
   assert.equal(await read.execute({ path: "big.py", offset: 101, limit: 120 }), exact);
-  // No purpose is needed; offset alone reads to the end but is capped with a continue marker.
+  // No purpose is needed; offset alone reads to the end when it fits.
   const open = await read.execute({ path: "big.py", offset: 290 });
   assert.match(open, /^big\.py: lines 290-300 of 300\n/);
-  const capped = await read.execute({ path: "big.py", offset: 1 });
-  assert.match(capped, /\[read_file output truncated: showing lines 1-(\d+) of 300; call read_file with offset=\d+ to continue\]$/);
-  assert.ok(capped.length <= 1000 + "big.py: lines 1-300 of 300\n".length);
+  await assert.rejects(() => read.execute({ path: "big.py", offset: 1 }), /No file content was returned.*offset=1.*limit/);
 
   await assert.rejects(() => read.execute({ path: "big.py", offset: 301, limit: 5 }), /past the end of file: big\.py has 300 lines/);
   await assert.rejects(() => read.execute({ path: "big.py", offset: 0, limit: 5 }), /positive integer/);

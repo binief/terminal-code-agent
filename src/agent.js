@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { AgentError, ApprovalInterruptedError } from "./errors.js";
 import { chatCompletion, streamChatCompletion } from "./llm.js";
 import { createCopilotAuth, redactSecrets } from "./copilot.js";
-import { estimateMessagesTokens, trimMessages, truncateUtf8 } from "./context.js";
+import { estimateMessagesTokens, truncateUtf8 } from "./context.js";
 import { createTools, runTool, toOpenAiTools } from "./tools/index.js";
 import { createProcessManager } from "./tools/process-manager.js";
 import { validateTodos, formatTodos } from "./tools/todo.js";
@@ -35,7 +35,6 @@ function redactNotesEvidence(text) {
 }
 
 // Tokens set aside for the context note that replaces dropped messages.
-const CONTEXT_NOTE_RESERVE_TOKENS = 200;
 const CONTEXT_NOTE_MAX_CHARS = 400;
 
 /** Returned internally when an approval prompt was interrupted, not declined. */
@@ -1075,43 +1074,7 @@ export class Agent {
         (pendingNotesReminder ? " The previous response did not contain exactly one update_task_notes call. None of its requested actions ran. Now call update_task_notes exactly once with a non-empty content and action append or replace. Do not assume skipped actions ran." : "")
       } : null;
       pendingNotesReminder = false;
-      const todoReserve = (todoNote ? estimateMessagesTokens([todoNote]) : 0) + (statusNote ? estimateMessagesTokens([statusNote]) : 0) + (findingsNote ? estimateMessagesTokens([findingsNote]) : 0);
-      const trim = (maxTokens) => {
-        try {
-          return trimMessages(this.messages, { maxTokens, preserveUserMessages: true });
-        } catch (error) {
-          if (error?.code === "ERR_CONTEXT_INSTRUCTIONS") throw new AgentError(error.message, { code: error.code });
-          throw error;
-        }
-      };
-      let trimmed = trim(Math.max(1, contextLimit - todoReserve));
-      let contextNote = null;
-      if (trimmed.dropped > 0) {
-        // Make room for a note in place of the dropped messages, then tell
-        // the model what it can no longer see so it does not redo that work,
-        // and release the read coverage of results it can no longer see.
-        trimmed = trim(Math.max(1, contextLimit - todoReserve - CONTEXT_NOTE_RESERVE_TOKENS));
-        contextNote = this._contextNote(trimmed.messages);
-      }
-      if (trimmed.dropped > 0 || trimmed.truncated) {
-        this.emit({
-          type: "context_trimmed",
-          dropped: trimmed.dropped,
-          truncated: trimmed.truncated,
-          tokens: trimmed.tokens,
-          contextLimit,
-        });
-      }
-      // Coverage is valid only for complete tool results in this request.
-      // Truncation can happen even when no messages were dropped.
-      if (trimmed.dropped > 0 || trimmed.truncated) {
-        this._ledger?.retainContext(this._coverageKeysFor(trimmed.messages));
-      }
-      let baseMessages = trimmed.messages;
-      if (contextNote) {
-        baseMessages = [...trimmed.messages];
-        baseMessages.splice(contextNote.index, 0, contextNote.message);
-      }
+      const baseMessages = this.messages;
 
       let requestMessages = [...baseMessages];
       if (todoNote) requestMessages.push(todoNote);
@@ -1132,12 +1095,16 @@ export class Agent {
         pendingReminder = false;
       }
       requestMessages = prepareRequestMessages(requestMessages);
+      const requestTokens = estimateMessagesTokens(requestMessages);
+      if (requestTokens > contextLimit) {
+        throw new AgentError(`Conversation exceeds contextLimit (estimated ${requestTokens} tokens; limit ${contextLimit}). No content was pruned or sent. Use /compact or /new, or increase contextLimit only if the model supports it.`, { code: "ERR_CONTEXT_INSTRUCTIONS" });
+      }
       this.emit({
         type: "llm_request",
         step: step + 1,
         maxSteps,
         messages: requestMessages.length,
-        tokens: requestMessages === baseMessages ? trimmed.tokens : estimateMessagesTokens(requestMessages),
+        tokens: requestTokens,
         stream,
         tools: this.openAiTools.map((tool) => tool.function.name),
       });
@@ -1780,6 +1747,8 @@ export class Agent {
       messages.push({ role: "user", content: spec.prompt });
       const tag = { agentDepth: depth, subagentId: id };
       try {
+        const readerLimit = this.config.subagent.contextLimit ?? this.config.contextLimit;
+        if (estimateMessagesTokens(messages) > readerLimit) throw new AgentError(`Reader request exceeds subagent.contextLimit (${readerLimit}); no content was pruned or sent. Use a smaller range.`, { code: "ERR_CONTEXT_INSTRUCTIONS" });
         this.emit({
           type: "llm_request",
           ...tag,
@@ -1810,6 +1779,7 @@ export class Agent {
               onRetry,
             });
         this.emit({ type: "llm_response", ...tag, step: 1, usage: response.usage, finishReason: response.finishReason, durationMs: performance.now() - requestStarted });
+        if (response.finishReason === "length") throw new AgentError("Reader response was truncated by the model; no incomplete report was returned.", { code: "ERR_LLM_TRUNCATED" });
         if (typeof response.reasoning === "string" && response.reasoning.length > 0) {
           this.emit({ type: "llm_thinking", ...tag, step: 1, content: response.reasoning, streamed: this.stream });
         }
