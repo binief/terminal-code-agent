@@ -5,6 +5,7 @@ import {
   estimateTokens,
   estimateMessageTokens,
   estimateMessagesTokens,
+  estimateRequestBudget,
   trimMessages,
   truncateUtf8,
   CHARS_PER_TOKEN,
@@ -82,4 +83,17 @@ test("instruction-preserving trim refuses to truncate instructions or lose the n
   ];
   assert.throws(() => trimMessages(messages, { maxTokens: 30, preserveUserMessages: true }), (e) => e.code === "ERR_CONTEXT_INSTRUCTIONS");
   assert.equal(messages[0].content, "important ".repeat(100));
+});
+
+
+test("request budget includes tool schemas, output reserve and safety margin", () => {
+  const messages = [{ role: "user", content: "hello" }];
+  const tools = [{ type: "function", function: { name: "read_file", description: "x".repeat(2000) } }];
+  const result = estimateRequestBudget({ messages, tools, contextLimit: 10000 });
+  assert.equal(result.promptTokens, estimateMessagesTokens(messages) + estimateTokens(tools));
+  assert.equal(result.responseReserve, 1000);
+  assert.equal(result.safetyReserve, 1000);
+  assert.equal(result.promptBudget, 8000);
+  assert.equal(estimateRequestBudget({ messages, tools, contextLimit: 10000, extraBody: { max_tokens: 3000 } }).promptBudget, 6000);
+  assert.equal(estimateRequestBudget({ messages, tools, contextLimit: 10000, extraBody: { max_completion_tokens: 12000 } }).promptBudget, 0);
 });

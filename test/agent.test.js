@@ -2354,7 +2354,7 @@ test("steering during approval prevents the approved call from starting", async 
 
 test("automatic compaction preserves the latest complete tool result and the original snapshot", async (t) => {
   const dir = await makeTempDir(t);
-  const text = "x".repeat(8000);
+  const text = "x".repeat(10000);
   await fs.writeFile(path.join(dir, "big.txt"), text);
   const server = await startMockLlm((body) => {
     if (body.messages[0]?.content?.startsWith("Summarize the following conversation")) return textResponse("Verified previous work.");
@@ -2362,9 +2362,9 @@ test("automatic compaction preserves the latest complete tool result and the ori
     return tools.length ? textResponse("done") : toolCallsResponse([{ id: "read", name: "read_file", arguments: { path: "big.txt", offset: 1, limit: 1 } }]);
   });
   t.after(() => server.close());
-  const config = await makeConfig(t, server.url, { contextLimit: 3000, autoCompact: { enabled: true, thresholdPercent: 90 }, subagent: { delegateReads: false } }, dir);
+  const config = await makeConfig(t, server.url, { contextLimit: 10000, autoCompact: { enabled: true, thresholdPercent: 90 }, subagent: { delegateReads: false } }, dir);
   const agent = createAgent({ config });
-  agent.importState({ version: 1, messages: [{ role: "user", content: "Old request" }, { role: "assistant", content: "A".repeat(3000) }] });
+  agent.importState({ version: 1, messages: [{ role: "user", content: "Old request" }, { role: "assistant", content: "A".repeat(8000) }] });
   let saved;
   assert.equal(await agent.run("Read the file", { saveCompaction: async (value) => { saved = value; return "new-session"; } }), "done");
   assert.equal(saved.original.messages.at(-1).content, text);
@@ -2433,4 +2433,78 @@ test("task note evidence retains complete tool results", async (t) => {
   assert.equal(evidence.output, output);
   assert.deepEqual(evidence.paths, ["one", "two", "three", "four"]);
   assert.doesNotMatch(pending.evidence, /omitted|truncated/);
+});
+
+
+test("provider context rejection triggers one safe compaction and retry", async (t) => {
+  for (const stream of [false, true]) {
+    const server = await startMockLlm((body, index) => {
+      if (index === 0) return { status: 400, body: { error: { message: "request exceeds the context window: prompt leaves no room to answer" } } };
+      if (index === 1) return textResponse("Summary of work.");
+      return stream ? { sse: [{ choices: [{ index: 0, delta: { content: "done" }, finish_reason: null }] }, { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }] } : textResponse("done");
+    });
+    t.after(() => server.close());
+    const config = await makeConfig(t, server.url, { contextLimit: 50000, autoCompact: { enabled: true, thresholdPercent: 90 }, subagent: { enabled: false } });
+    const agent = createAgent({ config });
+    agent.importState({ messages: [{ role: "user", content: "Original task" }, { role: "assistant", content: "Prior work ".repeat(400) }] });
+    let saved;
+    assert.equal(await agent.run("continue", { stream, saveCompaction: async (value) => { saved = value; return "new-session"; } }), "done");
+    assert.equal(server.requests.length, 3);
+    assert.equal(saved.original.messages[0].content, "Original task");
+    assert.match(saved.compacted.messages[1].content, /Summary of work/);
+    assert.ok(server.requests[2].body.messages.some((message) => message.role === "user" && message.content.includes("continue")));
+  }
+});
+
+test("provider rejection recovery is bounded and ignores unrelated errors", async (t) => {
+  for (const kind of ["context", "other", "disabled"]) {
+    const server = await startMockLlm((body) => body.messages[0]?.content?.startsWith("Summarize the following conversation")
+      ? textResponse("brief")
+      : { status: 400, body: { error: { message: kind === "other" ? "invalid model parameter" : "request exceeds the context window" } } });
+    t.after(() => server.close());
+    const config = await makeConfig(t, server.url, { contextLimit: 50000, autoCompact: { enabled: kind !== "disabled", thresholdPercent: 90 }, subagent: { enabled: false } });
+    const agent = createAgent({ config });
+    agent.importState({ messages: [{ role: "user", content: "original" }, { role: "assistant", content: "previous ".repeat(300) }] });
+    let saves = 0;
+    await assert.rejects(agent.run("continue", { saveCompaction: async () => { saves++; return "new-session"; } }), /HTTP 400/);
+    assert.equal(saves, kind === "context" ? 1 : 0);
+    assert.equal(server.requests.length, kind === "context" ? 3 : 1);
+  }
+});
+
+test("provider overflow preserves latest tool group through recovery", async (t) => {
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) return { status: 400, body: { error: { message: "request exceeds the context window" } } };
+    if (index === 1) return textResponse("Prior work summarized.");
+    assert.equal(body.messages.find((m) => m.role === "tool").content, "complete tool output");
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { contextLimit: 50000, autoCompact: { enabled: true }, subagent: { enabled: false } });
+  const agent = createAgent({ config });
+  const tail = [
+    { role: "assistant", content: "", tool_calls: [{ id: "read", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }] },
+    { role: "tool", tool_call_id: "read", name: "read_file", content: "complete tool output" },
+  ];
+  agent.importState({ messages: [{ role: "user", content: "original" }, { role: "assistant", content: "previous ".repeat(300) }, ...tail] });
+  let snapshot;
+  assert.equal(await agent.run("continue", { saveCompaction: async (saved) => { snapshot = saved; return "new"; } }), "done");
+  assert.deepEqual(snapshot.original.messages.slice(-3, -1), tail);
+  assert.deepEqual(snapshot.compacted.messages.slice(-3, -1), tail);
+});
+
+test("provider overflow recovery stops without saving if summary fails", async (t) => {
+  const server = await startMockLlm((body, index) => index === 0
+    ? { status: 400, body: { error: { message: "request exceeds the context window" } } }
+    : { status: 400, body: { error: { message: "summary request exceeds the context window" } } });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { contextLimit: 50000, autoCompact: { enabled: true }, subagent: { enabled: false } });
+  const agent = createAgent({ config });
+  const history = [{ role: "user", content: "original" }, { role: "assistant", content: "previous ".repeat(300) }];
+  agent.importState({ messages: history });
+  let saved = false;
+  await assert.rejects(agent.run("continue", { saveCompaction: async () => { saved = true; } }), /HTTP 400/);
+  assert.equal(saved, false);
+  assert.deepEqual(agent.exportState().messages.slice(0, 2), history);
+  assert.equal(server.requests.length, 2);
 });

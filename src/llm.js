@@ -245,12 +245,18 @@ export function describeFetchFailure(error, { url, timeoutMs, connectTimeoutMs, 
   }
 }
 
+// Only classify explicit context-window rejections; other 400s must not retry.
+function isContextWindowError(status, text) {
+  return status === 400 && /(?:context[_ -](?:length|window)|maximum context|context window|too many tokens)/i.test(text) &&
+    /(?:exceed|maximum|too (?:long|many)|limit|no room|larger than)/i.test(text);
+}
+
 function httpErrorFromResponse(url, response, responseText) {
   const snippet = responseText.length > 1_000 ? `${responseText.slice(0, 1_000)}…` : responseText;
   return new LlmError(
     `LLM endpoint ${url} returned HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ""}` +
       `${snippet.trim() ? `: ${snippet.trim()}` : ""}`,
-    { status: response.status },
+    { status: response.status, ...(isContextWindowError(response.status, responseText) ? { code: "ERR_LLM_CONTEXT_LIMIT" } : {}) },
   );
 }
 

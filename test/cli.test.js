@@ -2341,7 +2341,7 @@ test("interactive /steer queues direction while the model is responding", { skip
 test("automatic compaction preserves the original session and latest tool result", async (t) => {
   const dir = await makeTempDir(t);
   const sessions = path.join(dir, "sessions");
-  const content = "x".repeat(8000);
+  const content = "x".repeat(10000);
   await fs.writeFile(path.join(dir, "large.txt"), content);
   let turn = 0;
   const server = await startMockLlm((body) => {
@@ -2350,11 +2350,11 @@ test("automatic compaction preserves the original session and latest tool result
       assert.equal(body.messages.find((m) => m.role === "tool").content, content);
       return textResponse("complete");
     }
-    if (turn++ === 0) return textResponse("old ".repeat(750));
+    if (turn++ === 0) return textResponse("old ".repeat(2000));
     return toolCallsResponse([{ id: "read", name: "read_file", arguments: { path: "large.txt", offset: 1, limit: 1 } }]);
   });
   t.after(() => server.close());
-  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, contextLimit: 3000, autoCompact: { enabled: true, thresholdPercent: 90 }, session: { dir: sessions, keep: 3 }, subagent: { delegateReads: false }, projectMap: { enabled: false }, cache: { enabled: false } }));
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, contextLimit: 10000, autoCompact: { enabled: true, thresholdPercent: 90 }, session: { dir: sessions, keep: 3 }, subagent: { delegateReads: false }, projectMap: { enabled: false }, cache: { enabled: false } }));
   const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "first\nread now\n/exit\n" });
   assert.equal(result.code, 0, result.stderr);
   assert.match(result.stderr, /Automatically compacted into session/);
