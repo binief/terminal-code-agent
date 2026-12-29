@@ -2,9 +2,7 @@ import { spawn } from "node:child_process";
 
 import { ToolError } from "../errors.js";
 import { applyCommandPolicy } from "../command-policy.js";
-import { truncateOutput } from "./paths.js";
 
-const MAX_CAPTURED_CHARS = 512 * 1024;
 const MAX_TIMEOUT_MS = 600_000;
 
 function killTree(child) {
@@ -121,8 +119,6 @@ export function createExecuteCommandTool({ config, delegatedReads = false, proce
 
         let stdout = "";
         let stderr = "";
-        let capturedStdout = 0;
-        let capturedStderr = 0;
         let timedOut = false;
         let aborted = false;
         let settled = false;
@@ -142,20 +138,10 @@ export function createExecuteCommandTool({ config, delegatedReads = false, proce
         }
         const detachAbort = () => signal?.removeEventListener?.("abort", onAbort);
 
-        child.stdout?.on("data", (chunk) => {
-          if (capturedStdout >= MAX_CAPTURED_CHARS) return;
-          const text = chunk.toString("utf8");
-          const remaining = MAX_CAPTURED_CHARS - capturedStdout;
-          stdout += text.slice(0, remaining);
-          capturedStdout += Math.min(text.length, remaining);
-        });
-        child.stderr?.on("data", (chunk) => {
-          if (capturedStderr >= MAX_CAPTURED_CHARS) return;
-          const text = chunk.toString("utf8");
-          const remaining = MAX_CAPTURED_CHARS - capturedStderr;
-          stderr += text.slice(0, remaining);
-          capturedStderr += Math.min(text.length, remaining);
-        });
+        child.stdout?.setEncoding("utf8");
+        child.stderr?.setEncoding("utf8");
+        child.stdout?.on("data", (chunk) => { stdout += chunk; });
+        child.stderr?.on("data", (chunk) => { stderr += chunk; });
 
         child.on("error", (error) => {
           if (settled) return;
@@ -175,11 +161,11 @@ export function createExecuteCommandTool({ config, delegatedReads = false, proce
           sections.push(`exit_code: ${code === null ? "null" : code}${exitSignal ? ` (signal ${exitSignal})` : ""}`);
           if (aborted) sections.push("aborted: true (killed by the user)");
           if (timedOut) sections.push(`timed_out: true (killed after ${timeoutMs}ms)`);
-          if (stdout.length > 0) sections.push(`stdout:\n${stdout.replace(/\s+$/, "")}`);
-          if (stderr.length > 0) sections.push(`stderr:\n${stderr.replace(/\s+$/, "")}`);
+          if (stdout.length > 0) sections.push(`stdout:\n${stdout}`);
+          if (stderr.length > 0) sections.push(`stderr:\n${stderr}`);
           if (stdout.length === 0 && stderr.length === 0) sections.push("(no output)");
 
-          const output = truncateOutput(sections.join("\n"), config.maxToolOutputChars).text;
+          const output = sections.join("\n");
           resolve(decision.action === "warn" ? `${output}\n\n${decision.message}` : output);
         });
       });

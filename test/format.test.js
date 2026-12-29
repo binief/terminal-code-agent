@@ -50,11 +50,9 @@ test("summarizeToolCall describes execute_command, delegate, and unknown tools",
   assert.equal(summarizeToolCall("read_file", undefined), "");
 });
 
-test("summarizeToolError strips the Error: prefix and clips long messages", () => {
-  assert.equal(summarizeToolError("Error: File not found: x.txt"), "File not found: x.txt");
-  assert.equal(summarizeToolError("line1\nline2"), "line1 line2");
-  assert.equal(summarizeToolError("Error: " + "y".repeat(300)).length, 200);
-  assert.equal(summarizeToolError("Error: " + "y".repeat(300)).endsWith("…"), true);
+test("summarizeToolError returns complete multiline errors", () => {
+  const error = `Error: first\n${"y".repeat(300)}\nlast`;
+  assert.equal(summarizeToolError(error), error);
 });
 
 test("summarizeToolCall describes delegate_to_subagent fan-out", () => {

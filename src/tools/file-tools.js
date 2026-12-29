@@ -6,8 +6,6 @@ import { ToolError } from "../errors.js";
 import { fileVersionKey, formatRanges } from "../read-coverage.js";
 import { relativeToWorkspace, resolveWorkspacePath } from "./paths.js";
 
-const MAX_READ_BYTES = 2 * 1024 * 1024;
-
 function isProbablyBinary(buffer) {
   const sampleLength = Math.min(buffer.length, 4096);
   for (let i = 0; i < sampleLength; i++) {
@@ -27,7 +25,7 @@ export function formatReadOutput(contentLines, { firstLineNo, totalLines, maxCha
 
 /**
  * Read a workspace text file with the same validation every read path uses
- * (existence, regular file, size cap, binary detection). Returns the text and
+ * (existence, regular file, binary detection). Returns the text and
  * its line structure; `totalLines` excludes the phantom empty segment after a
  * trailing newline.
  *
@@ -45,11 +43,6 @@ export async function loadTextFile(absolutePath, displayPath) {
   }
   if (stats.isDirectory()) throw new ToolError(`Path is a directory, not a file: ${displayPath}`);
   if (!stats.isFile()) throw new ToolError(`Path is not a regular file: ${displayPath}`);
-  if (stats.size > MAX_READ_BYTES) {
-    throw new ToolError(
-      `File is too large to read (${stats.size} bytes; maximum ${MAX_READ_BYTES}). Use search or read a smaller file.`,
-    );
-  }
 
   let buffer;
   try {

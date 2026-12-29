@@ -21,6 +21,7 @@ export const DEFAULT_APPROVAL = Object.freeze({ delete_path: "ask" });
 
 export const DEFAULT_CONFIG = Object.freeze({
   contextLimit: 128_000,
+  autoCompact: Object.freeze({ enabled: false, thresholdPercent: 90 }),
   workspace: ".",
   maxSteps: 100,
   commandTimeoutMs: 30_000,
@@ -64,10 +65,10 @@ export const DEFAULT_CONFIG = Object.freeze({
     maxSteps: 12,
     maxConcurrency: 4,
     contextLimit: undefined, // inherits top-level contextLimit when unset
-    maxReportChars: 4_000,
+    maxReportChars: 4_000, // legacy setting retained for config compatibility; reports are not clipped
     delegateReads: true,
     readPrompt: null, // null = built-in DEFAULT_READ_PROMPT
-    showLines: 20, // CLI: lines of each subagent thinking/answer block shown; "all" = no cap
+    showLines: "all", // legacy compatibility setting; subagent output is always shown
   }),
   llm: Object.freeze({ timeoutMs: 120_000, connectTimeoutMs: 10_000, maxRetries: 0, stream: true }),
 });
@@ -76,6 +77,7 @@ const TOP_LEVEL_KEYS = new Set([
   "instructions",
   "llm",
   "contextLimit",
+  "autoCompact",
   "workspace",
   "maxSteps",
   "commandTimeoutMs",
@@ -492,6 +494,16 @@ export async function resolveConfig(raw, options = {}) {
 
   const llm = normalizeLlm(raw.llm, env, sourceLabel);
   const contextLimit = optionalPositiveInteger(raw.contextLimit, "contextLimit", DEFAULT_CONFIG.contextLimit);
+  const autoCompact = { ...DEFAULT_CONFIG.autoCompact };
+  if (raw.autoCompact !== undefined) {
+    if (!isPlainObject(raw.autoCompact)) throw new ConfigError("Invalid configuration: autoCompact must be an object.");
+    assertKnownKeys(raw.autoCompact, new Set(["enabled", "thresholdPercent"]), "autoCompact");
+    if (raw.autoCompact.enabled !== undefined) {
+      if (typeof raw.autoCompact.enabled !== "boolean") throw new ConfigError("Invalid configuration: autoCompact.enabled must be a boolean.");
+      autoCompact.enabled = raw.autoCompact.enabled;
+    }
+    autoCompact.thresholdPercent = optionalInteger(raw.autoCompact.thresholdPercent, "autoCompact.thresholdPercent", 90, { min: 1, max: 100 });
+  }
 
   let workspace;
   if (options.cwd !== undefined) {
@@ -853,6 +865,7 @@ export async function resolveConfig(raw, options = {}) {
     instructionsText,
     llm,
     contextLimit,
+    autoCompact: Object.freeze(autoCompact),
     workspace,
     maxSteps,
     commandTimeoutMs,

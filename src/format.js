@@ -84,11 +84,7 @@ export function summarizeToolCall(name, args = {}) {
   }
 }
 
-/**
- * Shorten an error message from a failed tool result for a status line.
- * @param {string} output
- * @param {number} [max]
- */
-export function summarizeToolError(output, max = 200) {
-  return clip(String(output ?? "").replace(/^Error:\s*/i, ""), max);
+/** Compatibility helper: return the complete tool error. */
+export function summarizeToolError(output) {
+  return String(output ?? "");
 }

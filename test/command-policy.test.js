@@ -120,22 +120,22 @@ test("execute_command enforces the command policy and describes its exclusions",
   await assert.rejects(() => strict.execute({ command: `echo "y = 2" >> app.py` }), /not for writing or editing files \(app\.py\)\. Use create_or_edit_file/);
   assert.equal(await fs.readFile(path.join(workspace, "app.py"), "utf8"), "x = 1\n", "a blocked write must not touch the file");
   const searched = await strict.execute({ command: "grep -n x app.py" });
-  assert.match(searched, /^exit_code: 0\nstdout:\n1:x = 1\n\n\[policy note: execute_command is not for searching files\. Use search instead/);
+  assert.match(searched, /^exit_code: 0\nstdout:\n1:x = 1\n\n\n\[policy note: execute_command is not for searching files\. Use search instead/);
   const ran = await strict.execute({ command: "echo hello" });
-  assert.match(ran, /^exit_code: 0\nstdout:\nhello$/);
+  assert.match(ran, /^exit_code: 0\nstdout:\nhello\n$/);
 
   // warn: runs, note appended. allow: silent, description drops the exclusion.
   const lenient = await toolsFor({ fileReads: "warn", fileWrites: "allow", deletes: "allow", search: "allow", listing: "warn" });
   assert.match(lenient.description, /NOT for: reading files/);
   assert.ok(!/create_or_edit_file|use search/.test(lenient.description));
-  assert.match(await lenient.execute({ command: "ls" }), /^exit_code: 0\nstdout:\napp\.py\n\n\[policy note: execute_command is not for listing directories\. Use list_files instead.*commandPolicy\.listing is "warn"\.\]$/);
+  assert.match(await lenient.execute({ command: "ls" }), /^exit_code: 0\nstdout:\napp\.py\n\n\n\[policy note: execute_command is not for listing directories\. Use list_files instead.*commandPolicy\.listing is "warn"\.\]$/);
   assert.ok(!/refused/.test(lenient.description));
   const warned = await lenient.execute({ command: "cat app.py" });
-  assert.match(warned, /^exit_code: 0\nstdout:\nx = 1\n\n\[policy note: execute_command is not for reading files \(app\.py\)\..*commandPolicy\.fileReads is "warn"\.\]$/);
+  assert.match(warned, /^exit_code: 0\nstdout:\nx = 1\n\n\n\[policy note: execute_command is not for reading files \(app\.py\)\..*commandPolicy\.fileReads is "warn"\.\]$/);
   const open = await toolsFor({ fileReads: "allow", fileWrites: "allow", deletes: "allow", search: "allow", listing: "allow" });
-  assert.match(await open.execute({ command: "ls" }), /^exit_code: 0\nstdout:\napp\.py$/);
+  assert.match(await open.execute({ command: "ls" }), /^exit_code: 0\nstdout:\napp\.py\n$/);
   assert.ok(!/NOT for/.test(open.description));
-  assert.match(await open.execute({ command: "cat app.py" }), /^exit_code: 0\nstdout:\nx = 1$/);
+  assert.match(await open.execute({ command: "cat app.py" }), /^exit_code: 0\nstdout:\nx = 1\n$/);
 });
 
 test("commandPolicy config is validated", async (t) => {

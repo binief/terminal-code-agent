@@ -1,5 +1,4 @@
 import { ToolError } from "../errors.js";
-import { truncateOutput } from "./paths.js";
 
 const MAX_PARALLEL_TASKS = 8;
 
@@ -42,9 +41,8 @@ function normalizeTaskList(args) {
  * run in parallel (bounded by `subagent.maxConcurrency`); set `parallel:
  * false` to run them one after another. Each subagent gets a fresh,
  * independently budgeted context (`subagent.contextLimit`, optionally
- * separate `subagent.instructions`) and its report is capped to
- * `subagent.maxReportChars` so subagent work does not flood the parent's
- * context.
+ * separate `subagent.instructions`) and its report is returned to
+ * the parent in full, subject to the parent context limit.
  *
  * When `subagent.enabled` is false the tool is not registered at all (see
  * `createTools`), and this factory still guards direct use.
@@ -106,12 +104,11 @@ export function createDelegateTool({ config, depth, runSubagent, runSubagents })
       }
 
       const { tasks, parallel } = normalizeTaskList(args);
-      const maxReportChars = config.subagent.maxReportChars;
 
       if (tasks.length === 1 && !parallel) {
         const report = await runSubagent(tasks[0], depth + 1, { signal });
         const text = typeof report === "string" && report.length > 0 ? report : "(subagent returned no output)";
-        return truncateReport(text, maxReportChars);
+        return text;
       }
 
       // Fan-out: parallel tasks go through the agent's concurrency limiter;
@@ -146,16 +143,7 @@ export function createDelegateTool({ config, depth, runSubagent, runSubagents })
           : entry.error ?? "unknown error";
         return `## Subagent ${i + 1}/${tasks.length} (${status})\nTask: ${entry.task}\n\n${report}`;
       });
-      // Per-subagent reports are capped so parallel fan-out cannot blow up the
-      // parent's context window.
-      const joined = sections
-        .map((section) => truncateReport(section, maxReportChars))
-        .join("\n\n");
-      return truncateOutput(joined, config.maxToolOutputChars).text;
+      return sections.join("\n\n");
     },
   };
-}
-
-function truncateReport(text, maxChars) {
-  return truncateOutput(text, maxChars).text;
 }

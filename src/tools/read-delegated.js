@@ -222,16 +222,14 @@ export function createDelegatedReadFileTool({ config, readWithSubagent, reportCa
       }),
     );
 
-    const maxReportChars = config.subagent?.maxReportChars ?? config.maxToolOutputChars;
     let report;
     if (total === 1) {
-      report = (parts[0] ?? "").trim() || "(reader subagent returned no output)";
+      report = (parts[0] ?? "") || "(reader subagent returned no output)";
     } else {
       report = parts
-        .map((part, i) => `### lines ${chunks[i].first}-${chunks[i].last}\n${(part ?? "").trim() || "(no output)"}`)
+        .map((part, i) => `### lines ${chunks[i].first}-${chunks[i].last}\n${(part ?? "") || "(no output)"}`)
         .join("\n\n");
     }
-    if (report.length > maxReportChars) throw new ToolError(`Reader report exceeds its ${maxReportChars}-character limit; no report was returned. Use read_file with offset and limit or ask a narrower question.`);
 
     if (!reports.has(absolutePath)) reports.set(absolutePath, new Map());
     reports.get(absolutePath).set(purpose, { mtimeMs: file.mtimeMs, size: file.size, report });
@@ -369,10 +367,6 @@ export function createDelegatedReadFileTool({ config, readWithSubagent, reportCa
           : `## ${outcome.relPath} (failed)\n${outcome.error}`,
       );
       const joined = sections.join("\n\n");
-      if (joined.length > config.maxToolOutputChars) {
-        for (const p of unique) reports.get(resolveWorkspacePath(config.workspace, p, "path"))?.delete(purpose);
-        throw new ToolError(`Reader reports exceed maxToolOutputChars (${config.maxToolOutputChars}); no reports were returned. Read fewer files or use offset and limit.`);
-      }
       return joined;
     },
   };

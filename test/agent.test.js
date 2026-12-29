@@ -1001,7 +1001,7 @@ test("one failing subagent in a fan-out does not discard the others' reports", a
   assert.equal(await agent.run("mixed fanout"), "mixed done");
 });
 
-test("subagent context management: separate contextLimit and instructions, report size cap", async (t) => {
+test("subagent context management: separate contextLimit and instructions, overflow fails without trimming", async (t) => {
   const dir = await makeTempDir(t);
   await fs.writeFile(path.join(dir, "main.md"), "MAIN INSTRUCTIONS", "utf8");
   await fs.writeFile(path.join(dir, "sub.md"), "SUBAGENT INSTRUCTIONS", "utf8");
@@ -1061,9 +1061,7 @@ test("subagent context management: separate contextLimit and instructions, repor
     assert.equal(request.body.messages[0].role, "system");
     assert.equal(request.body.messages[0].content, "SUBAGENT INSTRUCTIONS");
   }
-  const subTrim = events.find((e) => e.type === "context_trimmed" && e.agentDepth === 1);
-  assert.ok(subTrim, "subagent context should be trimmed to its own limit");
-  assert.equal(subTrim.contextLimit, 1200);
+  assert.ok(!events.some((e) => e.type === "context_trimmed"), "subagent history must not be trimmed");
   // The parent's own context is untouched by the subagent's big tool result.
   assert.ok(!events.some((e) => e.type === "context_trimmed" && e.agentDepth === undefined));
 
@@ -1077,12 +1075,11 @@ test("subagent context management: separate contextLimit and instructions, repor
   const parentToolMessages = mainRequest.body.messages.filter((m) => m.role === "tool");
   assert.equal(parentToolMessages.length, 2);
   for (const message of parentToolMessages) {
-    assert.equal(message.content, "sub report: done");
-    assert.ok(Buffer.byteLength(message.content) <= 500 + 200, "report is capped by maxReportChars");
+    assert.match(message.content, /exceeds contextLimit.*No content was pruned or sent/);
   }
 });
 
-test("subagent reports are capped to subagent.maxReportChars", async (t) => {
+test("subagent reports are returned in full even above maxReportChars", async (t) => {
   const dir = await makeTempDir(t);
   const longReport = "R".repeat(3000);
   const server = await startMockLlm((body) => {
@@ -1095,9 +1092,7 @@ test("subagent reports are capped to subagent.maxReportChars", async (t) => {
       return toolCallsResponse([{ id: "c1", name: "delegate_to_subagent", arguments: { task: "SUB" } }]);
     }
     const output = toolMessages[0].content;
-    assert.ok(output.startsWith("R".repeat(400)), "report content is kept up to the cap");
-    assert.match(output, /\[output truncated: 3000 characters total, showing first 500\]/);
-    assert.ok(output.length < 800, `report should be capped (got ${output.length} chars)`);
+    assert.equal(output, longReport);
     return textResponse("capped");
   });
   t.after(() => server.close());
@@ -1296,7 +1291,7 @@ test("agent appends loop-guard notes to tool results: shell file reads and ident
 
   const toolMessages = agent.messages.filter((m) => m.role === "tool").map((m) => m.content);
   // 1st and 2nd shell reads: the real output, then a hint.
-  assert.match(toolMessages[0], /^exit_code: 0\nstdout:\ndef main\(\):\n {4}return 1\n\n\[hint: reading files via cat wastes steps and loses line addressing\. read_file with `path`, `offset` and `limit` returns exactly those lines verbatim and untruncated\.\]$/);
+  assert.match(toolMessages[0], /^exit_code: 0\nstdout:\ndef main\(\):\n {4}return 1\n\n\n\[hint: reading files via cat wastes steps and loses line addressing\. read_file with `path`, `offset` and `limit` returns exactly those lines verbatim and untruncated\.\]$/);
   assert.match(toolMessages[1], /\[hint: reading files via head/);
   // 3rd read of the same file: explicit warning.
   assert.match(toolMessages[2], /\[loop guard: app\.py has now been read 3 times through shell commands \(cat\)[^\]]*Stop paging through it this way/);
@@ -1746,7 +1741,7 @@ test("strict chat templates accept instructions, map, reminder and resume in str
   }
 });
 
-test("compaction warns when source is omitted and never mutates the original history", async (t) => {
+test("compaction refuses an incomplete source without changing the original history", async (t) => {
   const server = await startMockLlm((body) => {
     assert.match(body.messages[1].content, /middle of transcript omitted/);
     assert.ok(!body.tools);
@@ -1757,9 +1752,8 @@ test("compaction warns when source is omitted and never mutates the original his
   const agent = createAgent({ config });
   agent.importState({ version: 1, messages: [{ role: "user", content: "start task" }, { role: "assistant", content: "unfinished " + "x".repeat(20000) }], pendingNudge: true });
   const before = agent.exportState();
-  const result = await agent.compactSummary();
-  assert.equal(result.omitted, true);
-  assert.match(result.summary, /work remains/);
+  await assert.rejects(() => agent.compactSummary(), (error) => error.code === "ERR_CONTEXT_INSTRUCTIONS");
+  assert.equal(server.requests.length, 0);
   assert.deepEqual(agent.exportState(), before);
 });
 
@@ -1786,13 +1780,13 @@ test("compaction preserves every explicit user instruction, including middle tur
   const agent = createAgent({ config });
   const original = ["Analyze the project", "The chatbot must answer varied user questions.\nDo not invent booking data.", "Use the specified LLM endpoint."];
   agent.importState({ messages: [
-    { role: "user", content: original[0] }, { role: "assistant", content: "x".repeat(15000) },
-    { role: "user", content: original[1] }, { role: "assistant", content: "y".repeat(15000) },
+    { role: "user", content: original[0] }, { role: "assistant", content: "x".repeat(500) },
+    { role: "user", content: original[1] }, { role: "assistant", content: "y".repeat(500) },
     { role: "user", content: original[2] }, { role: "assistant", content: "unfinished" },
     { role: "user", content: "Continue the interrupted work from where it stopped." },
   ], pendingNudge: true });
   const first = await agent.compactSummary();
-  assert.equal(first.omitted, true);
+  assert.equal(first.omitted, false);
   assert.deepEqual(first.goals.instructions, original);
   agent.importState({ messages: [
     { role: "user", content: "synthetic compacted context" },
@@ -2356,4 +2350,87 @@ test("steering during approval prevents the approved call from starting", async 
   approve(true);
   assert.equal(await run, "ok");
   await assert.rejects(fs.access(path.join(dir, "file.txt")), { code: "ENOENT" });
+});
+
+test("automatic compaction preserves the latest complete tool result and the original snapshot", async (t) => {
+  const dir = await makeTempDir(t);
+  const text = "x".repeat(8000);
+  await fs.writeFile(path.join(dir, "big.txt"), text);
+  const server = await startMockLlm((body) => {
+    if (body.messages[0]?.content?.startsWith("Summarize the following conversation")) return textResponse("Verified previous work.");
+    const tools = body.messages.filter((m) => m.role === "tool");
+    return tools.length ? textResponse("done") : toolCallsResponse([{ id: "read", name: "read_file", arguments: { path: "big.txt", offset: 1, limit: 1 } }]);
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { contextLimit: 3000, autoCompact: { enabled: true, thresholdPercent: 90 }, subagent: { delegateReads: false } }, dir);
+  const agent = createAgent({ config });
+  agent.importState({ version: 1, messages: [{ role: "user", content: "Old request" }, { role: "assistant", content: "A".repeat(3000) }] });
+  let saved;
+  assert.equal(await agent.run("Read the file", { saveCompaction: async (value) => { saved = value; return "new-session"; } }), "done");
+  assert.equal(saved.original.messages.at(-1).content, text);
+  assert.equal(saved.compacted.messages.at(-1).content, text);
+  assert.equal(server.requests.at(-1).body.messages.find((m) => m.role === "tool").content, text);
+  assert.equal(agent.sessionId, "new-session");
+});
+
+test("automatic compaction fails safely if history cannot be fully summarized", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm(() => textResponse("unexpected"));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { contextLimit: 2000, autoCompact: { enabled: true, thresholdPercent: 90 } }, dir);
+  const agent = createAgent({ config });
+  const messages = [{ role: "user", content: "request" }, { role: "assistant", content: "x".repeat(9000) }];
+  agent.importState({ version: 1, messages });
+  let saved = false;
+  await assert.rejects(agent.run("continue", { saveCompaction: async () => { saved = true; } }), (e) => e.code === "ERR_AUTO_COMPACT");
+  assert.equal(saved, false);
+  assert.deepEqual(agent.exportState().messages.slice(0, 2), messages);
+  assert.equal(server.requests.length, 0);
+});
+
+test("autoCompact configuration validates threshold and defaults", async (t) => {
+  const dir = await makeTempDir(t);
+  const base = { llm: { url: "http://127.0.0.1:1/v1", model: "m" }, workspace: dir };
+  assert.deepEqual((await resolveConfig(base, { baseDir: dir })).autoCompact, { enabled: false, thresholdPercent: 90 });
+  assert.deepEqual((await resolveConfig({ ...base, autoCompact: { enabled: true, thresholdPercent: 75 } }, { baseDir: dir })).autoCompact, { enabled: true, thresholdPercent: 75 });
+  for (const autoCompact of [{ enabled: "yes" }, { thresholdPercent: 0 }, { thresholdPercent: 101 }, { thresholdPercent: 50.5 }, { extra: true }]) {
+    await assert.rejects(resolveConfig({ ...base, autoCompact }, { baseDir: dir }), /autoCompact/);
+  }
+});
+
+test("automatic compaction leaves history intact when saving fails", async (t) => {
+  const server = await startMockLlm(() => textResponse("short summary"));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { contextLimit: 3000, autoCompact: { enabled: true, thresholdPercent: 20 } });
+  const agent = createAgent({ config });
+  const history = [{ role: "user", content: "request" }, { role: "assistant", content: "x".repeat(3000) }];
+  agent.importState({ messages: history });
+  await assert.rejects(() => agent.run("follow up", { saveCompaction: async () => { throw new Error("storage failed"); } }), /storage failed/);
+  assert.deepEqual(agent.exportState().messages.slice(0, 2), history);
+  assert.equal(server.requests.length, 1);
+});
+
+test("autoCompact disabled does not summarize or require persistence", async (t) => {
+  const server = await startMockLlm(() => textResponse("done"));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { contextLimit: 3000, autoCompact: { enabled: false, thresholdPercent: 1 } });
+  assert.equal(await createAgent({ config }).run("hello"), "done");
+  assert.equal(server.requests.length, 1);
+  assert.ok(!server.requests[0].body.messages[0]?.content?.startsWith("Summarize the following conversation"));
+});
+
+test("task note evidence retains complete tool results", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm(() => textResponse("unused"));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { taskNotes: { enabled: true } }, dir);
+  const agent = createAgent({ config });
+  t.after(() => fs.rm(path.dirname(agent.taskNotes.file), { recursive: true, force: true }));
+  const output = `${"x".repeat(12000)}-END`;
+  await agent._recordTaskNotes([{ call: { name: "read_file", arguments: { paths: ["one", "two", "three", "four"] } }, result: { ok: true, output } }]);
+  const pending = await agent.taskNotes.readPending();
+  const evidence = JSON.parse(pending.evidence);
+  assert.equal(evidence.output, output);
+  assert.deepEqual(evidence.paths, ["one", "two", "three", "four"]);
+  assert.doesNotMatch(pending.evidence, /omitted|truncated/);
 });

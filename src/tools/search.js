@@ -2,14 +2,11 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 
 import { ToolError } from "../errors.js";
-import { relativeToWorkspace, resolveWorkspacePath, truncateOutput } from "./paths.js";
+import { relativeToWorkspace, resolveWorkspacePath } from "./paths.js";
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".hg", ".svn"]);
-const MAX_FILE_BYTES = 1024 * 1024;
-const MAX_MATCHES = 200;
 
 async function walk(root, startDir, files, visited, options) {
-  if (files.length >= options.maxFiles || visited.count >= options.maxVisited) return;
   let entries;
   try {
     entries = await fs.readdir(startDir, { withFileTypes: true });
@@ -18,7 +15,6 @@ async function walk(root, startDir, files, visited, options) {
   }
   entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
-    if (files.length >= options.maxFiles || visited.count >= options.maxVisited) return;
     if (entry.name === "." || entry.name === "..") continue;
     const fullPath = path.join(startDir, entry.name);
     if (entry.isDirectory()) {
@@ -84,16 +80,16 @@ export function createSearchTool({ config, permissions = null }) {
         glob: { type: "string", description: "Optional glob filter for file paths, for example \"*.js\" or \"src/**/*.ts\"." },
         regex: { type: "boolean", description: "Treat pattern as a JavaScript regular expression. Defaults to false (literal text)." },
         caseSensitive: { type: "boolean", description: "Case-sensitive matching. Defaults to false." },
-        maxResults: { type: "integer", minimum: 1, maximum: 200, description: "Maximum number of results to return. Defaults to 50." },
+        maxResults: { type: "integer", minimum: 1, description: "Optional maximum number of results to return. Omit for all matches." },
       },
       required: [],
       additionalProperties: false,
     },
     async execute(args) {
       const input = args ?? {};
-      const maxResults = input.maxResults === undefined ? 50 : input.maxResults;
-      if (!Number.isInteger(maxResults) || maxResults < 1 || maxResults > MAX_MATCHES) {
-        throw new ToolError(`Invalid maxResults: expected an integer between 1 and ${MAX_MATCHES}.`);
+      const maxResults = input.maxResults === undefined ? Infinity : input.maxResults;
+      if (maxResults !== Infinity && (!Number.isSafeInteger(maxResults) || maxResults < 1)) {
+        throw new ToolError("Invalid maxResults: expected a positive safe integer.");
       }
 
       const startPath = resolveWorkspacePath(config.workspace, input.path ?? ".", "path");
@@ -111,8 +107,6 @@ export function createSearchTool({ config, permissions = null }) {
       } else {
         await walk(config.workspace, startPath, files, { count: 0 }, {
           glob: typeof input.glob === "string" && input.glob.length > 0 ? input.glob : undefined,
-          maxFiles: 20_000,
-          maxVisited: 100_000,
           exclude: permissions ? (rel) => permissions.hidden(rel) : null,
         });
       }
@@ -124,12 +118,11 @@ export function createSearchTool({ config, permissions = null }) {
 
       if (!hasPattern) {
         const listed = files.slice(0, maxResults).map((file) => relativeToWorkspace(config.workspace, file));
-        return truncateOutput(
+        return (
           listed.length > 0
             ? `${listed.join("\n")}\n\n(${listed.length} of ${files.length} file${files.length === 1 ? "" : "s"} shown)`
-            : "No files found.",
-          config.maxToolOutputChars,
-        ).text;
+            : "No files found."
+        );
       }
 
       let matcher;
@@ -148,13 +141,6 @@ export function createSearchTool({ config, permissions = null }) {
       // order so output stays deterministic. Stops scheduling new files once
       // enough matches are found.
       const scanOne = async (file) => {
-        let fileStats;
-        try {
-          fileStats = await fs.stat(file);
-        } catch {
-          return null;
-        }
-        if (fileStats.size > MAX_FILE_BYTES) return null;
         let buffer;
         try {
           buffer = await fs.readFile(file);
@@ -169,8 +155,7 @@ export function createSearchTool({ config, permissions = null }) {
           const line = lines[i];
           const matched = typeof matcher === "function" ? matcher(line) : matcher.test(line);
           if (!matched) continue;
-          const clipped = line.length > 300 ? `${line.slice(0, 300)}…` : line;
-          hits.push(`${rel}:${i + 1}: ${clipped}`);
+          hits.push(`${rel}:${i + 1}: ${line}`);
         }
         return { hits };
       };
@@ -211,7 +196,7 @@ export function createSearchTool({ config, permissions = null }) {
           : `${results.join("\n")}\n\n(${results.length} match${results.length === 1 ? "" : "es"} shown${
               matchCount > results.length ? `, ${matchCount - results.length} more` : ""
             }; scanned ${filesScanned} file${filesScanned === 1 ? "" : "s"})`;
-      return truncateOutput(header, config.maxToolOutputChars).text;
+      return header;
     },
   };
 }

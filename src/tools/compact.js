@@ -41,14 +41,14 @@ const PARAM_DESCRIPTIONS = Object.freeze({
     glob: 'Only files matching this glob, e.g. "*.js" or "src/**/*.ts".',
     regex: "Treat pattern as a regular expression (default false).",
     caseSensitive: "Case-sensitive matching (default false).",
-    maxResults: "Maximum results (default 50).",
+    maxResults: "Optional maximum results; omit for all.",
   },
   list_files: {
     path: "Directory to list (default: workspace root).",
     depth: "Directory levels to show (default 2).",
     glob: 'Only files matching this glob, e.g. "**/*.py".',
     include: "Normally skipped directories to expand anyway.",
-    maxEntries: "Maximum lines (default 300).",
+    maxEntries: "Optional maximum lines; omit for all.",
   },
   execute_command: {
     command: "Shell command to run.",
@@ -74,8 +74,7 @@ function describe(tool, config) {
             "Either pass offset and limit to get exactly those lines of one file, or a purpose: a reader returns only what matters for it, " +
             "with line numbers, without the file entering your context. Never ask for the same file and purpose twice; exact ranges return all requested lines."
         : `Read a text file in the workspace (${ONLY("read files", "cat, type, sed -n or scripts")}). ` +
-            "Omit offset and limit to read the whole file; pass both to get exactly those lines. " +
-            "An oversized open-ended read fails without partial content; retry with offset and limit. Explicit ranges include overlapping lines.";
+            "Omit offset and limit to read the whole file. Oversized open reads fail; use offset and limit. Exact ranges include overlaps.";
     case "create_or_edit_file":
       return (
         `Create or change a file in the workspace (${ONLY("write files", "echo, sed -i or scripts")}). ` +

@@ -409,3 +409,15 @@ test("report cache: the model is part of the key, and subagents (which read dire
   const otherModel = createAgent({ config: await makeConfig(t, server.url, { llm: { url: server.url, model: "other-model", stream: false }, cache: { enabled: true, dir: cacheDir } }, dir) });
   assert.equal(await readTool(otherModel).execute({ path: "a.txt", purpose: "p" }), "report#2");
 });
+
+test("delegated multi-file reports are returned fully without output caps", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "a.txt"), "a");
+  await fs.writeFile(path.join(dir, "b.txt"), "b");
+  const report = ` ${"z".repeat(2000)} END `;
+  const server = await startMockLlm(() => textResponse(report));
+  t.after(() => server.close());
+  const agent = createAgent({ config: await makeConfig(t, server.url, { maxToolOutputChars: 100, subagent: { maxReportChars: 100 } }, dir) });
+  const result = await readTool(agent).execute({ paths: ["a.txt", "b.txt"], purpose: "report everything" });
+  assert.equal(result, `## a.txt (1 lines)\n${report}\n\n## b.txt (1 lines)\n${report}`);
+});

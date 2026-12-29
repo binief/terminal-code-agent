@@ -72,7 +72,7 @@ test("close stops running processes; subagents cannot start managed children", a
   await assert.rejects(() => manager.start("node -v"), /closed/);
 });
 
-test("completed processes report exit status and retain a bounded output tail", async (t) => {
+test("completed processes report exit status and retain complete output", async (t) => {
   const { dir, tools } = await setup(t);
   await fs.writeFile(path.join(dir, "output.cjs"), "process.stdout.write('x'.repeat(40000) + 'END'); process.exitCode = 7;\n");
   const child = JSON.parse((await runTool(tools, "execute_command", { command: "node output.cjs", background: true })).output);
@@ -83,9 +83,8 @@ test("completed processes report exit status and retain a bounded output tail", 
   }
   assert.equal(status.status, "exited");
   assert.equal(status.exitCode, 7);
-  assert.equal(status.stdoutTruncated, true);
-  assert.ok(status.stdout.length <= 32768);
-  assert.ok(status.stdout.endsWith("END"));
+  assert.equal(status.stdoutTruncated, false);
+  assert.equal(status.stdout, "x".repeat(40000) + "END");
 });
 
 test("background starts honor execute_command approval", async (t) => {

@@ -384,7 +384,7 @@ test("CLI status lines summarize tool calls and flag failed tools (non-verbose)"
   assert.match(result.stderr, /· search: "hello" glob=\*\.txt/);
   assert.match(result.stderr, /· execute_command: echo ok/);
   // A failed tool call shows the error inline, indented under the call.
-  assert.match(result.stderr, /· read_file: missing\.txt\n {2}✗ File not found: missing\.txt/);
+  assert.match(result.stderr, /· read_file: missing\.txt\n {2}✗ read_file result:\nError: File not found: missing\.txt/);
   // No verbose-only lines in normal mode.
   assert.ok(!result.stderr.includes("[tool]"));
 });
@@ -572,7 +572,7 @@ test("CLI shows delegated reads as reader subagents with the stated purpose", as
   assert.match(result.stderr, /▶ sub-1 started \(1 running\): read svc\.py: what does handle return\?/);
   assert.match(result.stderr, /✓ sub-1 finished in .*: read svc\.py: what does handle return\?/);
   // The second, identical read was rejected without a second reader subagent.
-  assert.match(result.stderr, /✗ Duplicate read of svc\.py: the file is unchanged/);
+  assert.match(result.stderr, /✗ read_file result:\nError: Duplicate read of svc\.py: the file is unchanged/);
   assert.ok(!result.stderr.includes("sub-2"));
   assert.match(result.stdout, /final: handle\(req\) at line 1 returns 200 \(line 2\)\. \/ Error: Duplicate read/);
 });
@@ -614,14 +614,14 @@ test("CLI shows thinking blocks on stderr and answer text on stdout, streaming a
   assert.equal(streamed.code, 0, streamed.stderr);
   assert.equal(streamed.stdout, "Let me check.\nDone: hi\n");
   // A rule separates progress lines from the chat text that follows them.
-  assert.match(streamed.stderr, /┌ thinking\n│ The user wants X\.\n│ I should run a command\.\n└ thought for \d+m?s\n─{8,}\n· execute_command: echo hi\n┌ thinking\n│ Summarize\.\n└ thought for \d+m?s\n─{8,}\n/);
+  assert.match(streamed.stderr, /┌ thinking\n│ The user wants X\.\n│ I should run a command\.\n└ thought for \d+m?s\n─{8,}\n· execute_command: echo hi\n  ✓ execute_command result:\nexit_code: 0\nstdout:\nhi\n\n┌ thinking\n│ Summarize\.\n└ thought for \d+m?s\n─{8,}\n/);
 
   // Non-streaming: the complete block is printed per step, and the answer text
   // that accompanied the tool call ("answering block") is shown too.
   const plain = await runCli(["--once", "--no-stream", "go"], { cwd: dir });
   assert.equal(plain.code, 0, plain.stderr);
   assert.equal(plain.stdout, "Let me check.\nDone: hi\n");
-  assert.match(plain.stderr, /┌ thinking\n│ The user wants X\.\n│ I should run a command\.\n└\n─{8,}\n· execute_command: echo hi\n┌ thinking\n│ Summarize\.\n└\n─{8,}\n/);
+  assert.match(plain.stderr, /┌ thinking\n│ The user wants X\.\n│ I should run a command\.\n└\n─{8,}\n· execute_command: echo hi\n  ✓ execute_command result:\nexit_code: 0\nstdout:\nhi\n\n┌ thinking\n│ Summarize\.\n└\n─{8,}\n/);
 
   // --no-thinking hides the blocks; stdout is unchanged (no stray blank lines).
   const hidden = await runCli(["--once", "--no-thinking", "go"], { cwd: dir });
@@ -722,7 +722,7 @@ test("CLI shows subagent thinking and answer blocks tagged with the subagent id,
   assert.match(err, /    │ sub-1 ┌ thinking\n    │ sub-1 │ Subtask: inspect db\.py\.\n    │ sub-1 │ Use read_file\.\n    │ sub-1 └\n    │ sub-1 ▸ I will check the file\.\n    │ sub-1 · read_file: db\.py\n/);
   // Long final reports are capped in normal mode.
   assert.match(err, /    │ sub-1 ▸ report line 1\n    │ sub-1   report line 2\n/);
-  assert.match(err, /    │ sub-1   report line 20\n    │ sub-1   … \(5 more lines; --sub-lines all or "subagent\.showLines": "all" shows all\)\n✓ sub-1 finished/);
+  assert.match(err, /    │ sub-1   report line 25\n✓ sub-1 finished/);
   // Reader subagent: its thinking and its report are visible too.
   assert.match(err, /    │ sub-2 ┌ thinking\n    │ sub-2 │ Scan for connect\.\n    │ sub-2 └\n    │ sub-2 ▸ connect\(url\) at line 1 returns Driver\(url\)\.\n✓ sub-2 finished/);
 
@@ -746,11 +746,11 @@ test("CLI shows subagent thinking and answer blocks tagged with the subagent id,
   // A number shows exactly that many lines; --sub-lines overrides the config.
   await fs.writeFile(path.join(dir, "five.json"), JSON.stringify({ ...base, subagent: { ...base.subagent, showLines: 5 } }), "utf8");
   const five = await runCli(["--once", "-c", "five.json", "go"], { cwd: dir });
-  assert.match(five.stderr, /    │ sub-1   report line 5\n    │ sub-1   … \(20 more lines; --sub-lines all or "subagent\.showLines": "all" shows all\)\n/);
+  assert.match(five.stderr, /    │ sub-1   report line 25\n/);
   const override = await runCli(["--once", "-c", "five.json", "--sub-lines", "all", "go"], { cwd: dir });
   assert.match(override.stderr, /    │ sub-1   report line 25\n✓ sub-1 finished/);
   const eq = await runCli(["--once", "--sub-lines=24", "go"], { cwd: dir });
-  assert.match(eq.stderr, /    │ sub-1   report line 24\n    │ sub-1   … \(1 more line; /);
+  assert.match(eq.stderr, /    │ sub-1   report line 25\n/);
   const bad = await runCli(["--once", "--sub-lines", "lots", "go"], { cwd: dir });
   assert.notEqual(bad.code, 0);
   assert.match(bad.stderr, /Option --sub-lines accepts a positive integer or "all" \(received "lots"\)/);
@@ -792,8 +792,8 @@ test("CLI colors thinking, tool calls, errors and subagent lines distinctly, and
   assert.equal(plain.code, 0, plain.stderr);
   assert.equal(plain.stdout, "Working on it.\nAll done.\n");
   assert.ok(!plain.stderr.includes("\x1b["), plain.stderr);
-  assert.match(plain.stderr, /^┌ thinking\n│ Main plan\.\n└\n─{8,}\n· execute_command: echo hi\n· delegate_to_subagent: SUB one\n▶ sub-1 started/);
-  assert.match(plain.stderr, /    │ sub-1 ┌ thinking\n    │ sub-1 │ Sub plan\.\n    │ sub-1 └\n    │ sub-1 ▸ Checking\.\n    │ sub-1 · read_file: missing\.txt\n    │   ✗ .*missing\.txt.*\n    │ sub-1 ▸ Sub report\.\n✓ sub-1 finished in \d+m?s: SUB one\n─{8,}\n/);
+  assert.match(plain.stderr, /^┌ thinking\n│ Main plan\.\n└\n─{8,}\n· execute_command: echo hi\n  ✓ execute_command result:\nexit_code: 0\nstdout:\nhi\n\n· delegate_to_subagent: SUB one\n▶ sub-1 started/);
+  assert.match(plain.stderr, /    │ sub-1 ┌ thinking\n    │ sub-1 │ Sub plan\.\n    │ sub-1 └\n    │ sub-1 ▸ Checking\.\n    │ sub-1 · read_file: missing\.txt\n    │ sub-1   ✗ read_file result:\nError: File not found: missing\.txt\n    │ sub-1 ▸ Sub report\.\n✓ sub-1 finished in \d+m?s: SUB one\n  ✓ delegate_to_subagent result:\nSub report\.\n─{8,}\n/);
 
   // FORCE_COLOR turns colors on even for a pipe: each role has its own color.
   const colored = await runCli(["--once", "go"], { cwd: dir, env: { FORCE_COLOR: "1", NO_COLOR: undefined } });
@@ -1025,8 +1025,8 @@ test("CLI streams subagent thinking and answers live, line by line, for task and
   // The task subagent's thinking: complete lines as they arrive, a long line
   // flushed early at a word boundary, the 20-line cap, then the answer line
   // and its tool call — and no duplicate block afterwards.
-  assert.match(err, /    │ sub-1 ┌ thinking\n    │ sub-1 │ Sub: first thought\.\n    │ sub-1 │ Sub: word1 word2 .* word\d+\n    │ sub-1 │ word\d+ .* tail\.\n    │ sub-1 │ line 1\n/);
-  assert.match(err, /    │ sub-1 │ line 17\n    │ sub-1 │ … \(8 more lines; --sub-lines all or "subagent\.showLines": "all" shows all\)\n    │ sub-1 └\n    │ sub-1 ▸ Checking\.\n    │ sub-1 · execute_command: echo hi\n/);
+  assert.match(err, /    │ sub-1 ┌ thinking\n    │ sub-1 │ Sub: first thought\.\n    │ sub-1 │ Sub: word1 word2 .* tail\.\n    │ sub-1 │ line 1\n/);
+  assert.match(err, /    │ sub-1 │ line 25\n    │ sub-1 └\n    │ sub-1 ▸ Checking\.\n    │ sub-1 · execute_command: echo hi\n/);
   assert.equal(err.match(/│ sub-1 ┌ thinking/g).length, 2, "one thinking block per step, never re-printed from the complete event");
   assert.equal(err.match(/Sub: first thought\./g).length, 1);
   // Reader subagent (sub-2) streams as well.
@@ -1290,8 +1290,8 @@ test("CLI: the command policy refuses shell file reads/writes with the right too
   const result = await runCli(["--once", "go"], { cwd: dir, env: { NO_COLOR: "1", FORCE_COLOR: undefined } });
   assert.equal(result.code, 0, result.stderr);
   assert.equal(result.stdout, "done: x = 1\n");
-  assert.match(result.stderr, /· execute_command: Get-Content app\.py\n  ✗ execute_command is not for reading files \(app\.py\)\. Use read_file instead: read_file \{ path \} for the whole file, or read_file \{ path, offset, limit \} for exactly those lines, verbatim and untruncated…\n· read_file: app\.py \(lines 1-1\)/);
-  assert.match(result.stderr, /· execute_command: echo "y = 2" >> app\.py\n  ✗ execute_command is not for writing or editing files \(app\.py\)\. Use create_or_edit_file instead/);
+  assert.match(result.stderr, /· execute_command: Get-Content app\.py\n  ✗ execute_command result:\nError: execute_command is not for reading files \(app\.py\)\. Use read_file instead: read_file \{ path \} for the whole file, or read_file \{ path, offset, limit \} for exactly those lines, verbatim and untruncated\. \(Blocked by commandPolicy\.fileReads: "block"\.\)\n· read_file: app\.py \(lines 1-1\)/);
+  assert.match(result.stderr, /· execute_command: echo "y = 2" >> app\.py\n  ✗ execute_command result:\nError: execute_command is not for writing or editing files \(app\.py\)\. Use create_or_edit_file instead/);
   assert.equal(await fs.readFile(path.join(dir, "app.py"), "utf8"), "x = 1\n");
 });
 
@@ -1330,7 +1330,7 @@ test("CLI asks before delete_path: y runs it, n declines it, a allows the tool f
   assert.match(result.stderr, /\? delete_path: a\.txt — approve\? \[y\]es \/ \[n\]o \/ \[a\]lways for delete_path /);
   assert.match(result.stdout, /result: Deleted file a\.txt \(5 B\)\./);
   assert.match(result.stderr, /\(ignored "maybe" — answer y, n or a\)/);
-  assert.match(result.stderr, /✗ The user declined delete_path \(b\.txt\)\./);
+  assert.match(result.stderr, /✗ delete_path result:\nError: The user declined delete_path \(b\.txt\)\./);
   assert.match(result.stdout, /result: Error: The user declined delete_path \(b\.txt\)\. Do not retry the same call\./);
   assert.match(result.stderr, /✓ delete_path is allowed without asking for the rest of this session/);
   assert.match(result.stdout, /result: Deleted file c\.txt \(5 B\)\./);
@@ -1359,7 +1359,7 @@ test("CLI single-run mode without a terminal declines approval-gated calls unles
 
   const declined = await runCli(["--once", "--no-stream", "--no-color", "remove old.txt"], { cwd: dir });
   assert.equal(declined.code, 0, declined.stderr);
-  assert.match(declined.stderr, /✗ execute_command is not for deleting files or directories \(old\.txt\)\. Use delete_path instead/);
+  assert.match(declined.stderr, /✗ execute_command result:\nError: execute_command is not for deleting files or directories \(old\.txt\)\. Use delete_path instead/);
   assert.match(declined.stderr, /✗ delete_path: old\.txt — needs approval, but there is no terminal to ask on; declined \(run interactively, pass --yes, or set approval\.delete_path to "never"\)/);
   assert.match(declined.stdout, /final: Error: delete_path \(old\.txt\) needs the user's approval before it runs, but nobody could be asked \(no terminal to ask on\)\. Do not retry it\. Tell the user exactly what you wanted to do/);
   assert.equal(await fs.readFile(path.join(dir, "old.txt"), "utf8"), "old");
@@ -1495,7 +1495,7 @@ test("CLI permissions: /permissions lists the rules, denied calls show the rule,
   );
   const mapBlock = /\[project map[^]*?Tree \(depth 3; 2 files, 0 directories; dependency\/build directories collapsed\):\nconfig\.json\nREADME\.md\n/.exec(chat.stdout);
   assert.ok(mapBlock, "/map shows the tree without the denied .env and secrets/");
-  assert.match(chat.stderr, /✗ read_file \(\.env \(lines 1-1\)\) is denied by the permissions configuration \(rule Read\(\.env\)\)\./);
+  assert.match(chat.stderr, /✗ read_file result:\nError: read_file \(\.env \(lines 1-1\)\) is denied by the permissions configuration \(rule Read\(\.env\)\)\./);
   assert.match(chat.stdout, /answer: Error: read_file \(\.env \(lines 1-1\)\) is denied by the permissions configuration/);
   assert.match(chat.stderr, /\? execute_command: echo git commit -m commit one \(permissions rule Bash\(echo git commit \*\)\) — approve\? \[y\]es \/ \[n\]o \/ \[a\]lways for Bash\(echo git commit \*\) /);
   assert.match(chat.stdout, /answer: exit_code: 0\nstdout:\ngit commit -m commit one/);
@@ -1503,7 +1503,7 @@ test("CLI permissions: /permissions lists the rules, denied calls show the rule,
   assert.match(chat.stderr, /✓ execute_command: echo git commit -m commit three \(permissions rule Bash\(echo git commit \*\)\) — approved \(always allowed for this session\)/);
   assert.equal((chat.stderr.match(/approve\? \[y\]es/g) ?? []).length, 2, "one and two prompted; three did not");
   assert.match(chat.stderr, /Approval — asks before: delete_path; allowed for this session: Bash\(echo git commit \*\)\./);
-  assert.match(chat.stderr, /✗ execute_command \(echo git push\) is denied by the permissions configuration \(rule Bash\(echo git push \*\)\)\./);
+  assert.match(chat.stderr, /✗ execute_command result:\nError: execute_command \(echo git push\) is denied by the permissions configuration \(rule Bash\(echo git push \*\)\)\./);
   // The verbose line for a denial names the rule too.
   const verbose = await runCli(["--once", "--no-stream", "--no-color", "-v", "push"], { cwd: dir });
   assert.match(verbose.stderr, /\[permissions\] denied execute_command echo git push — rule Bash\(echo git push \*\)/);
@@ -1793,7 +1793,7 @@ test("/compact requires saved sessions and enough retention", async (t) => {
   }
 });
 
-test("/compact preserves middle user requests and requires explicit confirmation after omissions, even after restart", async (t) => {
+test("/compact refuses an incomplete transcript and preserves the original session", async (t) => {
   const dir = await makeTempDir(t);
   const sessions = path.join(dir, "sessions");
   const store = createSessionStore({ dir: sessions, workspace: dir, keep: 5 });
@@ -1813,22 +1813,13 @@ test("/compact preserves middle user requests and requires explicit confirmation
   await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, contextLimit: 2000, session: { dir: sessions, keep: 5 }, projectMap: { enabled: false }, cache: { enabled: false } }));
   const first = await runCli(["--chat", "--no-stream", `--resume=${id}`], { cwd: dir, input: "/compact\n/continue\n/exit\n" });
   assert.equal(first.code, 0, first.stderr);
-  assert.match(first.stderr, /use \/continue confirm/i);
-  assert.equal(server.requests.length, 1, "unconfirmed continue must not send a request");
+  assert.match(first.stderr, /cannot summarize the complete history/i);
+  assert.equal(server.requests.length, 0, "incomplete transcript must not be sent");
   const records = await store.list();
-  const newEntry = records.find((entry) => entry.id !== id);
-  const record = await store.load(newEntry.id);
-  assert.equal(record.state.compactionReviewRequired, true);
-  assert.deepEqual(record.state.compactionGoals.instructions, [initial, middle, latest]);
-  for (const text of [initial, middle, latest]) assert.ok(record.state.messages[0].content.includes(text));
-  assert.equal(record.state.messages[1].role, "assistant");
-  assert.match(record.state.messages[1].content, /suggestions are unapproved/);
-  const second = await runCli(["--chat", "--no-stream", `--resume=${newEntry.id}`], { cwd: dir, input: "/handoff\n/continue\n/continue confirm\n/exit\n" });
-  assert.match(second.stdout, /Make the chatbot answer varied questions/);
-  assert.equal(second.code, 0, second.stderr);
-  assert.match(second.stdout, /continued/);
-  assert.equal(server.requests.length, 2);
-  for (const text of [initial, middle, latest]) assert.ok(server.requests[1].body.messages.some((m) => m.content?.includes(text)));
+  assert.equal(records.length, 1);
+  const record = await store.load(id);
+  for (const text of [initial, middle, latest]) assert.ok(record.state.messages.some((message) => message.content === text));
+
 });
 
 test("chat shows todo progress and preserves it through compaction, restart, and /new", async (t) => {
@@ -2340,4 +2331,53 @@ test("interactive /steer queues direction while the model is responding", { skip
   assert.equal(await exited, 0, output);
   await assert.rejects(fs.access(path.join(dir, "stale.txt")), { code: "ENOENT" });
   assert.ok(server.requests[1].body.messages.some((m) => m.role === "user" && m.content === "Do not write files."));
+});
+
+test("automatic compaction preserves the original session and latest tool result", async (t) => {
+  const dir = await makeTempDir(t);
+  const sessions = path.join(dir, "sessions");
+  const content = "x".repeat(8000);
+  await fs.writeFile(path.join(dir, "large.txt"), content);
+  let turn = 0;
+  const server = await startMockLlm((body) => {
+    if (body.messages[0]?.content?.startsWith("Summarize the following conversation")) return textResponse("Previous work summarized.");
+    if (body.messages.some((m) => m.role === "tool")) {
+      assert.equal(body.messages.find((m) => m.role === "tool").content, content);
+      return textResponse("complete");
+    }
+    if (turn++ === 0) return textResponse("old ".repeat(750));
+    return toolCallsResponse([{ id: "read", name: "read_file", arguments: { path: "large.txt", offset: 1, limit: 1 } }]);
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, contextLimit: 3000, autoCompact: { enabled: true, thresholdPercent: 90 }, session: { dir: sessions, keep: 3 }, subagent: { delegateReads: false }, projectMap: { enabled: false }, cache: { enabled: false } }));
+  const result = await runCli(["--chat", "--no-stream"], { cwd: dir, input: "first\nread now\n/exit\n" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /Automatically compacted into session/);
+  assert.match(result.stdout, /complete/);
+  const files = (await fs.readdir(path.join(sessions, (await fs.readdir(sessions))[0]))).filter((f) => f.endsWith(".json"));
+  assert.equal(files.length, 2);
+  const records = await Promise.all(files.map(async (f) => JSON.parse(await fs.readFile(path.join(sessions, (await fs.readdir(sessions))[0], f), "utf8"))));
+  assert.ok(records.some((r) => r.state.compactionGoals));
+  assert.ok(records.every((r) => r.state.messages.some((m) => m.role === "tool" && m.content === content)));
+});
+
+test("CLI exposes complete successful and failed tool results in normal and verbose modes", async (t) => {
+  const dir = await makeTempDir(t);
+  const content = `${"a".repeat(3000)}-VISIBLE-END`;
+  await fs.writeFile(path.join(dir, "long.txt"), content);
+  const server = await startMockLlm((body) => {
+    if (!body.messages.some((message) => message.role === "tool")) return toolCallsResponse([
+      { id: "one", name: "read_file", arguments: { path: "long.txt", offset: 1, limit: 1 } },
+      { id: "two", name: "read_file", arguments: { path: "missing.txt" } },
+    ]);
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { enabled: false } }));
+  for (const args of [["--once", "go"], ["--once", "--verbose", "go"]]) {
+    const result = await runCli(args, { cwd: dir });
+    assert.equal(result.code, 0, result.stderr);
+    assert.ok(result.stderr.includes(content));
+    assert.ok(result.stderr.includes("Error: File not found: missing.txt"));
+  }
 });

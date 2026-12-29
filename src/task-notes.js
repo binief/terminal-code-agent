@@ -7,8 +7,6 @@ import { ToolError } from "./errors.js";
 export const MAX_TASK_NOTES_BYTES = 6000; // Default, kept for existing callers.
 export const MIN_CONFIG_TASK_NOTES_BYTES = 256;
 export const MAX_CONFIG_TASK_NOTES_BYTES = 65536;
-// Includes JSON escaping for two maximum-sized notes plus bounded evidence.
-export const MAX_PENDING_TASK_NOTES_BYTES = 1_000_000;
 
 // Notes are independent of both the report cache and the existing checkpoint.
 export function createTaskNotesStore(workspace, env = process.env, sessionId = randomUUID(), { maxBytes = MAX_TASK_NOTES_BYTES } = {}) {
@@ -53,7 +51,6 @@ export function createTaskNotesStore(workspace, env = process.env, sessionId = r
     let handle;
     try {
       handle = await fs.open(pendingFile, "r");
-      if ((await handle.stat()).size > MAX_PENDING_TASK_NOTES_BYTES) throw new Error("Pending notes are too large; review the pending file manually.");
       const value = JSON.parse(await handle.readFile("utf8"));
       if (!value || value.version !== 1 || typeof value.task !== "string" || typeof value.evidence !== "string" || !Number.isInteger(value.count) || value.count < 1 || (value.prepared !== null && typeof value.prepared !== "string") || (value.base !== null && typeof value.base !== "string")) throw new Error("Invalid pending notes; review the pending file manually.");
       return value;
@@ -64,7 +61,6 @@ export function createTaskNotesStore(workspace, env = process.env, sessionId = r
     file, pendingFile, maxBytes, read, update, readPending,
     writePending(value) {
       const data = JSON.stringify(value);
-      if (Buffer.byteLength(data, "utf8") > MAX_PENDING_TASK_NOTES_BYTES) throw new ToolError("Pending notes exceed the storage limit.");
       return serial(() => atomicWrite(pendingFile, data));
     },
     clearPending() { return serial(() => fs.rm(pendingFile, { force: true })); },
