@@ -72,10 +72,10 @@ function describe(tool, config) {
       return tool.delegated === true
         ? `Read files in the workspace (${ONLY("read files", "cat, type, sed -n or scripts")}). ` +
             "Either pass offset and limit to get exactly those lines of one file, or a purpose: a reader returns only what matters for it, " +
-            "with line numbers, without the file entering your context. Never ask for the same file and purpose twice, and do not re-read lines you already have."
+            "with line numbers, without the file entering your context. Never ask for the same file and purpose twice; exact ranges return all requested lines."
         : `Read a text file in the workspace (${ONLY("read files", "cat, type, sed -n or scripts")}). ` +
             "Omit offset and limit to read the whole file; pass both to get exactly those lines. " +
-            "Read each file once and do not re-read lines you already have; if a result ends with a continuation marker, continue from the offset it names.";
+            "An oversized open-ended read fails without partial content; retry with offset and limit. Explicit ranges include overlapping lines.";
     case "create_or_edit_file":
       return (
         `Create or change a file in the workspace (${ONLY("write files", "echo, sed -i or scripts")}). ` +

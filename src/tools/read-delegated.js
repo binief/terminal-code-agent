@@ -1,8 +1,8 @@
 import { ToolError } from "../errors.js";
 import { estimateTokens, CHARS_PER_TOKEN } from "../context.js";
-import { coverageNote, formatReadOutput, loadTextFile } from "./file-tools.js";
-import { coveredReadMessage, fileVersionKey, formatRanges } from "../read-coverage.js";
-import { relativeToWorkspace, resolveWorkspacePath, truncateOutput } from "./paths.js";
+import { formatReadOutput, loadTextFile } from "./file-tools.js";
+import { fileVersionKey } from "../read-coverage.js";
+import { relativeToWorkspace, resolveWorkspacePath } from "./paths.js";
 
 const MAX_PATHS = 8;
 // Tokens kept free in a reader subagent's context for its answer and for
@@ -231,7 +231,7 @@ export function createDelegatedReadFileTool({ config, readWithSubagent, reportCa
         .map((part, i) => `### lines ${chunks[i].first}-${chunks[i].last}\n${(part ?? "").trim() || "(no output)"}`)
         .join("\n\n");
     }
-    report = truncateOutput(report, maxReportChars).text;
+    if (report.length > maxReportChars) throw new ToolError(`Reader report exceeds its ${maxReportChars}-character limit; no report was returned. Use read_file with offset and limit or ask a narrower question.`);
 
     if (!reports.has(absolutePath)) reports.set(absolutePath, new Map());
     reports.get(absolutePath).set(purpose, { mtimeMs: file.mtimeMs, size: file.size, report });
@@ -246,7 +246,7 @@ export function createDelegatedReadFileTool({ config, readWithSubagent, reportCa
   /**
    * Exact line range, read directly (no subagent): the caller said precisely
    * which lines it needs, so it gets them verbatim and untruncated. Only an
-   * open-ended range (offset without limit) is capped with a continue marker.
+   * open-ended range (offset without limit) is rejected if it exceeds the output budget.
    */
   async function readRange(rawPath, offsetRaw, limitRaw, { coverage = null, callId } = {}) {
     if (offsetRaw !== undefined && (!Number.isInteger(offsetRaw) || offsetRaw < 1)) {
@@ -270,33 +270,11 @@ export function createDelegatedReadFileTool({ config, readWithSubagent, reportCa
     const fileKey = fileVersionKey(absolutePath, file);
     const header = (a, b) => `${relPath}: lines ${a}-${b} of ${file.totalLines}`;
 
-    if (coverage && limitRaw !== undefined) {
-      // Exact range: refuse what the model already has, omit the seen part
-      // of a partial overlap, and show the coverage picture.
+    let repeated = false;
+    if (coverage && limitRaw !== undefined && end > start) {
       const plan = coverage.plan(fileKey, start + 1, end);
-      if (plan.seen.length > 0 && coverage.takeEditRecovery(fileKey, start + 1, end)) {
-        coverage.record({ fileKey, first: start + 1, last: end, callId });
-        return `${header(start + 1, end)}\n${file.lines.slice(start, end).join("\n")}\n\n[One-time re-read after an exact-match edit failure; copy the exact text before retrying.]`;
-      }
-      if (plan.fresh.length === 0) {
-        const refusals = coverage.refused(fileKey);
-        throw new ToolError(coveredReadMessage({ relPath, first: start + 1, last: end, shown: plan.shown, refusals }) + coverage.editRecoveryHint(fileKey), {
-          code: "repeat",
-        });
-      }
-      const pieces = [];
-      const all = [...plan.fresh.map((r) => ({ r, fresh: true })), ...plan.seen.map((r) => ({ r, fresh: false }))].sort(
-        (a, b) => a.r[0] - b.r[0],
-      );
-      for (const { r, fresh } of all) {
-        if (fresh) {
-          pieces.push(`${header(r[0], r[1])}\n${file.lines.slice(r[0] - 1, r[1]).join("\n")}`);
-          coverage.record({ fileKey, first: r[0], last: r[1], callId });
-        } else {
-          pieces.push(`[lines ${formatRanges([r])} omitted: already returned earlier in this conversation]`);
-        }
-      }
-      return pieces.join("\n") + coverageNote(coverage.ranges(fileKey), start + 1, end) + coverage.editRecoveryHint(fileKey);
+      repeated = plan.fresh.length === 0;
+      if (plan.seen.length > 0) coverage.takeEditRecovery(fileKey, start + 1, end);
     }
 
     const lines = file.lines.slice(start, end);
@@ -306,11 +284,8 @@ export function createDelegatedReadFileTool({ config, readWithSubagent, reportCa
       maxChars: limitRaw !== undefined ? Infinity : config.maxToolOutputChars,
     });
     const last = start + formatted.lines;
-    let note = "";
-    if (coverage && formatted.lines > 0 && !formatted.clipped) {
-      coverage.record({ fileKey, first: start + 1, last, callId });
-      note = coverageNote(coverage.ranges(fileKey), start + 1, last);
-    }
+    if (coverage && formatted.lines > 0) coverage.record({ fileKey, first: start + 1, last, callId });
+    const note = repeated ? "\n\n[read_file: requested lines were returned earlier; reassess if repeated reads are not helping.]" : "";
     return `${header(start + 1, last)}\n${formatted.text}${note}`;
   }
 
@@ -327,8 +302,7 @@ export function createDelegatedReadFileTool({ config, readWithSubagent, reportCa
       "line numbers, so the file does not enter your context. State the purpose precisely: a question to answer, the symbols " +
       "or sections to extract, or \"the exact text of X verbatim\" when you intend to edit it, so old_text matches. " +
       "Pass `paths` to read several files for the same purpose in parallel. Each file is read once per purpose: never ask " +
-      "for the same file with the same purpose twice — reuse the earlier result — and do not re-read line ranges you have seen: " +
-      "a range already returned in this conversation is refused (it is still in your context), and a partly overlapping range returns only the new lines.",
+      "for the same file with the same purpose twice — reuse the earlier result. Exact range reads always return every requested line, including overlaps.",
     parameters: {
       type: "object",
       properties: {
@@ -394,7 +368,12 @@ export function createDelegatedReadFileTool({ config, readWithSubagent, reportCa
           ? `## ${outcome.relPath} (${outcome.totalLines} lines)\n${outcome.report}`
           : `## ${outcome.relPath} (failed)\n${outcome.error}`,
       );
-      return truncateOutput(sections.join("\n\n"), config.maxToolOutputChars).text;
+      const joined = sections.join("\n\n");
+      if (joined.length > config.maxToolOutputChars) {
+        for (const p of unique) reports.get(resolveWorkspacePath(config.workspace, p, "path"))?.delete(purpose);
+        throw new ToolError(`Reader reports exceed maxToolOutputChars (${config.maxToolOutputChars}); no reports were returned. Read fewer files or use offset and limit.`);
+      }
+      return joined;
     },
   };
 }
