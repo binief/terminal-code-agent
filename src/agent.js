@@ -7,6 +7,7 @@ import { createTools, runTool, toOpenAiTools } from "./tools/index.js";
 import { createProcessManager } from "./tools/process-manager.js";
 import { validateTodos, formatTodos } from "./tools/todo.js";
 import { createCallLedger } from "./loop-guard.js";
+import { commandPolicyGuidance, shellEnvironmentGuidance } from "./command-policy.js";
 import { summarizeToolCall } from "./format.js";
 import { createReadCoverage, formatRanges, mergeRanges } from "./read-coverage.js";
 import { createPermissions, deniedMessage } from "./permissions.js";
@@ -1076,6 +1077,7 @@ export class Agent {
       const baseMessages = this.messages;
 
       let requestMessages = [...baseMessages];
+      requestMessages.push({ role: "system", content: `${shellEnvironmentGuidance()} ${commandPolicyGuidance(this.config.commandPolicy)}`.trim() });
       if (todoNote) requestMessages.push(todoNote);
       if (statusNote) requestMessages.push(statusNote);
       if (findingsNote) requestMessages.push(findingsNote);

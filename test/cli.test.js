@@ -235,11 +235,11 @@ test("CLI --chat keeps the session open for continuous multi-turn chats", async 
 
   // Each request carries the accumulating conversation.
   assert.deepEqual(
-    server.requests[1].body.messages.map((m) => m.content),
+    server.requests[1].body.messages.filter((m) => m.role !== "system").map((m) => m.content),
     ["first task", "reply 1", "second message"],
   );
   assert.deepEqual(
-    server.requests[2].body.messages.map((m) => m.content),
+    server.requests[2].body.messages.filter((m) => m.role !== "system").map((m) => m.content),
     ["first task", "reply 1", "second message", "reply 2", "third message"],
   );
 });
@@ -270,7 +270,7 @@ test("CLI chat mode supports /new, /help, unknown commands, and continues after 
 
   // "broken turn" failed; /new cleared history; the reset request starts fresh.
   const afterReset = server.requests.at(-1).body.messages;
-  assert.deepEqual(afterReset, [{ role: "user", content: "after reset" }]);
+  assert.deepEqual(afterReset.filter((m) => m.role !== "system"), [{ role: "user", content: "after reset" }]);
 });
 
 test("CLI chat mode resumes an interrupted or failed task with /continue", async (t) => {
@@ -320,7 +320,7 @@ test("CLI chat mode with a task argument runs the task then reads follow-ups", a
   assert.match(result.stdout, /turn 1/);
   assert.match(result.stdout, /turn 2/);
   assert.deepEqual(
-    server.requests[1].body.messages.map((m) => m.content),
+    server.requests[1].body.messages.filter((m) => m.role !== "system").map((m) => m.content),
     ["initial task", "turn 1", "follow up"],
   );
 
@@ -529,8 +529,9 @@ test("CLI /delegate, --delegate and /tools make subagent use explicit and visibl
   // already contained the delegation call and reports.
   const mainRequests = server.requests.filter((r) => r.body.messages.some((m) => m.role === "tool"));
   assert.equal(mainRequests.length, 2);
-  assert.equal(mainRequests[0].body.messages[0].content, "SUB one | SUB two");
-  assert.equal(mainRequests[0].body.messages[1].tool_calls[0].function.name, "delegate_to_subagent");
+  const mainHistory = mainRequests[0].body.messages.filter((m) => m.role !== "system");
+  assert.equal(mainHistory[0].content, "SUB one | SUB two");
+  assert.equal(mainHistory[1].tool_calls[0].function.name, "delegate_to_subagent");
 
   // --delegate in single-run mode.
   const once = await runCli(["--once", "--no-stream", "--delegate", "SUB four | SUB five"], { cwd: dir });
@@ -1781,7 +1782,7 @@ test("failed /compact leaves the conversation unchanged", async (t) => {
   assert.equal(result.code, 0, result.stderr);
   assert.match(result.stderr, /Compaction failed:.*current conversation was not changed/);
   const last = server.requests.at(-1).body.messages;
-  assert.deepEqual(last.map((m) => m.content), ["hello", "normal answer", "follow-up"]);
+  assert.deepEqual(last.filter((m) => m.role !== "system").map((m) => m.content), ["hello", "normal answer", "follow-up"]);
 });
 
 test("/compact requires saved sessions and enough retention", async (t) => {

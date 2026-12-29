@@ -112,7 +112,8 @@ test("execute_command enforces the command policy and describes its exclusions",
 
   // Defaults: reads and writes are refused with the right tool named; searches run with a note.
   const strict = await toolsFor();
-  assert.match(strict.description, /NOT for: reading files \(cat, type, head.*— use read_file; writing or editing files .*— use create_or_edit_file; deleting files or directories \(rm, rmdir, del, Remove-Item, find -delete, shutil\.rmtree …\) — use delete_path; searching file contents or names .*— use search; listing directories \(ls, dir, tree, find, Get-ChildItem …\) — use list_files\. Such commands are refused/);
+  assert.match(strict.description, /^Do not use execute_command for reading files \(use read_file\).*listing directories \(use list_files\); classified commands are blocked\./);
+  assert.match(strict.description, /searching files \(use search\); classified commands run with a warning/);
   await assert.rejects(() => strict.execute({ command: "rm -rf app.py" }), /not for deleting files or directories \(app\.py\)\. Use delete_path instead: delete_path \{ path, recursive\? \} removes one file or directory after the user approves it\. \(Blocked by commandPolicy\.deletes: "block"\.\)/);
   assert.equal(await fs.readFile(path.join(workspace, "app.py"), "utf8"), "x = 1\n", "a blocked delete must not touch the file");
   await assert.rejects(() => strict.execute({ command: "ls -la" }), /not for listing directories\. Use list_files instead: list_files \{ path\?, depth\?, glob\? \} returns an indented tree.*Blocked by commandPolicy\.listing: "block"/);
@@ -126,7 +127,7 @@ test("execute_command enforces the command policy and describes its exclusions",
 
   // warn: runs, note appended. allow: silent, description drops the exclusion.
   const lenient = await toolsFor({ fileReads: "warn", fileWrites: "allow", deletes: "allow", search: "allow", listing: "warn" });
-  assert.match(lenient.description, /NOT for: reading files/);
+  assert.match(lenient.description, /Prefer dedicated tools.*reading files \(use read_file\).*run with a warning/);
   assert.ok(!/create_or_edit_file|use search/.test(lenient.description));
   assert.match(await lenient.execute({ command: "ls" }), /^exit_code: 0\nstdout:\napp\.py\n\n\n\[policy note: execute_command is not for listing directories\. Use list_files instead.*commandPolicy\.listing is "warn"\.\]$/);
   assert.ok(!/refused/.test(lenient.description));

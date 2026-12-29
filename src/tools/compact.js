@@ -14,6 +14,8 @@
  * two read_file flavours (direct / delegated) keep their own wording.
  */
 
+import { commandPolicyGuidance } from "../command-policy.js";
+
 const ONLY = (what, never) => `the only way to ${what}; never ${never} through execute_command`;
 
 const PARAM_DESCRIPTIONS = Object.freeze({
@@ -99,20 +101,12 @@ function describe(tool, config) {
         "Dependency and version-control directories are skipped; levels deeper than depth are summarized. Call it once per directory."
       );
     case "execute_command": {
-      const policy = config.commandPolicy ?? {};
-      const notFor = [];
-      if (policy.fileReads !== "allow") notFor.push("reading files (use read_file)");
-      if (policy.fileWrites !== "allow") notFor.push("writing files (use create_or_edit_file)");
-      if (policy.deletes !== "allow") notFor.push("deleting (use delete_path)");
-      if (policy.search !== "allow") notFor.push("searching (use search)");
-      if (policy.listing !== "allow") notFor.push("listing directories (use list_files)");
-      const blocked = Object.values(policy).includes("block");
+      const guidance = commandPolicyGuidance(config.commandPolicy);
       return (
+        (guidance ? `${guidance} ` : "") +
         "Run a shell command in the workspace: tests, builds, linters, git, package managers, scripts. Returns exit code, stdout and stderr; commands are non-interactive and time out." +
         (tool.parameters?.properties?.background ? " For servers set background=true; inspect or stop using manage_process and verify readiness separately." : "") +
-        (notFor.length > 0
-          ? ` Not for ${notFor.join(", ")}${blocked ? "; such commands are refused — use the named tool instead" : ""}. Follow any [policy note], [loop guard] or [hint] in a result.`
-          : "")
+        " Follow any policy note, loop guard or hint in a result."
       );
     }
     case "delegate_to_subagent":

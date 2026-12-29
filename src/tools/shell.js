@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 
 import { ToolError } from "../errors.js";
-import { applyCommandPolicy } from "../command-policy.js";
+import { applyCommandPolicy, commandPolicyGuidance } from "../command-policy.js";
 
 const MAX_TIMEOUT_MS = 600_000;
 
@@ -41,25 +41,24 @@ function killTree(child) {
 
 export function createExecuteCommandTool({ config, delegatedReads = false, processManager = null }) {
   const policy = config.commandPolicy ?? {};
-  const excluded = [];
-  if (policy.fileReads !== "allow") excluded.push("reading files (cat, type, head, tail, sed -n, Get-Content, python -c \"print(open(f).read())\" …) — use read_file");
-  if (policy.fileWrites !== "allow") excluded.push("writing or editing files (echo > f, tee, sed -i, Set-Content, Out-File, python/node one-liners that open files for writing …) — use create_or_edit_file");
-  if (policy.deletes !== "allow") excluded.push("deleting files or directories (rm, rmdir, del, Remove-Item, find -delete, shutil.rmtree …) — use delete_path");
-  if (policy.search !== "allow") excluded.push("searching file contents or names (grep, rg, findstr, Select-String, git grep, find -name …) — use search");
-  if (policy.listing !== "allow") excluded.push("listing directories (ls, dir, tree, find, Get-ChildItem …) — use list_files");
-  const blocked = Object.entries(policy).filter(([, action]) => action === "block").map(([kind]) => kind);
+  const examples = [
+    ["fileReads", "file reads: cat, type, head, tail, sed -n, Get-Content or scripts that print file contents"],
+    ["fileWrites", "file edits: echo redirects, tee, sed -i, Set-Content, Out-File or scripts writing files"],
+    ["deletes", "deletions: rm, rmdir, del, Remove-Item, find -delete or shutil.rmtree"],
+    ["search", "searches: grep, rg, findstr, Select-String, git grep or find -name"],
+    ["listing", "directory listings: ls, dir, tree, find or Get-ChildItem"],
+  ].filter(([key]) => policy[key] === "block" || policy[key] === "warn").map(([, example]) => example);
   return {
     name: "execute_command",
     parallelSafe: false,
     description:
+      (commandPolicyGuidance(policy) ? `${commandPolicyGuidance(policy)} ` : "") +
       "Execute a shell command in the workspace directory: run tests, builds, linters, formatters, git, package managers, " +
       "scripts, and other programs. Returns exit code, stdout, and stderr. Commands are non-interactive and time out after " +
       "the configured limit." +
       (processManager ? " For a long-running server, set background=true and use manage_process to inspect logs or stop it; do not use shell background operators. A running process is not necessarily ready: check its API separately." : "") +
-      (excluded.length > 0
-        ? ` NOT for: ${excluded.join("; ")}.${blocked.length > 0 ? " Such commands are refused; when that happens, do the same thing with the named tool instead of rephrasing the command." : ""}` +
-          " If a result ends with a [policy note: …], [loop guard: …] or [hint: …], follow it."
-        : ""),
+      (examples.length ? ` Examples of classified operations include ${examples.join("; ")}.` : "") +
+      " Follow any policy note, loop guard, or hint in a result.",
     parameters: {
       type: "object",
       properties: {
