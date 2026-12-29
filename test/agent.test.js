@@ -2508,3 +2508,170 @@ test("provider overflow recovery stops without saving if summary fails", async (
   assert.deepEqual(agent.exportState().messages.slice(0, 2), history);
   assert.equal(server.requests.length, 2);
 });
+
+test("append-only context preserves prior request messages across tool calls and restored sessions", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) return toolCallsResponse([{ id: "todo1", name: "update_todos", arguments: { todos: [{ task: "Inspect", status: "in_progress" }] } }]);
+    if (index === 1) return toolCallsResponse([{ id: "todo2", name: "update_todos", arguments: { todos: [{ task: "Inspect", status: "done" }] } }]);
+    return textResponse(`answer ${index}`);
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { appendOnlyContext: true, subagent: { enabled: false } }, dir);
+  const agent = createAgent({ config });
+  assert.equal(await agent.run("Inspect"), "answer 2");
+  const requests = server.requests.map((entry) => entry.body);
+  for (let i = 1; i < requests.length; i++) {
+    assert.deepEqual(requests[i].tools, requests[0].tools);
+    assert.deepEqual(requests[i].messages.slice(0, requests[i - 1].messages.length), requests[i - 1].messages);
+  }
+  assert.match(requests[1].messages.at(-1).content, /\[in_progress\] Inspect/);
+  assert.match(requests[2].messages.at(-1).content, /\[done\] Inspect/);
+  for (const body of requests) {
+    for (let i = 0; i < body.messages.length; i++) {
+      if (body.messages[i].role === "assistant" && body.messages[i].tool_calls) {
+        assert.equal(body.messages[i + 1]?.role, "tool");
+      }
+    }
+  }
+  const state = agent.exportState();
+  assert.ok(state.appendContext);
+  const restored = createAgent({ config });
+  restored.importState(JSON.parse(JSON.stringify(state)));
+  assert.equal(await restored.run("What next?"), "answer 3");
+  const next = server.requests.at(-1).body;
+  assert.deepEqual(next.messages.slice(0, requests[2].messages.length), requests[2].messages);
+  assert.deepEqual(next.tools, requests[2].tools);
+  assert.ok(next.messages.some((m) => m.role === "user" && m.content === "What next?"));
+});
+
+test("append-only mode starts a new lineage if instructions change on restore", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "rules.md"), "FIRST RULE");
+  const server = await startMockLlm(() => textResponse("ok"));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { instructions: ["rules.md"], appendOnlyContext: true, subagent: { enabled: false } }, dir);
+  const agent = createAgent({ config });
+  await agent.run("first");
+  const saved = agent.exportState();
+  await fs.writeFile(path.join(dir, "rules.md"), "SECOND RULE");
+  const changed = createAgent({ config: await makeConfig(t, server.url, { instructions: ["rules.md"], appendOnlyContext: true, subagent: { enabled: false } }, dir) });
+  changed.importState(saved);
+  await changed.run("second");
+  assert.match(server.requests[1].body.messages[0].content, /SECOND RULE/);
+  assert.ok(!server.requests[1].body.messages[0].content.includes("FIRST RULE"));
+  assert.ok(server.requests[1].body.messages.some((m) => m.role === "user" && m.content === "first"));
+});
+
+test("appendOnlyContext is opt-in and validates its type", async (t) => {
+  const config = await makeConfig(t, "http://127.0.0.1:1");
+  assert.equal(config.appendOnlyContext, false);
+  await assert.rejects(makeConfig(t, "http://127.0.0.1:1", { appendOnlyContext: "yes" }), /appendOnlyContext must be a boolean/);
+});
+
+test("append-only context retains interrupted-request notes when resuming", async (t) => {
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) return toolCallsResponse([{ id: "search1", name: "search", arguments: { pattern: "missing" } }]);
+    if (index === 1) return { status: 500, body: { error: "temporary failure" } };
+    return textResponse("resumed");
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { appendOnlyContext: true, subagent: { enabled: false }, llm: { url: server.url, model: "m", maxRetries: 0 } });
+  const agent = createAgent({ config });
+  await assert.rejects(agent.run("find missing"), /HTTP 500/);
+  assert.equal(await agent.continueRun(), "resumed");
+  const before = server.requests[1].body.messages;
+  const after = server.requests[2].body.messages;
+  assert.deepEqual(after.slice(0, before.length), before);
+  assert.match(after.at(-1).content, /previous run was interrupted or failed/);
+  const callIndex = after.findIndex((m) => m.role === "assistant" && m.tool_calls);
+  assert.equal(after[callIndex + 1].role, "tool");
+});
+
+test("append-only context recovery includes note snapshots in the complete compaction source", async (t) => {
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) return { status: 400, body: { error: { message: "request exceeds the context window" } } };
+    if (index === 1) {
+      assert.match(body.messages[1].content, /Current harness state snapshot/);
+      return textResponse("Summarized work");
+    }
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { appendOnlyContext: true, contextLimit: 50000, autoCompact: { enabled: true }, subagent: { enabled: false } });
+  const agent = createAgent({ config });
+  agent.importState({ messages: [{ role: "user", content: "original" }, { role: "assistant", content: "prior ".repeat(500) }] });
+  let saved;
+  assert.equal(await agent.run("continue", { saveCompaction: async (snapshots) => { saved = snapshots; return "new-session"; } }), "done");
+  assert.ok(saved.original.appendContext.messages.some((m) => m.content?.includes("Current harness state snapshot")));
+  assert.equal(saved.compacted.appendContext, undefined);
+});
+
+test("append-only streaming keeps prefix while a refreshed project map changes", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "first.txt"), "first");
+  const server = await startMockLlm(() => ({ sse: sseTextEvents("done") }));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { appendOnlyContext: true, projectMap: { enabled: true }, subagent: { enabled: false } }, dir);
+  const agent = createAgent({ config });
+  assert.equal(await agent.run("first", { stream: true }), "done");
+  await fs.writeFile(path.join(dir, "second.txt"), "second");
+  assert.equal(await agent.run("second", { stream: true }), "done");
+  const first = server.requests[0].body.messages;
+  const second = server.requests[1].body.messages;
+  assert.deepEqual(second.slice(0, first.length), first);
+  assert.match(second.at(-1).content, /second\.txt/);
+  assert.match(second.at(-1).content, /supersedes older maps/);
+});
+
+test("append-only context starts a new lineage on tool schema change", async (t) => {
+  const server = await startMockLlm(() => textResponse("ok"));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { appendOnlyContext: true, subagent: { enabled: false } });
+  const agent = createAgent({ config });
+  await agent.run("first");
+  const old = server.requests[0].body.messages;
+  agent.openAiTools[0].function.description += " Changed schema.";
+  await agent.run("second");
+  const next = server.requests[1].body.messages;
+  assert.deepEqual(next.slice(0, old.length), old);
+  assert.notDeepEqual(server.requests[1].body.tools, server.requests[0].body.tools);
+  assert.ok(next.some((m) => m.role === "user" && m.content === "first"));
+  assert.ok(next.some((m) => m.role === "user" && m.content === "second"));
+});
+
+test("new sessions never reuse a prior append-only request lineage", async (t) => {
+  const server = await startMockLlm(() => textResponse("answer"));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { appendOnlyContext: true, subagent: { enabled: false } });
+  const agent = createAgent({ config });
+  await agent.run("same task");
+  await agent.run("private follow-up");
+  agent.reset();
+  await agent.run("same task");
+  assert.ok(!JSON.stringify(server.requests[2].body.messages).includes("private follow-up"));
+  assert.equal(server.requests[2].body.messages.filter((m) => m.role === "user").length, 1);
+});
+
+test("append-only snapshots preserve required task-notes workflow", async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "a.txt"), "alpha\n");
+  const server = await startMockLlm((body, index) => {
+    if (index === 0) return toolCallsResponse([{ id: "read", name: "read_file", arguments: { path: "a.txt" } }]);
+    if (index === 1) {
+      assert.match(body.messages.at(-1).content, /notes update is required/);
+      return toolCallsResponse([{ id: "note", name: "update_task_notes", arguments: { action: "append", content: "a.txt contains alpha" } }]);
+    }
+    return textResponse("done");
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { appendOnlyContext: true, taskNotes: { enabled: true }, subagent: { enabled: false } }, dir);
+  const agent = createAgent({ config });
+  t.after(() => fs.rm(path.dirname(agent.taskNotes.file), { recursive: true, force: true }));
+  assert.equal(await agent.run("inspect"), "done");
+  assert.match(await agent.taskNotes.read(), /a\.txt contains alpha/);
+  const requests = server.requests.map((entry) => entry.body.messages);
+  assert.deepEqual(requests[1].slice(0, requests[0].length), requests[0]);
+  assert.deepEqual(requests[2].slice(0, requests[1].length), requests[1]);
+  assert.match(requests[2].at(-1).content, /supersedes previous snapshots/);
+});
