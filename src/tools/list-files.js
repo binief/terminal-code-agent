@@ -3,7 +3,7 @@ import path from "node:path";
 
 import { ToolError } from "../errors.js";
 import { matchGlob } from "./search.js";
-import { relativeToWorkspace, resolveWorkspacePath, truncateOutput } from "./paths.js";
+import { relativeToWorkspace, resolveWorkspacePath } from "./paths.js";
 
 /**
  * Directories that are never descended into: version control metadata,
@@ -36,8 +36,6 @@ export const DEFAULT_SKIP_DIRS = Object.freeze([
 
 const DEFAULT_DEPTH = 2;
 const MAX_DEPTH = 32;
-const DEFAULT_MAX_ENTRIES = 300;
-const MAX_ENTRIES = 5_000;
 
 function formatSize(bytes) {
   if (!Number.isFinite(bytes)) return "";
@@ -174,8 +172,7 @@ export function createListFilesTool({ config, permissions = null }) {
         maxEntries: {
           type: "integer",
           minimum: 1,
-          maximum: MAX_ENTRIES,
-          description: `Maximum number of lines to return (default ${DEFAULT_MAX_ENTRIES}).`,
+          description: "Optional maximum number of lines to return; omit for all entries within the selected depth.",
         },
       },
       required: [],
@@ -187,9 +184,9 @@ export function createListFilesTool({ config, permissions = null }) {
       if (!Number.isInteger(maxDepth) || maxDepth < 1 || maxDepth > MAX_DEPTH) {
         throw new ToolError(`Invalid depth: expected an integer between 1 and ${MAX_DEPTH}.`);
       }
-      const maxEntries = input.maxEntries === undefined ? DEFAULT_MAX_ENTRIES : input.maxEntries;
-      if (!Number.isInteger(maxEntries) || maxEntries < 1 || maxEntries > MAX_ENTRIES) {
-        throw new ToolError(`Invalid maxEntries: expected an integer between 1 and ${MAX_ENTRIES}.`);
+      const maxEntries = input.maxEntries === undefined ? Infinity : input.maxEntries;
+      if (maxEntries !== Infinity && (!Number.isSafeInteger(maxEntries) || maxEntries < 1)) {
+        throw new ToolError("Invalid maxEntries: expected a positive safe integer.");
       }
       if (input.glob !== undefined && (typeof input.glob !== "string" || input.glob.length === 0)) {
         throw new ToolError("Invalid glob: expected a non-empty string.");
@@ -237,7 +234,7 @@ export function createListFilesTool({ config, permissions = null }) {
         body += `\n… (listing stopped at ${maxEntries} entries; narrow with path, glob or depth, or raise maxEntries)`;
       }
       if (lines.length === 0) body = input.glob ? "(no files match)" : "(empty directory)";
-      return truncateOutput(`${header}\n${body}`, config.maxToolOutputChars).text;
+      return `${header}\n${body}`;
     },
   };
 }

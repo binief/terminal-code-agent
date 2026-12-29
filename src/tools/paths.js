@@ -37,17 +37,7 @@ export function relativeToWorkspace(workspace, absolutePath) {
   return (rel || ".").split(path.sep).join("/");
 }
 
-/**
- * Truncate a tool output string to the configured limit.
- * @param {string} text
- * @param {number} maxChars
- * @returns {{ text: string, truncated: boolean }}
- */
-export function truncateOutput(text, maxChars) {
-  if (typeof text !== "string") text = String(text ?? "");
-  if (!Number.isInteger(maxChars) || maxChars <= 0 || text.length <= maxChars) {
-    return { text, truncated: false };
-  }
-  const marker = `\n…[output truncated: ${text.length} characters total, showing first ${maxChars}]`;
-  return { text: text.slice(0, maxChars) + marker, truncated: true };
+/** Compatibility helper: tool outputs are returned in full. */
+export function truncateOutput(text) {
+  return { text: typeof text === "string" ? text : String(text ?? ""), truncated: false };
 }

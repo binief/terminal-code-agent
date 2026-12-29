@@ -9,7 +9,7 @@ import { loadConfig, parseShowLines } from "../src/config.js";
 import { createAgent } from "../src/agent.js";
 import { formatTodos } from "../src/tools/todo.js";
 import { ConfigError, LlmError, AgentError, ApprovalInterruptedError } from "../src/errors.js";
-import { summarizeToolCall, summarizeToolError } from "../src/format.js";
+import { summarizeToolCall } from "../src/format.js";
 import { createMarkdownStream, renderMarkdown } from "../src/markdown.js";
 import { clearCacheDir, inspectCacheDir } from "../src/report-cache.js";
 import { assertCacheSeparate } from "../src/task-status.js";
@@ -71,8 +71,7 @@ function printUsage(stream) {
       "                         or the TERMINAL_CODE_AGENT_CONFIG environment variable)",
       "  -w, --workspace <dir>  Override the workspace directory from the config",
       "  -v, --verbose          Print full tool arguments/results, LLM requests and progress events to stderr",
-      "      --sub-lines <n|all>  Lines of each subagent thinking/answer block to show in the chat view before the rest is",
-      "                         summarized (default: \"subagent.showLines\" in config, 20); \"all\" shows every line",
+      "      --sub-lines <n|all>  Accepted for compatibility; subagent output is always shown in full",
       "  -s, --stream           Stream the model's response as it is generated (default: from llm.stream)",
       "      --no-stream        Wait for the full response instead of streaming",
       "      --no-thinking      Hide the model's thinking (reasoning) blocks; they are shown by default",
@@ -696,6 +695,8 @@ function colorVerboseLine(line, c) {
 function formatEvent(event) {
   const tag = event.subagentId ? ` [${event.subagentId}]` : "";
   switch (event.type) {
+    case "auto_compact_start":
+      return `[context] auto-compacting at ~${event.tokens}/${event.contextLimit} estimated tokens`;
     case "context_trimmed":
       return `[context]${tag} trimmed ${event.dropped} message(s)${event.truncated ? " and truncated content" : ""}; ~${event.tokens}/${event.contextLimit} tokens`;
     case "llm_request":
@@ -713,7 +714,7 @@ function formatEvent(event) {
     case "tool_call":
       return `[tool]${tag} ${event.name} ${JSON.stringify(event.arguments)}`;
     case "tool_result":
-      return `[tool]${tag} ${event.name} ${event.ok ? "ok" : "error"} (${event.output.length} chars)`;
+      return `[tool]${tag} ${event.name} ${event.ok ? "ok" : "error"} (${event.output.length} chars)\n${event.output}`;
     case "project_map":
       return event.ok
         ? `[map] project map pinned: ~${event.tokens} tokens, depth ${event.depth}, ${event.files} files, ${event.dirs} directories${event.truncated ? " (truncated)" : ""}${event.changed ? "" : " (unchanged)"}`
@@ -824,7 +825,6 @@ function handleEvent(event, { verbose, output, session }) {
     // subagent id, like their tool lines.
     // Same prefix as the subagent's tool lines: indent + rail + id.
     const prefix = subagentPrefix(event, output);
-    const cap = verbose ? Infinity : session.subLines;
     const kind = event.type === "llm_thinking" ? "thinking" : "answer";
     const live = session.subStreams.get(subagentStreamKey(event, kind));
     if (live) {
@@ -832,10 +832,10 @@ function handleEvent(event, { verbose, output, session }) {
       if (!live.done) live.finish();
       session.subStreams.delete(subagentStreamKey(event, kind));
     } else if (event.type === "llm_thinking") {
-      if (session.thinking) printSubagentBlock(output, prefix, event.content, { kind: "thinking", cap });
+      if (session.thinking) printSubagentBlock(output, prefix, event.content, { kind: "thinking" });
     } else {
-      const text = (event.content ?? "").trim();
-      if (text.length > 0) printSubagentBlock(output, prefix, text, { kind: "answer", cap });
+      const text = event.content ?? "";
+      if (text.length > 0) printSubagentBlock(output, prefix, text, { kind: "answer" });
     }
     if (!verbose) return;
   }
@@ -894,9 +894,7 @@ function handleEvent(event, { verbose, output, session }) {
       break;
     }
     case "tool_result":
-      if (!event.ok) {
-        output.statusLine(`${c.rail(`${subIndent}${rail}`)}${c.error(`  ✗ ${summarizeToolError(event.output)}`)}`);
-      }
+      output.statusLine(`${railPrefix}${event.ok ? `  ✓ ${event.name} result:` : c.error(`  ✗ ${event.name} result:`)}\n${event.output}`);
       break;
     case "tool_call_repaired":
       // The model's tool call needed fixing (name alias, malformed JSON):
@@ -942,22 +940,6 @@ function clip(text, max = 80) {
   return clean.length <= max ? clean : `${clean.slice(0, max - 1)}…`;
 }
 
-// Lines of a subagent's thinking/answer block shown in normal mode (the rest
-// is summarized) when neither `subagent.showLines` nor --sub-lines is set;
-// --verbose always shows every line.
-const SUBAGENT_BLOCK_LINES = 20;
-// Note appended after a capped block, with the hidden-line count.
-const moreLinesNote = (hidden) =>
-  `… (${hidden} more line${hidden === 1 ? "" : "s"}; --sub-lines all or "subagent.showLines": "all" shows all)`;
-/** Numeric line cap from the resolved setting (`"all"` = unlimited). */
-function subagentBlockCap(showLines) {
-  if (showLines === "all") return Infinity;
-  return Number.isInteger(showLines) && showLines >= 1 ? showLines : SUBAGENT_BLOCK_LINES;
-}
-// A streamed subagent line longer than this is flushed early (at a word
-// boundary) so a long paragraph still appears progressively.
-const SUBAGENT_LINE_FLUSH_CHARS = 100;
-
 function subagentPrefix(event, output) {
   const depth = event.agentDepth ?? 1;
   return output.c.rail(`${"  ".repeat(Math.max(0, depth - 1))}    │ ${event.subagentId ? `${event.subagentId} ` : ""}`);
@@ -970,9 +952,9 @@ function subagentStreamKey(event, kind) {
 /**
  * Live, line-buffered rendering of one subagent's streamed thinking or
  * answer text for one step. Lines are printed as soon as they are complete
- * (or grow past SUBAGENT_LINE_FLUSH_CHARS), with the same prefixes as the
+ * with the same prefixes as the
  * non-streamed blocks, so concurrent subagents stay readable. `finish()`
- * flushes the partial line and prints the closing `└` / the hidden-lines note.
+ * flushes the partial line and prints the closing `└`.
  */
 function subagentStream(event, { verbose, output, session }) {
   const kind = event.type === "llm_thinking_delta" ? "thinking" : "answer";
@@ -981,11 +963,9 @@ function subagentStream(event, { verbose, output, session }) {
   if (state) return state;
   const c = output.c;
   const prefix = subagentPrefix(event, output);
-  const cap = verbose ? Infinity : session.subLines;
   let buffer = "";
   let started = false;
   let shown = 0;
-  let hidden = 0;
   let md = null; // streaming Markdown renderer feeding the line buffer
   const start = () => {
     if (started) return;
@@ -994,30 +974,18 @@ function subagentStream(event, { verbose, output, session }) {
   };
   const emitLine = (line) => {
     start();
-    if (shown >= cap) {
-      hidden += 1;
-      return;
-    }
     shown += 1;
     if (kind === "thinking") output.statusLine(`${prefix}${c.thinking(`│ ${line}`)}`);
     else output.statusLine(`${prefix}${shown === 1 ? c.bold("▸ ") : "  "}${line}`);
   };
   const pushRaw = (text) => {
     buffer += text.replace(/\r\n?/g, "\n");
-    // Leading blank lines (common before an answer) are not worth a line.
-    if (!started) buffer = buffer.replace(/^\n+/, "");
     let nl;
     while ((nl = buffer.indexOf("\n")) !== -1) {
       emitLine(buffer.slice(0, nl));
       buffer = buffer.slice(nl + 1);
     }
-    if (buffer.length > SUBAGENT_LINE_FLUSH_CHARS) {
-      const cut = buffer.lastIndexOf(" ", SUBAGENT_LINE_FLUSH_CHARS);
-      if (cut > 0) {
-        emitLine(buffer.slice(0, cut));
-        buffer = buffer.slice(cut + 1);
-      }
-    }
+
   };
   state = {
     push(text) {
@@ -1031,16 +999,10 @@ function subagentStream(event, { verbose, output, session }) {
       if (state.done) return;
       state.done = true;
       if (md) md.end();
-      if (buffer.trim().length > 0) emitLine(buffer.trimEnd());
+      if (buffer.length > 0) emitLine(buffer);
       buffer = "";
       if (!started) return;
-      const more = moreLinesNote(hidden);
-      if (kind === "thinking") {
-        if (hidden > 0) output.statusLine(`${prefix}${c.thinking(`│ ${more}`)}`);
-        output.statusLine(`${prefix}${c.thinking("└")}`);
-      } else if (hidden > 0) {
-        output.statusLine(`${prefix}  ${c.rail(more)}`);
-      }
+      if (kind === "thinking") output.statusLine(`${prefix}${c.thinking("└")}`);
     },
   };
   session.subStreams.set(key, state);
@@ -1054,23 +1016,19 @@ function subagentStream(event, { verbose, output, session }) {
  *   │ sub-1 │ The task needs…      │ sub-1   (continuation lines)
  *   │ sub-1 └
  */
-function printSubagentBlock(output, prefix, text, { kind, cap }) {
+function printSubagentBlock(output, prefix, text, { kind }) {
   const c = output.c;
   const rendered = output.renderMarkdown(String(text ?? "").replace(/\r\n?/g, "\n"), { thinking: kind === "thinking" });
   const lines = rendered.split("\n");
   while (lines.length > 0 && lines.at(-1).trim() === "") lines.pop();
-  const shown = lines.slice(0, cap);
-  const hidden = lines.length - shown.length;
-  const more = moreLinesNote(hidden);
+  const shown = lines;
   if (kind === "thinking") {
     output.statusLine(`${prefix}${c.thinking("┌ thinking")}`);
     for (const line of shown) output.statusLine(`${prefix}${c.thinking(`│ ${line}`)}`);
-    if (hidden > 0) output.statusLine(`${prefix}${c.thinking(`│ ${more}`)}`);
     output.statusLine(`${prefix}${c.thinking("└")}`);
     return;
   }
   shown.forEach((line, i) => output.statusLine(`${prefix}${i === 0 ? c.bold("▸ ") : "  "}${line}`));
-  if (hidden > 0) output.statusLine(`${prefix}  ${c.rail(more)}`);
 }
 
 function exitCodeForError(error) {
@@ -1380,6 +1338,37 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
   try {
     const runOptions = { stream: session.stream, signal: controller.signal };
     if (session.store?.enabled) runOptions.checkpoint = (state) => saveSession(agent, session, output, { stateOverride: state });
+    if (agent.config.autoCompact?.enabled && session.store?.enabled && agent.config.session.keep >= 2) {
+      runOptions.saveCompaction = async ({ original, compacted, signal }) => {
+        const store = session.store;
+        if (!store?.enabled) throw new Error("Saved sessions are unavailable for automatic compaction.");
+        const oldId = session.sessionId;
+        const newId = store.newId();
+        const status = await agent.taskStatus?.read();
+        const notes = await agent.taskNotes?.read();
+        const model = agent.config.llm?.model ?? null;
+        await store.save({ id: oldId, state: original, model, createdAt: session.sessionCreatedAt, turns: session.turns });
+        if (signal?.aborted) throw new Error("Automatic compaction cancelled.");
+        compacted.sessionId = newId;
+        const saved = await store.save({ id: newId, state: compacted, model, turns: 0, preserveIds: [oldId] });
+        if (signal?.aborted) { await store.remove(newId); throw new Error("Automatic compaction cancelled."); }
+        session.sessionId = newId;
+        session.sessionCreatedAt = saved.createdAt;
+        session.turns = 0;
+        const keys = ["_checkpointTask", "_checkpointActivities", "_inheritedChecklist", "_inheritedRequest", "_checkpointTodosUpdated"];
+        const checkpoint = Object.fromEntries(keys.map((key) => [key, agent[key]]));
+        agent.setSessionId(newId);
+        Object.assign(agent, checkpoint);
+        try {
+          if (status) await agent.taskStatus.restoreSnapshot(status);
+          if (notes) { await agent.taskNotes.update({ action: "replace", content: notes }); agent._setTaskNotes(notes); }
+        } catch (error) {
+          output.statusLine(`Could not copy session handoff files: ${error.message}. The originals remain in ${oldId}.`);
+        }
+        output.statusLine(`Automatically compacted into session ${newId}; original ${oldId} remains available via /load ${oldId}.`);
+        return newId;
+      };
+    }
     if (delegate) runOptions.delegate = delegate;
     // `text === null` resumes the previous interrupted/failed run (/continue).
     const answer = text === null ? await agent.continueRun(runOptions) : await agent.run(text, runOptions);
@@ -1407,8 +1396,7 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
     if (error?.code === "ERR_AGENT_LOOP" && session.chat) {
       const lastResult = agent.messages.findLast((message) => message.role === "tool");
       if (typeof lastResult?.content === "string") {
-        const tail = lastResult.content.slice(-2000);
-        output.statusLine(`Last tool result${tail.length < lastResult.content.length ? " (last 2000 characters)" : ""}:\n${tail}`);
+        output.statusLine(`Last tool result:\n${lastResult.content}`);
       }
       output.statusLine("Stopped for review. Type a specific instruction to change course, /continue to explicitly retry, or /new to start over.");
     }
@@ -2209,7 +2197,7 @@ async function main() {
     chat: chatMode,
     color,
     thinking: options.thinking,
-    subLines: subagentBlockCap(options.subLines ?? config.subagent?.showLines),
+
     timeoutMs: config.llm.timeoutMs,
     llmLabel: config.llm.model ? `${config.llm.model}` : "LLM",
     deltaStep: null,

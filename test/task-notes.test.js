@@ -82,12 +82,14 @@ test("configured note limit applies to UTF-8 bytes, descriptions, reads, and ses
   assert.throws(() => createTaskNotesStore(workspace, env, "session-a", { maxBytes: 65537 }), /maxBytes/);
 });
 
-test("pending journal supports large escaped notes and remains bounded", async (t) => {
+test("pending journal preserves large escaped notes and complete evidence", async (t) => {
   const { env, workspace } = await fixture(t);
   const store = createTaskNotesStore(workspace, env, "session-a", { maxBytes: 65536 });
   const data = { version: 1, task: "test", evidence: "evidence", count: 1, base: "\u0001".repeat(40000), prepared: "\u0001".repeat(40000) };
   assert.ok(Buffer.byteLength(JSON.stringify(data)) > 200000);
   await store.writePending(data);
   assert.deepEqual(await store.readPending(), data);
-  assert.throws(() => store.writePending({ ...data, evidence: "x".repeat(1_000_001) }), /storage limit/);
+  const large = { ...data, evidence: "x".repeat(1_000_001) + "END" };
+  await store.writePending(large);
+  assert.deepEqual(await store.readPending(), large);
 });

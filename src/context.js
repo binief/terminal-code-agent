@@ -6,13 +6,8 @@
  * rounded up, plus a small fixed overhead per message. The estimate is
  * approximate but conservative enough for budgeting a request.
  *
- * The context limit is applied to the list of messages sent to the LLM:
- *   - system messages are always kept intact;
- *   - the newest non-system "units" (a plain message, or an assistant tool
- *     call message together with its tool results) are kept, oldest first
- *     dropped, until the estimate fits `contextLimit - contextReserveTokens`;
- *   - if even the newest unit does not fit, the largest text content in the
- *     kept messages is truncated until the estimate fits.
+ * The agent sends complete messages or stops when its estimated budget is
+ * exceeded. Automatic compaction is handled explicitly by the agent.
  */
 
 export const CHARS_PER_TOKEN = 4;
@@ -106,220 +101,16 @@ export function truncateUtf8(text, maxBytes) {
   return "";
 }
 
-const TRUNCATION_MARKER = "\n[truncated to fit context limit]";
-
-function truncateContentToBytes(text, maxBytes) {
-  const markerBytes = Buffer.byteLength(TRUNCATION_MARKER, "utf8");
-  if (maxBytes > markerBytes + 1) {
-    return truncateUtf8(text, maxBytes - markerBytes) + TRUNCATION_MARKER;
-  }
-  return truncateUtf8(text, maxBytes);
-}
-
-function groupMessages(messages) {
-  const groups = [];
-  for (let i = 0; i < messages.length; i++) {
-    const message = messages[i];
-    if (message?.role === "assistant" && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
-      const group = [message];
-      while (i + 1 < messages.length && messages[i + 1]?.role === "tool") {
-        i += 1;
-        group.push(messages[i]);
-      }
-      groups.push(group);
-    } else {
-      groups.push([message]);
-    }
-  }
-  return groups;
-}
-
-function groupTokens(group) {
-  return group.reduce((sum, message) => sum + estimateMessageTokens(message), 0);
-}
-
-/** Preserve user messages verbatim, or fail rather than silently lose a requirement. */
-function trimWithUserInstructions(messages, maxTokens) {
-  let systemCount = 0;
-  while (systemCount < messages.length && messages[systemCount]?.role === "system") systemCount += 1;
-  const system = messages.slice(0, systemCount).map((m) => ({ ...m }));
-  const groups = groupMessages(messages.slice(systemCount));
-  const chosen = new Set();
-  for (let i = 0; i < groups.length; i++) {
-    if (groups[i].some((m) => m.role === "user")) chosen.add(i);
-  }
-  // Preserve the newest complete tool group or conversational message.
-  if (groups.length && groups.at(-1)[0]?.role !== "tool") chosen.add(groups.length - 1);
-  let used = estimateMessagesTokens(system) + [...chosen].reduce((n, i) => n + groupTokens(groups[i]), 0);
-  // Apart from pinned user messages, retain a contiguous newest suffix.
-  for (let i = groups.length - 1; i >= 0; i--) {
-    if (chosen.has(i)) continue;
-    if (groups[i][0]?.role === "tool" || used + groupTokens(groups[i]) > maxTokens) break;
-    chosen.add(i);
-    used += groupTokens(groups[i]);
-  }
-  const result = [...system, ...groups.flatMap((group, i) => chosen.has(i) ? group.map((m) => ({ ...m })) : [])];
-  let tokens = estimateMessagesTokens(result);
-  let truncated = false;
-  while (tokens > maxTokens) {
-    let best = -1;
-    let bytes = 0;
-    for (let i = system.length; i < result.length; i++) {
-      if (result[i].role === "user") continue;
-      const size = Buffer.byteLength(result[i].content ?? "", "utf8");
-      if (size > bytes) { best = i; bytes = size; }
-    }
-    if (best < 0) {
-      const error = new RangeError("User instructions and the current step cannot fit safely in the context limit. Start a new conversation with a concise task or increase the available context.");
-      error.code = "ERR_CONTEXT_INSTRUCTIONS";
-      throw error;
-    }
-    const message = result[best];
-    const current = estimateTokens(message.content ?? "");
-    const maxBytes = Math.max(0, Math.min(current - 1, current - (tokens - maxTokens)) * CHARS_PER_TOKEN);
-    result[best] = { ...message, content: truncateContentToBytes(message.content ?? "", maxBytes) };
-    truncated = true;
-    tokens = estimateMessagesTokens(result);
-  }
-  return { messages: result, dropped: messages.length - result.length, truncated, tokens };
-}
-
-/**
- * Trim a message list so the estimated token count fits `maxTokens`.
- *
- * The input array is not mutated. Returns a new array of shallow-copied
- * messages. Leading system messages are pinned. The first user message (the
- * task prompt) is pinned as well when there is room for it, so a huge tool
- * output cannot push the original task out of context. Other messages are
- * kept newest-first; tool-call groups are kept atomic so a tool result is
- * never sent without its assistant call. If the kept messages still exceed
- * the budget, their largest text content is truncated.
- *
- * @param {Array<object>} messages
- * @param {{ maxTokens: number, preserveUserMessages?: boolean }} options
- *   When true, preserve all user messages verbatim or throw ERR_CONTEXT_INSTRUCTIONS.
- * @returns {{ messages: Array<object>, dropped: number, truncated: boolean, tokens: number }}
- */
+/** Compatibility helper: return the complete conversation or fail on overflow. */
 export function trimMessages(messages, options = {}) {
-  if (!Array.isArray(messages)) {
-    throw new TypeError("trimMessages: messages must be an array.");
-  }
+  if (!Array.isArray(messages)) throw new TypeError("trimMessages: messages must be an array.");
   const { maxTokens } = options;
-  if (!Number.isInteger(maxTokens) || maxTokens <= 0) {
-    throw new TypeError("trimMessages: maxTokens must be a positive integer.");
+  if (!Number.isInteger(maxTokens) || maxTokens <= 0) throw new TypeError("trimMessages: maxTokens must be a positive integer.");
+  const tokens = estimateMessagesTokens(messages);
+  if (tokens > maxTokens) {
+    const error = new RangeError(`Conversation exceeds the context limit (estimated ${tokens} tokens; limit ${maxTokens}). No content was pruned.`);
+    error.code = "ERR_CONTEXT_INSTRUCTIONS";
+    throw error;
   }
-  if (messages.length === 0) {
-    return { messages: [], dropped: 0, truncated: false, tokens: 0 };
-  }
-  if (options.preserveUserMessages === true) return trimWithUserInstructions(messages, maxTokens);
-
-  // Pin leading system messages.
-  let systemCount = 0;
-  while (systemCount < messages.length && messages[systemCount]?.role === "system") {
-    systemCount += 1;
-  }
-  const systemMessages = messages.slice(0, systemCount).map((m) => ({ ...m }));
-  const rest = messages.slice(systemCount);
-  const systemTokens = estimateMessagesTokens(systemMessages);
-
-  const groups = groupMessages(rest);
-
-  // Decide whether the first user message ("task prompt") can be pinned.
-  let pinnedUser;
-  let pinnedUserGroupIndex = -1;
-  if (groups.length > 1 && groups[0].length === 1 && groups[0][0]?.role === "user") {
-    const pinnedTokens = estimateMessagesTokens(groups[0]);
-    // Pin only when it leaves at least some room for the newest group.
-    if (systemTokens + pinnedTokens < maxTokens) {
-      pinnedUser = { ...groups[0][0] };
-      pinnedUserGroupIndex = 0;
-    }
-  }
-
-  const pinnedTokens = pinnedUser ? estimateMessagesTokens([pinnedUser]) : 0;
-  const firstCandidateGroup = pinnedUser ? 1 : 0;
-  let startGroup = groups.length;
-
-  if (groups.length > firstCandidateGroup) {
-    // Start with the newest group, then extend backwards while it fits.
-    startGroup = groups.length - 1;
-    let used = groupTokens(groups[startGroup]);
-    for (let g = groups.length - 2; g >= firstCandidateGroup; g--) {
-      const candidate = groupTokens(groups[g]);
-      if (systemTokens + pinnedTokens + used + candidate <= maxTokens) {
-        startGroup = g;
-        used += candidate;
-      } else {
-        break;
-      }
-    }
-    // Never keep an orphaned tool result at the front of the kept suffix.
-    while (startGroup < groups.length && groups[startGroup][0]?.role === "tool") {
-      startGroup += 1;
-    }
-  } else if (groups.length === 0) {
-    startGroup = 0;
-  }
-
-  const keptMessages = groups.slice(startGroup).flat().map((m) => ({ ...m }));
-  const keptIndices = new Set();
-  // Track which original rest positions were kept so the pinned user message
-  // is not duplicated when it is already part of the kept suffix.
-  let cursor = 0;
-  groups.forEach((group, groupIndex) => {
-    if (groupIndex >= startGroup) {
-      for (let i = 0; i < group.length; i++) keptIndices.add(cursor + i);
-    }
-    cursor += group.length;
-  });
-  const includePinnedUser = pinnedUser && pinnedUserGroupIndex !== -1 && !keptIndices.has(0);
-
-  let dropped = rest.length - keptMessages.length - (includePinnedUser ? 1 : 0);
-  let truncated = false;
-
-  let result = [...systemMessages];
-  if (includePinnedUser) result.push(pinnedUser);
-  result.push(...keptMessages);
-  let tokens = estimateMessagesTokens(result);
-  let guard = 0;
-
-  while (tokens > maxTokens && guard < 1000) {
-    guard += 1;
-
-    // Shrink the largest text content among non-system messages.
-    let bestIndex = -1;
-    let bestBytes = 0;
-    for (let i = systemMessages.length; i < result.length; i++) {
-      const bytes = Buffer.byteLength(result[i].content ?? "", "utf8");
-      if (bytes > bestBytes) {
-        bestBytes = bytes;
-        bestIndex = i;
-      }
-    }
-
-    if (bestIndex === -1) {
-      // Nothing left to shrink (only message overhead / tool call payloads remain).
-      // Drop all non-system messages so the system prompt alone is sent.
-      if (result.length > systemMessages.length) {
-        dropped += result.length - systemMessages.length;
-        result = [...systemMessages];
-        truncated = true;
-        tokens = estimateMessagesTokens(result);
-      }
-      break;
-    }
-
-    const message = result[bestIndex];
-    const contentTokens = estimateTokens(message.content ?? "");
-    const excess = tokens - maxTokens;
-    const targetTokens = Math.max(0, contentTokens - excess);
-    // Keep strictly below the current byte length to guarantee progress.
-    const maxBytes = Math.max(0, Math.min(contentTokens - 1, targetTokens) * CHARS_PER_TOKEN);
-    const nextContent = truncateContentToBytes(message.content ?? "", maxBytes);
-    result[bestIndex] = { ...message, content: nextContent };
-    truncated = true;
-    tokens = estimateMessagesTokens(result);
-  }
-
-  return { messages: result, dropped, truncated, tokens };
+  return { messages: messages.map((message) => ({ ...message })), dropped: 0, truncated: false, tokens };
 }

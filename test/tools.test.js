@@ -420,3 +420,30 @@ test("update_todos validates atomically and can clear the list", async (t) => {
   const nested = createTools({ config: makeConfig(await makeWorkspace(t)), depth: 1 });
   assert.ok(!nested.some((t) => t.name === "update_todos"), "subagents cannot overwrite the root plan");
 });
+
+test("tool results preserve complete command output and long search lines", async (t) => {
+  const workspace = await makeWorkspace(t);
+  const line = `find-me ${"x".repeat(2000)} END`;
+  await fs.writeFile(path.join(workspace, "long.txt"), `${line}\n`);
+  const tools = createTools({ config: makeConfig(workspace, { maxToolOutputChars: 100 }), runSubagent: async () => "" });
+  const output = await toolByName(tools, "execute_command").execute({ command: `node -e "process.stdout.write('x'.repeat(530000)+'END  \\n')"` });
+  assert.equal(output, `exit_code: 0\nstdout:\n${"x".repeat(530000)}END  \n`);
+  assert.ok((await toolByName(tools, "search").execute({ pattern: "find-me" })).includes(line));
+});
+
+test("default search and listing do not silently cap results, and large text files remain readable", async (t) => {
+  const workspace = await makeWorkspace(t);
+  await Promise.all(Array.from({ length: 320 }, (_, i) => fs.writeFile(path.join(workspace, `file-${String(i).padStart(3, "0")}.txt`), "match\n")));
+  const large = `${"x".repeat(2 * 1024 * 1024 + 5)}\nneedle-at-end\n`;
+  await fs.writeFile(path.join(workspace, "large.txt"), large);
+  const tools = createTools({ config: makeConfig(workspace, { maxToolOutputChars: 200 }), runSubagent: async () => "" });
+  const search = toolByName(tools, "search");
+  const all = await search.execute({ pattern: "match" });
+  assert.match(all, /file-000\.txt:1: match/);
+  assert.match(all, /file-319\.txt:1: match/);
+  assert.match(await search.execute({ path: "large.txt", pattern: "needle-at-end" }), /large\.txt:2: needle-at-end/);
+  assert.match(await toolByName(tools, "list_files").execute({}), /file-319\.txt/);
+  const read = toolByName(tools, "read_file");
+  assert.equal(await read.execute({ path: "large.txt", offset: 2, limit: 1 }), "needle-at-end");
+  await assert.rejects(() => read.execute({ path: "large.txt" }), /No file content was returned/);
+});

@@ -1,7 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { ToolError } from "../errors.js";
 
-const OUTPUT_LIMIT = 32_768;
 const MAX_RUNNING = 10;
 const MAX_RECORDS = 50;
 
@@ -72,12 +71,13 @@ export function createProcessManager({ workspace }) {
       entries.set(entry.id, entry);
       const append = (key, chunk) => {
         const next = entry[key] + chunk.toString("utf8");
-        if (next.length > OUTPUT_LIMIT) entry[`${key}Truncated`] = true;
-        entry[key] = next.slice(-OUTPUT_LIMIT);
+        entry[key] = next;
       };
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
       child.stdout.on("data", (chunk) => append("stdout", chunk));
       child.stderr.on("data", (chunk) => append("stderr", chunk));
-      child.on("exit", (code, exitSignal) => { entry.exit = { exitCode: code, signal: exitSignal }; entry.resolveDone(); });
+      child.on("close", (code, exitSignal) => { entry.exit = { exitCode: code, signal: exitSignal }; entry.resolveDone(); });
       child.on("error", (error) => { entry.exit = { error: error.message }; entry.resolveDone(); });
       const started = await new Promise((resolve) => {
         child.once("spawn", () => resolve(true));
@@ -95,9 +95,9 @@ export function createProcessManager({ workspace }) {
       if (waitMs && !entry.exit) {
         await new Promise((resolve) => {
           let timer;
-          const done = () => { clearTimeout(timer); entry.child.removeListener("exit", done); entry.child.removeListener("error", done); entry.child.stdout.removeListener("data", done); entry.child.stderr.removeListener("data", done); signal?.removeEventListener("abort", done); resolve(); };
+          const done = () => { clearTimeout(timer); entry.child.removeListener("close", done); entry.child.removeListener("error", done); entry.child.stdout.removeListener("data", done); entry.child.stderr.removeListener("data", done); signal?.removeEventListener("abort", done); resolve(); };
           timer = setTimeout(done, waitMs);
-          entry.child.once("exit", done);
+          entry.child.once("close", done);
           entry.child.once("error", done);
           entry.child.stdout.once("data", done);
           entry.child.stderr.once("data", done);
@@ -116,11 +116,11 @@ export function createProcessManager({ workspace }) {
 export function createManageProcessTool(manager) {
   return {
     name: "manage_process", parallelSafe: false,
-    description: "List, inspect, or stop managed background processes started by execute_command in this agent. Status includes bounded stdout/stderr, liveness and exit status. Running does not prove readiness; check the relevant API separately. Processes are stopped when the CLI exits.",
+    description: "List, inspect, or stop managed background processes started by execute_command in this agent. Status includes complete accumulated stdout/stderr, liveness and exit status. Running does not prove readiness; check the relevant API separately. Processes are stopped when the CLI exits.",
     parameters: { type: "object", properties: {
       action: { type: "string", enum: ["list", "status", "stop"], description: "Action to perform." },
       process_id: { type: "string", description: "ID returned by execute_command; required for status or stop." },
-      waitMs: { type: "integer", minimum: 0, maximum: 30000, description: "For status, wait up to this many milliseconds for new output or exit before returning the log tail." },
+      waitMs: { type: "integer", minimum: 0, maximum: 30000, description: "For status, wait up to this many milliseconds for new output or exit before returning the accumulated log." },
     }, required: ["action"], additionalProperties: false },
     async execute(args, { signal } = {}) {
       if (args.action === "list") return JSON.stringify(manager.list());
