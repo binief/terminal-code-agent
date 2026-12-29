@@ -187,7 +187,10 @@ export function createCallLedger({ delegatedReads = false, coverage = createRead
           summary: summarizeToolCall(name, args),
           reason: refusedRepeat ? "refused: already in context" : repeatedEditMismatch ? "repeated edit mismatch" : repeatedCall ? "identical call and result" : "repeated search with unchanged result",
         };
-      } else {
+      } else if (ok) {
+        // A productive call resets the streak, but a failed one does not:
+        // retrying after errors is legitimate behavior, and only counting
+        // failures would stop runs that merely hit a few tool errors.
         unproductiveStreak = 0;
         lastUnproductive = null;
       }

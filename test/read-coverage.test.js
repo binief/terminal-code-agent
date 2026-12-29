@@ -143,6 +143,10 @@ test("call ledger counts consecutive unproductive calls (repeats and refused re-
     streak: 2,
     last: { name: "read_file", summary: "a.py (lines 1-3)", reason: "refused: already in context" },
   });
+  // A failed search (bad arguments) does not count as unproductive work, but
+  // neither does it reset the streak — only productive calls do.
+  call("search", { pattern: "" }, false, "Error: Invalid pattern");
+  assert.equal(ledger.unproductive().streak, 2);
   call("search", { pattern: "x" }, true, "No matches");
   call("search", { pattern: "x" }, true, "No matches");
   assert.equal(ledger.unproductive().streak, 1);
