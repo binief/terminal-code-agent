@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { AgentError, ApprovalInterruptedError } from "./errors.js";
 import { chatCompletion, streamChatCompletion } from "./llm.js";
 import { createCopilotAuth, redactSecrets } from "./copilot.js";
-import { estimateMessagesTokens, truncateUtf8 } from "./context.js";
+import { estimateMessagesTokens, estimateRequestBudget, truncateUtf8 } from "./context.js";
 import { createTools, runTool, toOpenAiTools } from "./tools/index.js";
 import { createProcessManager } from "./tools/process-manager.js";
 import { validateTodos, formatTodos } from "./tools/todo.js";
@@ -1056,6 +1056,8 @@ export class Agent {
     let notesRetryFor = null;
     let pendingNotesReminder = false;
     let skipAutoCompact = false;
+    let forceAutoCompact = false;
+    let contextRecoveryAttempted = false;
 
     for (let step = 0; step < maxSteps; step++) {
       this._deliverSteering();
@@ -1097,7 +1099,9 @@ export class Agent {
       }
       requestMessages = prepareRequestMessages(requestMessages);
       const requestTokens = estimateMessagesTokens(requestMessages);
-      if (this.depth === 0 && this.config.autoCompact?.enabled && !skipAutoCompact && !this._pendingNotes && requestTokens >= contextLimit * this.config.autoCompact.thresholdPercent / 100) {
+      const budget = estimateRequestBudget({ messages: requestMessages, tools: this.openAiTools, contextLimit, extraBody: this.config.llm.extraBody });
+      if (this.depth === 0 && this.config.autoCompact?.enabled && !this._pendingNotes && (forceAutoCompact || (!skipAutoCompact && budget.promptTokens >= budget.promptBudget * this.config.autoCompact.thresholdPercent / 100))) {
+        forceAutoCompact = false;
         if (typeof saveCompaction !== "function") {
           throw new AgentError("Automatic compaction requires saved sessions and a compaction persistence handler; the conversation was not changed.", { code: "ERR_AUTO_COMPACT" });
         }
@@ -1114,7 +1118,7 @@ export class Agent {
         if (scan < afterUsers && original.messages[scan - 1]?.role === "assistant" && original.messages[scan - 1].tool_calls) boundary = scan - 1;
         const tail = original.messages.slice(boundary);
         const source = { ...original, messages: original.messages.slice(0, boundary) };
-        this.emit({ type: "auto_compact_start", tokens: requestTokens, contextLimit });
+        this.emit({ type: "auto_compact_start", tokens: budget.promptTokens, contextLimit });
         const { summary, goals } = await this.compactSummary({ signal, state: source, requireComplete: true });
         const compacted = {
           version: 1,
@@ -1143,8 +1147,8 @@ export class Agent {
         continue;
       }
       skipAutoCompact = false;
-      if (requestTokens > contextLimit) {
-        throw new AgentError(`Conversation exceeds contextLimit (estimated ${requestTokens} tokens; limit ${contextLimit}). No content was pruned or sent. Use /compact or /new, or increase contextLimit only if the model supports it.`, { code: "ERR_CONTEXT_INSTRUCTIONS" });
+      if (requestTokens > contextLimit || (this.depth === 0 && this.config.autoCompact?.enabled && budget.promptTokens > budget.promptBudget)) {
+        throw new AgentError(`Conversation exceeds contextLimit or the reserved prompt budget (estimated messages ${requestTokens}, prompt including tools ${budget.promptTokens}; prompt budget ${budget.promptBudget}, context limit ${contextLimit}). No content was pruned or sent. Use /compact or /new, or increase contextLimit only if the model supports it.`, { code: "ERR_CONTEXT_INSTRUCTIONS" });
       }
       this.emit({
         type: "llm_request",
@@ -1158,26 +1162,35 @@ export class Agent {
       const onRetry = (info) => this.emit({ type: "llm_retry", ...info });
       const requestStarted = performance.now();
       let response;
-      if (stream) {
-        response = await streamChatCompletion({
-          llm: this.config.llm,
-          messages: requestMessages,
-          tools: this.openAiTools,
-          fetchImpl: this.fetchImpl,
-          signal,
-          onRetry,
-          onDelta: (text) => this.emit({ type: "llm_delta", step: step + 1, text }),
-          onReasoning: (text) => this.emit({ type: "llm_thinking_delta", step: step + 1, text }),
-        });
-      } else {
-        response = await chatCompletion({
-          llm: this.config.llm,
-          messages: requestMessages,
-          tools: this.openAiTools,
-          fetchImpl: this.fetchImpl,
-          signal,
-          onRetry,
-        });
+      try {
+        if (stream) {
+          response = await streamChatCompletion({
+            llm: this.config.llm,
+            messages: requestMessages,
+            tools: this.openAiTools,
+            fetchImpl: this.fetchImpl,
+            signal,
+            onRetry,
+            onDelta: (text) => this.emit({ type: "llm_delta", step: step + 1, text }),
+            onReasoning: (text) => this.emit({ type: "llm_thinking_delta", step: step + 1, text }),
+          });
+        } else {
+          response = await chatCompletion({
+            llm: this.config.llm,
+            messages: requestMessages,
+            tools: this.openAiTools,
+            fetchImpl: this.fetchImpl,
+            signal,
+            onRetry,
+          });
+        }
+      } catch (error) {
+        if (error?.code !== "ERR_LLM_CONTEXT_LIMIT" || this.depth !== 0 || !this.config.autoCompact?.enabled || this._pendingNotes || contextRecoveryAttempted || signal?.aborted) throw error;
+        contextRecoveryAttempted = true;
+        forceAutoCompact = true;
+        if (requestMessages.some((message) => message.role === "system" && message.content?.includes(TOOL_CALL_REMINDER))) pendingReminder = true;
+        step--;
+        continue;
       }
       this._pendingNudge = false;
       this.emit({ type: "llm_response", step: step + 1, usage: response.usage, finishReason: response.finishReason, durationMs: performance.now() - requestStarted });

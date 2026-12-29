@@ -4,7 +4,7 @@
  * Units: TOKENS. This project intentionally has no tokenizer dependency, so
  * token counts are deterministic estimates: one token per four UTF-8 bytes,
  * rounded up, plus a small fixed overhead per message. The estimate is
- * approximate but conservative enough for budgeting a request.
+ * approximate and may undercount; provider tokenization can differ.
  *
  * The agent sends complete messages or stops when its estimated budget is
  * exceeded. Automatic compaction is handled explicitly by the agent.
@@ -74,6 +74,19 @@ export function estimateMessagesTokens(messages) {
   let total = 0;
   for (const message of messages) total += estimateMessageTokens(message);
   return total;
+}
+
+/** Approximate prompt and usable budget for auto-compaction, including schemas.
+ * The margin is heuristic, not a provider token count. Honor explicit output
+ * limits when set; otherwise reserve 10% for the response, plus 10% safety.
+ */
+export function estimateRequestBudget({ messages, tools, contextLimit, extraBody }) {
+  const promptTokens = estimateMessagesTokens(messages) + estimateTokens(tools ?? []);
+  const outputValues = [extraBody?.max_tokens, extraBody?.max_completion_tokens, extraBody?.max_output_tokens]
+    .filter((value) => Number.isInteger(value) && value > 0);
+  const responseReserve = outputValues.length ? Math.max(...outputValues) : Math.ceil(contextLimit * 0.10);
+  const safetyReserve = Math.ceil(contextLimit * 0.10);
+  return { promptTokens, responseReserve, safetyReserve, promptBudget: Math.max(0, contextLimit - responseReserve - safetyReserve) };
 }
 
 /**
