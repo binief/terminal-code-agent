@@ -70,8 +70,8 @@ function printUsage(stream) {
       "  -c, --config <file>    Path to a JSON configuration file (default: config.local.json if present, else config.json;",
       "                         or the TERMINAL_CODE_AGENT_CONFIG environment variable)",
       "  -w, --workspace <dir>  Override the workspace directory from the config",
-      "  -v, --verbose          Print full tool arguments/results, LLM requests and progress events to stderr",
-      "      --sub-lines <n|all>  Accepted for compatibility; subagent output is always shown in full",
+      "  -v, --verbose          Print tool arguments/results (except file-read contents), LLM requests and progress events to stderr",
+      "      --sub-lines <n|all>  Accepted for compatibility; task-subagent output is shown in full",
       "  -s, --stream           Stream the model's response as it is generated (default: from llm.stream)",
       "      --no-stream        Wait for the full response instead of streaming",
       "      --no-thinking      Hide the model's thinking (reasoning) blocks; they are shown by default",
@@ -714,7 +714,9 @@ function formatEvent(event) {
     case "tool_call":
       return `[tool]${tag} ${event.name} ${JSON.stringify(event.arguments)}`;
     case "tool_result":
-      return `[tool]${tag} ${event.name} ${event.ok ? "ok" : "error"} (${event.output.length} chars)\n${event.output}`;
+      return event.name === "read_file" && event.ok
+        ? `[tool]${tag} read_file ok (content hidden in chat)`
+        : `[tool]${tag} ${event.name} ${event.ok ? "ok" : "error"} (${event.output.length} chars)\n${event.output}`;
     case "project_map":
       return event.ok
         ? `[map] project map pinned: ~${event.tokens} tokens, depth ${event.depth}, ${event.files} files, ${event.dirs} directories${event.truncated ? " (truncated)" : ""}${event.changed ? "" : " (unchanged)"}`
@@ -748,6 +750,10 @@ function formatEvent(event) {
 
 function handleEvent(event, { verbose, output, session }) {
   const topLevel = event.agentDepth === undefined;
+  // Reader-subagent responses can quote the file verbatim. Suppress their
+  // answer and thinking displays without modifying events or stored results.
+  if (event.type === "subagent_start" && event.kind === "read" && event.subagentId) session.readerSubagents.add(event.subagentId);
+  const isReader = event.subagentId && session.readerSubagents.has(event.subagentId);
   if (event.type === "task_status_error") output.errorLine(`Task status: ${event.error}`);
   if (event.type === "task_notes_retry") output.infoLine("Task notes update was missing or ambiguous; asking the model to retry once.");
   if (event.type === "task_notes_saved") output.infoLine("Task notes saved.");
@@ -764,6 +770,7 @@ function handleEvent(event, { verbose, output, session }) {
   ) {
     output.waitingStop();
   }
+  if (isReader && ["llm_delta", "llm_thinking_delta", "llm_thinking", "assistant", "final"].includes(event.type)) return;
   if (!topLevel && (event.type === "llm_delta" || event.type === "llm_thinking_delta")) {
     // Subagent streaming: shown live, one complete line at a time, so the
     // output of concurrently running subagents never interleaves mid-line.
@@ -894,7 +901,11 @@ function handleEvent(event, { verbose, output, session }) {
       break;
     }
     case "tool_result":
-      output.statusLine(`${railPrefix}${event.ok ? `  ✓ ${event.name} result:` : c.error(`  ✗ ${event.name} result:`)}\n${event.output}`);
+      if (event.name === "read_file" && event.ok) {
+        output.statusLine(`${railPrefix}  ✓ read_file (content hidden in chat)`);
+      } else {
+        output.statusLine(`${railPrefix}${event.ok ? `  ✓ ${event.name} result:` : c.error(`  ✗ ${event.name} result:`)}\n${event.output}`);
+      }
       break;
     case "tool_call_repaired":
       // The model's tool call needed fixing (name alias, malformed JSON):
@@ -1329,6 +1340,7 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
   session.thinkingShownStep = null;
   session.trimAnswerStart = false;
   session.subStreams.clear();
+  session.readerSubagents.clear();
   const controller = new AbortController();
   session.activeAbort = controller;
   output.turnStart();
@@ -1396,7 +1408,8 @@ async function executeTurn(agent, text, { session, output, delegate = null }) {
     if (error?.code === "ERR_AGENT_LOOP" && session.chat) {
       const lastResult = agent.messages.findLast((message) => message.role === "tool");
       if (typeof lastResult?.content === "string") {
-        output.statusLine(`Last tool result:\n${lastResult.content}`);
+        if (lastResult.name === "read_file") output.statusLine("Last file-read result is hidden in chat.");
+        else output.statusLine(`Last tool result:\n${lastResult.content}`);
       }
       output.statusLine("Stopped for review. Type a specific instruction to change course, /continue to explicitly retry, or /new to start over.");
     }
@@ -2204,6 +2217,7 @@ async function main() {
     thinkingShownStep: null,
     trimAnswerStart: false,
     subStreams: new Map(),
+    readerSubagents: new Set(),
     approvedTools: new Set(),
     // Saved sessions: the conversation is written to session.store after
     // every turn under session.sessionId (see src/session-store.js).
