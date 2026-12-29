@@ -367,6 +367,8 @@ export class Agent {
     // Set when the previous run was interrupted/failed, so the next run is
     // nudged to continue from the recorded history instead of starting over.
     this._pendingNudge = false;
+    this._running = false;
+    this._steering = [];
     this._compactionGoals = null;
     this._compactionReviewRequired = false;
     this._todos = [];
@@ -903,6 +905,21 @@ export class Agent {
     return this.run(typeof message === "string" && message.trim().length > 0 ? message : CONTINUE_MESSAGE, rest);
   }
 
+  /** Queue user direction for the next safe boundary of the active run. */
+  steer(text) {
+    if (!this._running || typeof text !== "string" || !text.trim()) return false;
+    this._steering.push(text.trim());
+    this.emit({ type: "steering_queued" });
+    return true;
+  }
+
+  _deliverSteering() {
+    if (!this._steering.length) return false;
+    for (const text of this._steering.splice(0)) this.messages.push({ role: "user", content: text });
+    this.emit({ type: "steering_delivered" });
+    return true;
+  }
+
   emit(event) {
     try {
       this.onEvent?.(event);
@@ -926,6 +943,7 @@ export class Agent {
    * @returns {Promise<string>}
    */
   async run(task, options = {}) {
+    if (this._running) throw new AgentError("An agent run is already in progress.");
     if (typeof task !== "string" || task.trim().length === 0) {
       throw new AgentError("Task must be a non-empty string.");
     }
@@ -978,9 +996,10 @@ export class Agent {
       coverage: this._coverage,
     });
 
+    this._running = true;
     try {
       await this._flushTaskNotes(signal);
-      return await this._runLoop({ stream, signal, delegate });
+      return await this._runLoop({ stream, signal, delegate, checkpoint: options.checkpoint });
     } catch (error) {
       if (error?.code === "ERR_TASK_NOTES" && this.messages.at(-1)?.role === "user") {
         this.messages.push({ role: "assistant", content: "[Task notes are pending; no further task actions were run. Retry the notes or explicitly skip them before continuing.]" });
@@ -1006,7 +1025,10 @@ export class Agent {
       // assistant step must not lose the resumability of the earlier run.
       const madeProgress = this.messages.slice(startIndex).some((message) => message.role === "assistant");
       this._pendingNudge = madeProgress || wasPendingNudge;
+      this._deliverSteering();
       throw error;
+    } finally {
+      this._running = false;
     }
   }
 
@@ -1018,13 +1040,13 @@ export class Agent {
     return this.depth === 0 ? this.config.contextLimit : this.config.subagent.contextLimit ?? this.config.contextLimit;
   }
 
-  async _runLoop({ stream, signal, delegate = null }) {
+  async _runLoop({ stream, signal, delegate = null, checkpoint = null }) {
     const maxSteps = this.depth === 0 ? this.config.maxSteps : this.config.subagent.maxSteps;
     const contextLimit = this._effectiveContextLimit();
 
     if (delegate) {
       if (this._pendingNotes) throw new AgentError("Task notes are pending; use /continue to save them or /notes-skip before starting a new delegation.", { code: "ERR_TASK_NOTES" });
-      await this._delegateExplicitly(delegate, { signal });
+      await this._delegateExplicitly(delegate, { signal, checkpoint });
     }
 
     // Tool-call reminder state for this run: at most one reminder, and only
@@ -1037,6 +1059,7 @@ export class Agent {
     let pendingNotesReminder = false;
 
     for (let step = 0; step < maxSteps; step++) {
+      this._deliverSteering();
       if (signal?.aborted) {
         throw new AgentError("Agent run was aborted.", { code: "ERR_AGENT_ABORTED" });
       }
@@ -1192,6 +1215,10 @@ export class Agent {
 
       if (toolCalls.length === 0) {
         const finalText = (response.content ?? "").trim();
+        if (this._steering.length) {
+          if (response.content) this.emit({ type: "assistant", step: step + 1, content: response.content });
+          continue;
+        }
         if (
           this.config.toolCallReminder !== false &&
           !madeToolCall &&
@@ -1218,7 +1245,7 @@ export class Agent {
       }
 
       const executionOrder = pendingNotes && notesCalls.length === 1 ? [notesCalls[0], ...toolCalls.filter((call) => call !== notesCalls[0])] : toolCalls;
-      const executed = await this._executeToolCalls(executionOrder, { step: step + 1, signal });
+      const executed = await this._executeToolCalls(executionOrder, { step: step + 1, signal, checkpoint, requestedCalls: toolCalls });
       const results = toolCalls.map((call) => executed.results.find((result) => result.call === call));
       const { aborted, notesError } = executed;
       // Always append tool results in the order the model requested the calls,
@@ -1231,12 +1258,13 @@ export class Agent {
           content: output,
         });
       }
+      await this._checkpointState(checkpoint);
       if (notesError) throw notesError;
       if (pendingNotes && this._pendingNotes !== pendingNotes) notesRetryFor = null;
       if (aborted) {
         throw new AgentError("Agent run was aborted.", { code: "ERR_AGENT_ABORTED" });
       }
-      this._assertProductive();
+      if (!this._steering.length) this._assertProductive();
     }
 
     throw new AgentError(
@@ -1388,7 +1416,7 @@ export class Agent {
    * @param {string[]} tasks
    * @param {{ signal?: AbortSignal }} options
    */
-  async _delegateExplicitly(tasks, { signal }) {
+  async _delegateExplicitly(tasks, { signal, checkpoint }) {
     const args = tasks.length === 1 ? { task: tasks[0] } : { tasks };
     const call = { id: `delegate_${Date.now().toString(36)}_${this._subagentIds.next}`, name: "delegate_to_subagent", arguments: args };
     this.messages.push({
@@ -1397,14 +1425,35 @@ export class Agent {
       tool_calls: [{ id: call.id, type: "function", function: { name: call.name, arguments: JSON.stringify(args) } }],
     });
     this.emit({ type: "delegate_explicit", tasks: [...tasks] });
-    const { results, aborted, notesError } = await this._executeToolCalls([call], { step: 0, signal });
+    const { results, aborted, notesError } = await this._executeToolCalls([call], { step: 0, signal, checkpoint });
     for (const { call: done, output } of results) {
       this.messages.push({ role: "tool", tool_call_id: done.id, name: done.name, content: output });
     }
+    await this._checkpointState(checkpoint);
     if (notesError) throw notesError;
     if (aborted) {
       throw new AgentError("Agent run was aborted.", { code: "ERR_AGENT_ABORTED" });
     }
+  }
+
+  async _checkpointState(checkpoint, { calls = [], results = [], inFlight = [] } = {}) {
+    if (typeof checkpoint !== "function") return;
+    const state = this.exportState();
+    state.pendingNudge = true;
+    const byCall = new Map(results.filter(Boolean).map((result) => [result.call, result]));
+    const running = new Set(inFlight);
+    for (const call of calls) {
+      const result = byCall.get(call);
+      const content = result ? result.output : running.has(call)
+        ? "Interrupted while this tool was in progress. Its outcome is unknown; verify the workspace before retrying."
+        : "Not executed before interruption; reassess before requesting this action again.";
+      state.messages.push({ role: "tool", tool_call_id: call.id, name: call.name, content });
+    }
+    for (const text of this._steering) state.messages.push({ role: "user", content: text });
+    try {
+      const saved = await checkpoint(state);
+      if (saved !== false) this.emit({ type: "session_checkpoint", inFlight: inFlight.length, completed: results.filter(Boolean).length });
+    } catch (error) { this.emit({ type: "session_checkpoint_error", error: error?.message ?? String(error) }); }
   }
 
   /**
@@ -1416,7 +1465,7 @@ export class Agent {
    * @param {{ step: number, signal?: AbortSignal }} options
    * @returns {Promise<{ results: Array<{ call: object, ok: boolean, output: string }>, aborted: boolean }>}
    */
-  async _executeToolCalls(toolCalls, { step, signal }) {
+  async _executeToolCalls(toolCalls, { step, signal, checkpoint = null, requestedCalls = toolCalls }) {
     const groups = groupToolCalls(toolCalls, this._schedulingTools, this.config.parallelToolCalls !== false);
     const results = new Array(toolCalls.length);
     let position = 0;
@@ -1428,7 +1477,7 @@ export class Agent {
       const start = position;
       position += group.calls.length;
 
-      if (aborted || signal?.aborted || notesError || notesDue) {
+      if (aborted || signal?.aborted || notesError || notesDue || this._steering.length) {
         if (signal?.aborted) aborted = true;
         for (let i = 0; i < group.calls.length; i++) {
           // Keep every tool_call_id paired with a tool result so the
@@ -1436,12 +1485,19 @@ export class Agent {
           results[start + i] = {
             call: group.calls[i],
             ok: false,
-            output: notesError || notesDue ? "Error: Not executed because pending task notes must be saved first; reissue this action afterward if still needed." : "Error: Command aborted by the user.",
+            output: notesError || notesDue ? "Error: Not executed because pending task notes must be saved first; reissue this action afterward if still needed." : this._steering.length && !aborted && !signal?.aborted ? "Not executed because the user provided new direction." : "Error: Command aborted by the user.",
           };
         }
         continue;
       }
 
+      await this._checkpointState(checkpoint, { calls: requestedCalls, results, inFlight: group.calls });
+      // Steering may arrive while the checkpoint is being saved.
+      if (this._steering.length || signal?.aborted) {
+        if (signal?.aborted) aborted = true;
+        for (let i = 0; i < group.calls.length; i++) results[start + i] = { call: group.calls[i], ok: false, output: aborted ? "Error: Command aborted by the user." : "Not executed because the user provided new direction." };
+        continue;
+      }
       const concurrent = group.parallel && group.calls.length > 1;
       // Announce every call in the batch before starting it, so progress output
       // shows what is running in parallel.
@@ -1481,6 +1537,8 @@ export class Agent {
         }
         const result = refusal
           ? { ok: false, output: refusal, code: "denied" }
+          : this._steering.length
+            ? { ok: false, output: "Not executed because the user provided new direction.", code: "steered" }
           : signal?.aborted && mustAsk
             ? { ok: false, output: "Error: Command aborted by the user.", code: "aborted" }
             : this._pendingNotes && call.name === "update_task_notes"
@@ -1547,6 +1605,7 @@ export class Agent {
         catch (error) { notesError = error; }
         notesDue = Boolean(this._pendingNotes && this._pendingNotes.count >= (this.config.taskNotes?.batchSize ?? 1));
       }
+      await this._checkpointState(checkpoint, { calls: requestedCalls, results });
       if (signal?.aborted) aborted = true;
     }
 

@@ -2306,3 +2306,38 @@ test("raising taskNotes.maxBytes lets an interrupted session save larger notes a
   assert.match(resumed.stdout, new RegExp(`x{7000}`));
   assert.doesNotMatch(resumed.stderr, /Task notes exceed/);
 });
+
+test("interactive /steer queues direction while the model is responding", { skip: process.platform !== "linux", timeout: 15000 }, async (t) => {
+  try { await fs.access("/usr/bin/script"); } catch { t.skip("pseudo-terminal helper unavailable"); return; }
+  const dir = await makeTempDir(t);
+  let release, requested;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const requestSeen = new Promise((resolve) => { requested = resolve; });
+  const server = await startMockLlm(async (_, i) => {
+    if (i === 0) { requested(); await gate; return toolCallsResponse([{ id: "stale", name: "create_or_edit_file", arguments: { path: "stale.txt", content: "no" } }]); }
+    return textResponse("done");
+  });
+  t.after(() => { release(); return server.close(); });
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, subagent: { enabled: false } }));
+  const quote = (s) => `'${s.replace(/'/g, "'\\''")}'`;
+  const cmd = `${quote(process.execPath)} ${quote(CLI)} --chat --no-stream initial`;
+  const child = spawn("/usr/bin/script", ["-q", "-e", "-c", cmd, "/dev/null"], { cwd: dir, env: { ...process.env, TERMINAL_CODE_AGENT_CONFIG_DIR: `${dir}-cfg`, NO_COLOR: "1" }, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { child.kill(); });
+  let output = "";
+  let queued, answered;
+  const sawQueued = new Promise((resolve) => { queued = resolve; });
+  const sawAnswer = new Promise((resolve) => { answered = resolve; });
+  child.stdout.on("data", (chunk) => { output += chunk; if (output.includes("Steering queued")) queued(); if (output.includes("done")) answered(); });
+  child.stderr.on("data", (chunk) => { output += chunk; });
+  const exited = new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
+  await requestSeen;
+  child.stdin.write("/steer Do not write files.\n");
+  await sawQueued;
+  release();
+  // Wait for the second model response before asking the interactive chat to exit.
+  await sawAnswer;
+  child.stdin.write("/exit\n");
+  assert.equal(await exited, 0, output);
+  await assert.rejects(fs.access(path.join(dir, "stale.txt")), { code: "ENOENT" });
+  assert.ok(server.requests[1].body.messages.some((m) => m.role === "user" && m.content === "Do not write files."));
+});

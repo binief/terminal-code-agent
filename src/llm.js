@@ -1,4 +1,5 @@
 import { LlmError } from "./errors.js";
+import { preparePromptCache, isUnsupportedPromptCacheResponse } from "./prompt-cache.js";
 
 const RETRYABLE_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
 
@@ -591,9 +592,8 @@ export async function chatCompletion(options) {
     throw new LlmError("LLM configuration is missing a URL.");
   }
 
-  const body = JSON.stringify(
-    buildRequestBody({ model: llm.model, messages, tools, temperature: temperature ?? llm.temperature, stream: false, extraBody: llm.extraBody }),
-  );
+  const requestBody = buildRequestBody({ model: llm.model, messages, tools, temperature: temperature ?? llm.temperature, stream: false, extraBody: llm.extraBody });
+  let cacheDisabled = false;
   const timeoutMs = llm.timeoutMs ?? 120_000;
   const connectTimeoutMs = llm.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const maxRetries = llm.maxRetries ?? 0;
@@ -621,13 +621,14 @@ export async function chatCompletion(options) {
         throw error;
       }
       url = target.url;
+      const cache = cacheDisabled ? null : preparePromptCache({ llm, url, headers: target.headers, body: requestBody });
       let response;
       try {
         await assertReachable(url, connectTimeoutMs, controller.signal);
         response = await fetchImpl(url, {
           method: "POST",
-          headers: target.headers,
-          body,
+          headers: cache?.headers ?? target.headers,
+          body: JSON.stringify(cache?.body ?? requestBody),
           signal: controller.signal,
           dispatcher: await getLongRequestDispatcher(fetchImpl),
         });
@@ -658,6 +659,12 @@ export async function chatCompletion(options) {
       }
 
       if (!response.ok) {
+        if (cache && isUnsupportedPromptCacheResponse(response.status, responseText)) {
+          cacheDisabled = true;
+          onRetry?.({ attempt: 1, delayMs: 0, reason: "Provider rejected optional prompt caching; retrying without it." });
+          attempt -= 1; // one bounded compatibility fallback, independent of transport retries
+          continue;
+        }
         lastError = httpErrorFromResponse(url, response, responseText);
         if (shouldRetryUnauthorized(llm, response, authState)) {
           attempt -= 1; // does not consume a retry
@@ -731,9 +738,8 @@ export async function streamChatCompletion(options) {
     throw new LlmError("LLM configuration is missing a URL.");
   }
 
-  const body = JSON.stringify(
-    buildRequestBody({ model: llm.model, messages, tools, temperature: temperature ?? llm.temperature, stream: true, extraBody: llm.extraBody }),
-  );
+  const requestBody = buildRequestBody({ model: llm.model, messages, tools, temperature: temperature ?? llm.temperature, stream: true, extraBody: llm.extraBody });
+  let cacheDisabled = false;
   // Providers either stream a name once in fragments or repeat the complete
   // name on every fragment. Knowing the offered names lets us tell the two
   // cases apart without breaking names that legitimately repeat characters.
@@ -805,13 +811,14 @@ export async function streamChatCompletion(options) {
         throw error;
       }
       url = target.url;
+      const cache = cacheDisabled ? null : preparePromptCache({ llm, url, headers: target.headers, body: requestBody });
       let response;
       try {
         await assertReachable(url, connectTimeoutMs, controller.signal);
         response = await fetchImpl(url, {
           method: "POST",
-          headers: target.headers,
-          body,
+          headers: cache?.headers ?? target.headers,
+          body: JSON.stringify(cache?.body ?? requestBody),
           signal: controller.signal,
           dispatcher: await getLongRequestDispatcher(fetchImpl),
         });
@@ -831,6 +838,12 @@ export async function streamChatCompletion(options) {
           responseText = await response.text();
         } catch {
           // Body may be empty or already aborted; keep the status error.
+        }
+        if (cache && isUnsupportedPromptCacheResponse(response.status, responseText)) {
+          cacheDisabled = true;
+          onRetry?.({ attempt: 1, delayMs: 0, reason: "Provider rejected optional prompt caching; retrying without it." });
+          attempt -= 1; // one bounded compatibility fallback, independent of transport retries
+          continue;
         }
         lastError = httpErrorFromResponse(url, response, responseText);
         if (shouldRetryUnauthorized(llm, response, authState)) {

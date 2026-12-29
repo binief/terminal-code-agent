@@ -130,6 +130,7 @@ const LLM_KEYS = new Set([
   "stream",
   "temperature",
   "extraBody",
+  "promptCache",
 ]);
 const SUBAGENT_KEYS = new Set([
   "enabled",
@@ -344,6 +345,23 @@ function normalizeLlm(rawLlm, env, sourceLabel) {
     extraBody = { ...rawLlm.extraBody };
   }
 
+  const promptCache = { enabled: false, ttl: "provider" };
+  if (rawLlm.promptCache !== undefined) {
+    if (!isPlainObject(rawLlm.promptCache)) throw new ConfigError("Invalid configuration: llm.promptCache must be an object.");
+    assertKnownKeys(rawLlm.promptCache, new Set(["enabled", "ttl"]), "llm.promptCache");
+    if (rawLlm.promptCache.enabled !== undefined) {
+      if (typeof rawLlm.promptCache.enabled !== "boolean") throw new ConfigError("Invalid configuration: llm.promptCache.enabled must be a boolean.");
+      promptCache.enabled = rawLlm.promptCache.enabled;
+    }
+    if (rawLlm.promptCache.ttl !== undefined) {
+      if (!["provider", "30m"].includes(rawLlm.promptCache.ttl)) throw new ConfigError('Invalid configuration: llm.promptCache.ttl must be "provider" or "30m".');
+      promptCache.ttl = rawLlm.promptCache.ttl;
+    }
+    if (promptCache.enabled && extraBody && ["prompt_cache_key", "prompt_cache_options", "prompt_cache_retention"].some((key) => key in extraBody)) {
+      throw new ConfigError("Invalid configuration: llm.promptCache cannot be combined with prompt cache fields in llm.extraBody.");
+    }
+  }
+
   return {
     provider,
     url: rawLlm.url,
@@ -356,6 +374,7 @@ function normalizeLlm(rawLlm, env, sourceLabel) {
     stream,
     temperature,
     extraBody,
+    promptCache: Object.freeze(promptCache),
   };
 }
 

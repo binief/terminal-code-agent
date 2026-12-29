@@ -2329,3 +2329,69 @@ test("large unpersisted pending notes survive session state export and import", 
   restored.importState(state);
   assert.deepEqual(restored.exportState().pendingNotes, pending);
 });
+
+test("steering waits for the current tool, skips pending calls, and reaches the next request", async (t) => {
+  const dir = await makeTempDir(t);
+  const server = await startMockLlm((_, i) => i === 0 ? toolCallsResponse([
+    { id: "one", name: "create_or_edit_file", arguments: { path: "one.txt", content: "done" } },
+    { id: "two", name: "create_or_edit_file", arguments: { path: "two.txt", content: "do not write" } },
+  ]) : textResponse("adjusted"));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { subagent: { enabled: false } }, dir);
+  const snapshots = [];
+  let agent;
+  agent = createAgent({ config, onEvent: (event) => {
+    if (event.type === "tool_result" && event.id === "one") assert.equal(agent.steer("Only write the first file."), true);
+  } });
+  assert.equal(agent.steer("not running"), false);
+  assert.equal(await agent.run("make files", { checkpoint: async (state) => snapshots.push(state) }), "adjusted");
+  assert.equal(await fs.readFile(path.join(dir, "one.txt"), "utf8"), "done");
+  await assert.rejects(fs.access(path.join(dir, "two.txt")), { code: "ENOENT" });
+  const sent = server.requests[1].body.messages;
+  assert.ok(sent.some((m) => m.role === "tool" && m.tool_call_id === "two" && /Not executed.*new direction/.test(m.content)));
+  assert.ok(sent.some((m) => m.role === "user" && m.content === "Only write the first file."));
+  const pre = snapshots.find((s) => s.messages.some((m) => m.role === "tool" && m.tool_call_id === "one" && /outcome is unknown/.test(m.content)));
+  assert.ok(pre?.pendingNudge);
+  assert.ok(pre.messages.some((m) => m.role === "tool" && m.tool_call_id === "two" && /Not executed before interruption/.test(m.content)));
+  const completed = snapshots.find((s) => s.messages.some((m) => m.role === "tool" && m.tool_call_id === "one" && /Created/.test(m.content)));
+  assert.ok(completed?.pendingNudge);
+  assert.ok(completed.messages.some((m) => m.role === "tool" && m.tool_call_id === "two"));
+});
+
+test("steering received during a model request prevents stale tool calls", async (t) => {
+  const dir = await makeTempDir(t);
+  let release;
+  let requested;
+  const gotRequest = new Promise((resolve) => { requested = resolve; });
+  const gate = new Promise((resolve) => { release = resolve; });
+  const server = await startMockLlm(async (_, i) => {
+    if (i === 0) { requested(); await gate; return toolCallsResponse([{ id: "stale", name: "create_or_edit_file", arguments: { path: "stale.txt", content: "bad" } }]); }
+    return textResponse("understood");
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { subagent: { enabled: false } }, dir);
+  const agent = createAgent({ config });
+  const run = agent.run("initial request");
+  await gotRequest;
+  assert.equal(agent.steer("Do not write files."), true);
+  release();
+  assert.equal(await run, "understood");
+  await assert.rejects(fs.access(path.join(dir, "stale.txt")), { code: "ENOENT" });
+  assert.ok(server.requests[1].body.messages.some((m) => m.role === "user" && m.content === "Do not write files."));
+});
+
+test("steering during approval prevents the approved call from starting", async (t) => {
+  const dir = await makeTempDir(t);
+  let approve, requested;
+  const awaitingApproval = new Promise((resolve) => { requested = resolve; });
+  const server = await startMockLlm((_, i) => i === 0 ? toolCallsResponse([{ id: "write", name: "create_or_edit_file", arguments: { path: "file.txt", content: "x" } }]) : textResponse("ok"));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { approval: { create_or_edit_file: "ask" }, subagent: { enabled: false } }, dir);
+  const agent = createAgent({ config, approve: () => new Promise((resolve) => { approve = resolve; requested(); }) });
+  const run = agent.run("write a file");
+  await awaitingApproval;
+  assert.equal(agent.steer("Do not write anything."), true);
+  approve(true);
+  assert.equal(await run, "ok");
+  await assert.rejects(fs.access(path.join(dir, "file.txt")), { code: "ENOENT" });
+});

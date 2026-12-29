@@ -181,6 +181,9 @@ test("search cycles count unchanged results and preserve legitimate retries", ()
   assert.equal(ledger.unproductive().streak, 0);
   search("a", "new match", "a5");
   assert.equal(ledger.unproductive().streak, 1);
+  ledger.record({ name: "create_or_edit_file", arguments: { path: "a.py" }, ok: true, output: "edited" });
+  search("a", "new match", "a6");
+  assert.equal(ledger.unproductive().streak, 0);
 });
 
 test("agent stops alternating repeated searches before maxSteps and remains resumable", async (t) => {
@@ -481,6 +484,21 @@ test("agent stops alternating edit mismatches and refused re-reads", async (t) =
   const agent = createAgent({ config });
   await assert.rejects(() => agent.run("edit app.py"), (error) => error.code === "ERR_AGENT_LOOP" && /repeated edit mismatch/.test(error.message));
   assert.equal(server.requests.length, 6);
+  assert.equal(await fs.readFile(path.join(workspace, "app.py"), "utf8"), "    value = 1\n");
+  assert.equal(agent.canContinue, true);
+});
+
+test("agent stops repeated edit mismatches interleaved with the same search", async (t) => {
+  const workspace = await makeTempDir(t);
+  await fs.writeFile(path.join(workspace, "app.py"), "    value = 1\n");
+  const server = await startMockLlm((_, i) => toolCallsResponse([{ id: `c${i}`, ...(i % 2 === 0
+    ? { name: "create_or_edit_file", arguments: { path: "app.py", old_text: "value  = 1", new_text: "value = 2" } }
+    : { name: "search", arguments: { path: "app.py", pattern: "value" } }) }]));
+  t.after(() => server.close());
+  const config = await resolveConfig({ llm: { url: server.url, model: "m", stream: false }, workspace, maxSteps: 20, subagent: { enabled: false }, loopGuard: { maxUnproductiveCalls: 3 } }, { baseDir: workspace });
+  const agent = createAgent({ config });
+  await assert.rejects(() => agent.run("edit app.py"), (error) => error.code === "ERR_AGENT_LOOP");
+  assert.ok(server.requests.length < 20);
   assert.equal(await fs.readFile(path.join(workspace, "app.py"), "utf8"), "    value = 1\n");
   assert.equal(agent.canContinue, true);
 });
