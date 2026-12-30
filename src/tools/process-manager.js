@@ -9,6 +9,7 @@ export function createProcessManager({ workspace }) {
   const entries = new Map();
   let nextId = 0;
   let closing = false;
+  let closePromise = null;
 
   function snapshot(entry) {
     return { id: entry.id, pid: entry.child.pid, command: entry.command, status: entry.exit ? "exited" : "running",
@@ -23,7 +24,13 @@ export function createProcessManager({ workspace }) {
   function signalGroup(entry, signal) {
     if (process.platform === "win32") {
       // taskkill /T terminates the tree; /F is needed to handle non-console children.
-      spawnSync("taskkill", ["/PID", String(entry.child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore", timeout: 5000 });
+      const result = spawnSync("taskkill", ["/PID", String(entry.child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore", timeout: 5000 });
+      if (result.error || result.status !== 0) {
+        // The process may have exited between our snapshot and taskkill.
+        try { process.kill(entry.child.pid, 0); }
+        catch (error) { if (error.code === "ESRCH") return; throw error; }
+        throw new ToolError(`Could not stop managed process ${entry.id}: ${result.error?.message ?? `taskkill exited ${result.status}`}`);
+      }
     } else {
       try { process.kill(-entry.child.pid, signal); } catch (error) { if (error.code !== "ESRCH") throw error; }
     }
@@ -40,18 +47,24 @@ export function createProcessManager({ workspace }) {
   }
   async function stop(id) {
     const entry = get(id);
+    // Concurrent stop/close calls must share one termination sequence.
+    if (entry.stopping) return entry.stopping;
     if (entry.exit) return snapshot(entry);
-    signalGroup(entry, "SIGTERM");
-    await waitForExit(entry, 1000);
-    // The shell may exit before a descendant that ignored SIGTERM. Give the
-    // group a brief grace period, then terminate remaining members as well.
-    if (groupAlive(entry)) {
-      if (entry.exit) await new Promise((resolve) => setTimeout(resolve, 250));
-      if (groupAlive(entry)) signalGroup(entry, "SIGKILL");
-      if (!entry.exit) await waitForExit(entry, 1000);
-    }
-    return snapshot(entry);
+    entry.stopping = (async () => {
+      signalGroup(entry, "SIGTERM");
+      await waitForExit(entry, 1000);
+      // The shell may exit while descendants in the group ignore SIGTERM.
+      if (groupAlive(entry)) {
+        if (entry.exit) await new Promise((resolve) => setTimeout(resolve, 250));
+        if (groupAlive(entry)) signalGroup(entry, "SIGKILL");
+        if (!entry.exit) await waitForExit(entry, 1000);
+      }
+      return snapshot(entry);
+    })();
+    try { return await entry.stopping; }
+    finally { entry.stopping = null; }
   }
+
   return {
     async start(command, signal) {
       if (closing) throw new ToolError("Process manager is closed.");
@@ -109,7 +122,15 @@ export function createProcessManager({ workspace }) {
       return snapshot(entry);
     },
     stop,
-    async close() { closing = true; await Promise.all([...entries.values()].filter((e) => !e.exit).map((e) => stop(e.id))); },
+    async close() {
+      closing = true;
+      if (!closePromise) closePromise = (async () => {
+        const results = await Promise.allSettled([...entries.values()].filter((e) => !e.exit || e.stopping).map((e) => stop(e.id)));
+        const errors = results.filter((r) => r.status === "rejected").map((r) => r.reason);
+        if (errors.length) throw new AggregateError(errors, "Could not stop every managed process.");
+      })();
+      return closePromise;
+    },
   };
 }
 

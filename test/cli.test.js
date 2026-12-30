@@ -1798,7 +1798,7 @@ test("/compact requires saved sessions and enough retention", async (t) => {
   }
 });
 
-test("/compact refuses an incomplete transcript and preserves the original session", async (t) => {
+test("/compact preserves the original session if a chunk summary fails", async (t) => {
   const dir = await makeTempDir(t);
   const sessions = path.join(dir, "sessions");
   const store = createSessionStore({ dir: sessions, workspace: dir, keep: 5 });
@@ -1812,14 +1812,14 @@ test("/compact refuses an incomplete transcript and preserves the original sessi
     { role: "user", content: latest }, { role: "assistant", content: "failed" },
   ] } });
   const server = await startMockLlm((body) => body.messages[0]?.content?.startsWith("Summarize the following conversation")
-    ? textResponse("Suggested: rewrite unrelated code.")
+    ? { status: 400, body: { error: "summary unavailable" } }
     : textResponse("continued"));
   t.after(() => server.close());
   await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, contextLimit: 2000, session: { dir: sessions, keep: 5 }, projectMap: { enabled: false }, cache: { enabled: false } }));
   const first = await runCli(["--chat", "--no-stream", `--resume=${id}`], { cwd: dir, input: "/compact\n/continue\n/exit\n" });
   assert.equal(first.code, 0, first.stderr);
-  assert.match(first.stderr, /cannot summarize the complete history/i);
-  assert.equal(server.requests.length, 0, "incomplete transcript must not be sent");
+  assert.match(first.stderr, /Compaction failed:.*HTTP 400/i);
+  assert.equal(server.requests.length, 1, "failed chunk must stop compaction");
   const records = await store.list();
   assert.equal(records.length, 1);
   const record = await store.load(id);
@@ -2409,4 +2409,76 @@ test("chat loop-stop diagnostics do not reveal the last file-read result", async
   assert.match(result.stderr, /Last file-read result is hidden in chat/);
   assert.ok(!result.stderr.includes(content));
   assert.ok(server.requests.some(({ body }) => body.messages.some((m) => m.role === "tool" && m.content.includes(content))));
+});
+
+test("CLI cleans up managed processes on SIGTERM and terminal hangup", { skip: process.platform === "win32", timeout: 15000 }, async (t) => {
+  for (const signal of ["SIGTERM", "SIGHUP"]) {
+    const dir = await makeTempDir(t);
+    await fs.writeFile(path.join(dir, "server.cjs"), "setInterval(() => {}, 1000);\n");
+    let start;
+    const started = new Promise((resolve) => { start = resolve; });
+    const server = await startMockLlm((body, index) => {
+      if (index === 0) return toolCallsResponse([{ id: "start", name: "execute_command", arguments: { command: "node server.cjs", background: true } }]);
+      const result = JSON.parse(body.messages.find((m) => m.role === "tool").content);
+      start(result);
+      return textResponse("started");
+    });
+    t.after(() => server.close());
+    await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, projectMap: { enabled: false }, cache: { enabled: false } }));
+    const child = spawn(process.execPath, [CLI, "--chat", "--no-stream", "--no-session"], {
+      cwd: dir, env: { ...process.env, TERMINAL_CODE_AGENT_CONFIG_DIR: `${dir}-cfg` }, stdio: ["pipe", "pipe", "pipe"],
+    });
+    t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+    child.stdout.resume(); child.stderr.resume();
+    const exited = new Promise((resolve, reject) => { child.once("error", reject); child.once("close", (code) => resolve(code)); });
+    child.stdin.write("start a server\n");
+    const managed = await started;
+    assert.ok(managed.pid > 0);
+    child.kill(signal);
+    assert.equal(await exited, signal === "SIGHUP" ? 129 : 143);
+    assert.throws(() => process.kill(managed.pid, 0), (error) => error.code === "ESRCH");
+  }
+});
+
+test("CLI cleans up managed processes after chat input closes", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await makeTempDir(t);
+  await fs.writeFile(path.join(dir, "server.cjs"), "setInterval(() => {}, 1000);\n");
+  const server = await startMockLlm((body, index) => index === 0
+    ? toolCallsResponse([{ id: "start", name: "execute_command", arguments: { command: "node server.cjs", background: true } }])
+    : textResponse("started"));
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, projectMap: { enabled: false }, cache: { enabled: false } }));
+  const result = await runCli(["--chat", "--no-stream", "--no-session"], { cwd: dir, input: "start a server\n" });
+  assert.equal(result.code, 0, result.stderr);
+  const managed = JSON.parse(server.requests[1].body.messages.find((m) => m.role === "tool").content);
+  assert.throws(() => process.kill(managed.pid, 0), (error) => error.code === "ESRCH");
+});
+
+test("/compact summarizes oversized history in order and retains the original session", async (t) => {
+  const dir = await makeTempDir(t);
+  const sessions = path.join(dir, "sessions");
+  const store = createSessionStore({ dir: sessions, workspace: dir, keep: 5 });
+  const id = store.newId();
+  const messages = [
+    { role: "user", content: "Preserve the original task" },
+    { role: "assistant", content: "α".repeat(10000) },
+    { role: "user", content: "Never edit unrelated files" },
+    { role: "assistant", content: "last work" },
+  ];
+  await store.save({ id, state: { version: 1, messages, pendingNudge: true } });
+  const server = await startMockLlm((body) => {
+    assert.ok(!body.tools);
+    return textResponse(body.messages[1].content.startsWith("Combine these") ? "Complete handoff." : "Part summary.");
+  });
+  t.after(() => server.close());
+  await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({ llm: { url: server.url, model: "m", stream: false }, contextLimit: 2000, session: { dir: sessions, keep: 5 }, projectMap: { enabled: false }, cache: { enabled: false } }));
+  const result = await runCli(["--chat", "--no-stream", `--resume=${id}`], { cwd: dir, input: "/compact\n/exit\n" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /Complete handoff/);
+  assert.ok(server.requests.length > 2);
+  assert.deepEqual((await store.load(id)).state.messages, messages);
+  const records = await store.list();
+  assert.equal(records.length, 2);
+  const compacted = await Promise.all(records.filter((entry) => entry.id !== id).map((entry) => store.load(entry.id)));
+  assert.deepEqual(compacted[0].state.compactionGoals.instructions, ["Preserve the original task", "Never edit unrelated files"]);
 });

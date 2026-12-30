@@ -1741,19 +1741,21 @@ test("strict chat templates accept instructions, map, reminder and resume in str
   }
 });
 
-test("compaction refuses an incomplete source without changing the original history", async (t) => {
-  const server = await startMockLlm((body) => {
-    assert.match(body.messages[1].content, /middle of transcript omitted/);
-    assert.ok(!body.tools);
-    return textResponse("Some details were omitted; work remains.");
-  });
+test("compaction submits every oversized source fragment in order without changing history", async (t) => {
+  const server = await startMockLlm(() => textResponse("Brief summary."));
   t.after(() => server.close());
   const config = await makeConfig(t, server.url, { contextLimit: 2000 });
   const agent = createAgent({ config });
-  agent.importState({ version: 1, messages: [{ role: "user", content: "start task" }, { role: "assistant", content: "unfinished " + "x".repeat(20000) }], pendingNudge: true });
+  agent.importState({ version: 1, messages: [{ role: "user", content: "start task" }, { role: "assistant", content: "😀unfinished " + "x".repeat(20000) }], pendingNudge: true });
   const before = agent.exportState();
-  await assert.rejects(() => agent.compactSummary(), (error) => error.code === "ERR_CONTEXT_INSTRUCTIONS");
-  assert.equal(server.requests.length, 0);
+  const result = await agent.compactSummary();
+  assert.equal(result.omitted, false);
+  assert.equal(result.summary, "Brief summary.");
+  const parts = server.requests.filter(({ body }) => body.messages[1].content.startsWith("Summarize part "));
+  assert.ok(parts.length > 1);
+  const reconstructed = parts.map(({ body }) => body.messages[1].content.split("\n\n").slice(1).join("\n\n")).join("");
+  assert.equal(reconstructed, JSON.stringify(before.messages, null, 2));
+  assert.ok(server.requests.every(({ body }) => !body.tools));
   assert.deepEqual(agent.exportState(), before);
 });
 
@@ -2375,7 +2377,7 @@ test("automatic compaction preserves the latest complete tool result and the ori
 
 test("automatic compaction fails safely if history cannot be fully summarized", async (t) => {
   const dir = await makeTempDir(t);
-  const server = await startMockLlm(() => textResponse("unexpected"));
+  const server = await startMockLlm(() => ({ body: { choices: [{ message: { role: "assistant", content: "incomplete" }, finish_reason: "length" }] } }));
   t.after(() => server.close());
   const config = await makeConfig(t, server.url, { contextLimit: 2000, autoCompact: { enabled: true, thresholdPercent: 90 } }, dir);
   const agent = createAgent({ config });
@@ -2385,7 +2387,7 @@ test("automatic compaction fails safely if history cannot be fully summarized", 
   await assert.rejects(agent.run("continue", { saveCompaction: async () => { saved = true; } }), (e) => e.code === "ERR_AUTO_COMPACT");
   assert.equal(saved, false);
   assert.deepEqual(agent.exportState().messages.slice(0, 2), messages);
-  assert.equal(server.requests.length, 0);
+  assert.equal(server.requests.length, 1);
 });
 
 test("autoCompact configuration validates threshold and defaults", async (t) => {
@@ -2674,4 +2676,47 @@ test("append-only snapshots preserve required task-notes workflow", async (t) =>
   assert.deepEqual(requests[1].slice(0, requests[0].length), requests[0]);
   assert.deepEqual(requests[2].slice(0, requests[1].length), requests[1]);
   assert.match(requests[2].at(-1).content, /supersedes previous snapshots/);
+});
+
+test("chunked compaction combines every ordered partial summary across multiple levels", async (t) => {
+  let request = 0;
+  const server = await startMockLlm((body) => {
+    const text = body.messages[1].content;
+    if (text.startsWith("Summarize part")) return textResponse(`PART-${++request}-` + "z".repeat(590));
+    assert.match(text, /^Combine these ordered, AI-generated partial summaries/);
+    return textResponse("Final handoff.");
+  });
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { contextLimit: 2000 });
+  const agent = createAgent({ config });
+  agent.importState({ messages: [{ role: "user", content: "task" }, { role: "assistant", content: "a".repeat(20000) }] });
+  const result = await agent.compactSummary();
+  assert.equal(result.summary, "Final handoff.");
+  assert.ok(server.requests.some(({ body }) => body.messages[1].content.includes("ordered partial summaries")));
+  assert.ok(server.requests.at(-1).body.messages[1].content.includes("PART-"));
+});
+
+test("failed later compaction chunk leaves complete history untouched", async (t) => {
+  const server = await startMockLlm((_, index) => index === 1
+    ? { status: 500, body: { error: "chunk failed" } }
+    : textResponse("first chunk summary"));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { contextLimit: 2000, llm: { url: server.url, model: "m", maxRetries: 0 } });
+  const agent = createAgent({ config });
+  agent.importState({ messages: [{ role: "user", content: "task" }, { role: "assistant", content: "x".repeat(20000) }] });
+  const before = agent.exportState();
+  await assert.rejects(agent.compactSummary(), /HTTP 500/);
+  assert.deepEqual(agent.exportState(), before);
+  assert.equal(server.requests.length, 2);
+});
+
+test("compaction stops if partial summaries do not shrink the complete source", async (t) => {
+  const server = await startMockLlm(() => textResponse("s".repeat(3900)));
+  t.after(() => server.close());
+  const config = await makeConfig(t, server.url, { contextLimit: 2000 });
+  const agent = createAgent({ config });
+  agent.importState({ messages: [{ role: "user", content: "task" }, { role: "assistant", content: "x".repeat(4000) }] });
+  const before = agent.exportState();
+  await assert.rejects(agent.compactSummary(), /did not reduce/);
+  assert.deepEqual(agent.exportState(), before);
 });
