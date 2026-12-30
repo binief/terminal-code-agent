@@ -11,7 +11,8 @@
     "connectTimeoutMs": 10000,
     "maxRetries": 0,
     "temperature": 0.2,
-    "promptCache": { "enabled": false, "ttl": "provider" }
+    "promptCache": { "enabled": false, "ttl": "provider" },
+    "extraBody": { "prompt_cache_key": "my-prompt-cache" }
   },
   "contextLimit": 128000,
   "autoCompact": { "enabled": false, "thresholdPercent": 90 },
