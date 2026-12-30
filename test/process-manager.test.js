@@ -125,3 +125,26 @@ test("cancelling a status wait does not terminate the managed process", async (t
   assert.equal((await waiting).ok, false);
   assert.equal((await manager.status(started.id)).status, "running");
 });
+
+test("completed records stop idempotently and cannot affect another manager", async (t) => {
+  const { dir, manager } = await setup(t);
+  const other = createProcessManager({ workspace: dir });
+  t.after(() => other.close());
+  const completed = await manager.start('node -e "process.exit(0)"');
+  await manager.status(completed.id, 1000);
+  const stopped = await manager.stop(completed.id);
+  assert.equal(stopped.status, "exited");
+  assert.deepEqual(await manager.stop(completed.id), stopped);
+  const live = await other.start('node -e "setInterval(()=>{},1000)"');
+  await manager.close();
+  assert.equal((await other.status(live.id)).status, "running");
+});
+
+test("concurrent stop and close are idempotent", async (t) => {
+  const { manager } = await setup(t);
+  const started = await manager.start('node -e "setInterval(()=>{},1000)"');
+  const [one, two] = await Promise.all([manager.stop(started.id), manager.stop(started.id), manager.close()]);
+  assert.equal(one.status, "exited");
+  assert.deepEqual(two, one);
+  await manager.close();
+});

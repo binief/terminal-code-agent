@@ -1544,7 +1544,7 @@ async function handleCommand(input, { agent, session, output }) {
       return "continue";
     case "processes": {
       const processes = agent.processManager?.list() ?? [];
-      output.statusLine(processes.length ? processes.map((p) => `${p.id}: ${p.status}${p.exitCode !== undefined ? ` (exit ${p.exitCode})` : ""} — ${p.command}`).join("\n") : "No managed processes.");
+      output.statusLine(processes.length ? processes.map((p) => `${p.id}: ${p.status}${p.exitCode !== undefined ? ` (exit ${p.exitCode})` : ""} — ${p.command}${p.pid ? ` (pid ${p.pid})` : ""}`).join("\n") : "No managed processes.");
       return "continue";
     }
     case "stop_process": {
@@ -2020,6 +2020,9 @@ async function runChat({ agent, options, session, output, initialTask }) {
     if (session.activeAbort) session.activeAbort.abort();
     else rl.close();
   });
+  // EOF from a terminal during a running turn ends that session. Piped input
+  // often closes after queueing future lines, so do not abort it here.
+  rl.on("close", () => { if (interactive) session.activeAbort?.abort(); });
   // Approval answers use a dedicated route: chat messages queued earlier are
   // never consumed as y/n/a answers.
   agent.approve = createApprover({ output, session, yes: options.yes, readLine: (signal) => lines.nextApproval(signal) });
@@ -2232,41 +2235,56 @@ async function main() {
     stream: options.stream,
     onEvent: (event) => handleEvent(event, { verbose: options.verbose, output, session }),
   });
-  session.stream = agent.stream;
-  session.store = createSessionStore({
-    dir: config.session.dir,
-    workspace: config.workspace,
-    keep: config.session.keep,
-    enabled: config.session.enabled && !options.noSession,
-  });
-  startNewSession(session, agent);
-
-  if (options.resume !== undefined) {
-    const record = await loadSession(agent, session, output, options.resume);
-    if (!record) {
-      if (!chatMode) {
-        process.exitCode = 2;
-        return;
-      }
-    } else {
-      session.restored = true;
-    }
-    if (!chatMode && !task) {
-      if (!agent.canContinue) {
-        process.stderr.write("Error: the restored session has no interrupted work to continue; pass a task argument to send a follow-up.\n");
-        process.exitCode = 2;
-        return;
-      }
-      task = null; // continueRun
-    }
-  }
-
+  // SIGTERM and terminal hangup bypass normal JavaScript finally blocks unless
+  // handled. Stop only this instance's managed children before exiting.
+  let signalShutdown = false;
+  const shutdown = (signal) => {
+    if (signalShutdown) return;
+    signalShutdown = true;
+    session.activeAbort?.abort();
+    void agent.close().catch((error) => {
+      try { process.stderr.write(`Process cleanup failed: ${error.message}\n`); } catch { /* terminal may be gone */ }
+    }).finally(() => exitProcess(signal === "SIGHUP" ? 129 : signal === "SIGINT" ? 130 : 143));
+  };
+  const onTerm = () => shutdown("SIGTERM");
+  const onHup = () => shutdown("SIGHUP");
+  process.on("SIGTERM", onTerm);
+  if (process.platform !== "win32") process.on("SIGHUP", onHup);
   try {
+    session.stream = agent.stream;
+    session.store = createSessionStore({
+      dir: config.session.dir,
+      workspace: config.workspace,
+      keep: config.session.keep,
+      enabled: config.session.enabled && !options.noSession,
+    });
+    startNewSession(session, agent);
+
+    if (options.resume !== undefined) {
+      const record = await loadSession(agent, session, output, options.resume);
+      if (!record) {
+        if (!chatMode) {
+          process.exitCode = 2;
+          return;
+        }
+      } else {
+        session.restored = true;
+      }
+      if (!chatMode && !task) {
+        if (!agent.canContinue) {
+          process.stderr.write("Error: the restored session has no interrupted work to continue; pass a task argument to send a follow-up.\n");
+          process.exitCode = 2;
+          return;
+        }
+        task = null; // continueRun
+      }
+    }
+
     if (chatMode) {
       await runChat({ agent, options, session, output, initialTask: task });
       return;
     }
-    const uninstallSigint = installSigintHandler(session);
+    const uninstallSigint = installSigintHandler(session, () => shutdown("SIGINT"));
 
     // Single-run mode: approval answers come from the terminal when there is
     // one; with piped stdin there is nobody to ask, so such calls are declined
@@ -2300,7 +2318,11 @@ async function main() {
       process.exitCode = result.aborted ? 130 : exitCodeForError(result.error);
     }
   } finally {
-    await agent.close();
+    try { await agent.close(); }
+    finally {
+      process.off("SIGTERM", onTerm);
+      if (process.platform !== "win32") process.off("SIGHUP", onHup);
+    }
   }
 }
 
